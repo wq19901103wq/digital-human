@@ -37,6 +37,38 @@ def test_anthropic_uses_config_and_plain_url(settings, monkeypatch):
     assert "JSON" in body["system"]  # 只有 user 消息也须遵守 JSON 输出约束
 
 
+def test_thinking_setting_changes_request_and_cache_identity(settings, monkeypatch):
+    calls = []
+    def urlopen(request, timeout):
+        calls.append(json.loads(request.data))
+        return reply()
+    monkeypatch.setattr(llm.urllib.request, "urlopen", urlopen)
+    default = llm.ChatClient(settings, {"model": "test"})
+    disabled = llm.ChatClient(settings, {"model": "test", "thinking": {"type": "disabled"}})
+    default.chat([{"role": "user", "content": "test"}])
+    disabled.chat([{"role": "user", "content": "test"}])
+    assert "thinking" not in calls[0]
+    assert calls[1]["thinking"] == {"type": "disabled"}
+    assert default.cache_identity() != disabled.cache_identity()
+
+
+def test_effort_changes_anthropic_request_and_cache_identity(settings, monkeypatch):
+    calls = []
+    def urlopen(request, timeout):
+        calls.append(json.loads(request.data))
+        return reply()
+    monkeypatch.setattr(llm.urllib.request, "urlopen", urlopen)
+    clients = [llm.ChatClient(settings, {"model": "test", "thinking": {"type": "adaptive"},
+                "output_config": {"effort": effort}}) for effort in ("low", "high")]
+    for client in clients:
+        client.chat([{"role": "user", "content": "test"}])
+    assert [body["output_config"] for body in calls] == [{"effort": "low"}, {"effort": "high"}]
+    assert clients[0].cache_identity() != clients[1].cache_identity()
+    with pytest.raises(llm.LLMError, match="仅支持 Anthropic"):
+        llm.ChatClient(settings, {"model": "test", "protocol": "openai",
+                                 "output_config": {"effort": "low"}})
+
+
 @pytest.mark.parametrize("status", [401, 402, 403, 404])
 def test_permanent_failures_do_not_retry_or_leak_key(settings, monkeypatch, status):
     attempts = []

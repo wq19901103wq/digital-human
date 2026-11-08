@@ -41,10 +41,14 @@ class ChatClient:
         self._timeout = float(model_cfg.get("timeout_seconds", 60))
         self._max_retries = int(llm.get("max_retries", 2))
         self._model_revision = model_cfg.get("model_revision")
+        self._thinking = model_cfg.get("thinking")
+        self._output_config = model_cfg.get("output_config")
         self._protocol = model_cfg.get("protocol") or (
             "anthropic" if "/api/coding" in urlsplit(self._base_url).path else "openai")
         if self._protocol not in {"openai", "anthropic"}:
             raise LLMError(f"不支持的 LLM 协议：{self._protocol}")
+        if self._output_config is not None and self._protocol != "anthropic":
+            raise LLMError("output_config 仅支持 Anthropic 协议")
         self._client = None
         if self._protocol == "openai":
             from openai import OpenAI
@@ -59,7 +63,9 @@ class ChatClient:
     def cache_identity(self):
         return {"provider": self._protocol, "endpoint_sha256": cache.digest(self._base_url),
                 "model": self._model, "temperature": self._temperature, "max_tokens": self._max_tokens,
-                "model_revision": self._model_revision, "adapter": cache.code_digest(__file__)}
+                "model_revision": self._model_revision, "adapter": cache.code_digest(__file__),
+                **({"thinking": self._thinking} if self._thinking is not None else {}),
+                **({"output_config": self._output_config} if self._output_config is not None else {})}
 
     def _error(self, exc: Exception) -> LLMError:
         if isinstance(exc, StopRequested):
@@ -86,6 +92,10 @@ class ChatClient:
         body = {"model": self._model, "messages": messages,
                 "temperature": self._temperature, "max_tokens": self._max_tokens}
         if self._protocol == "anthropic":
+            if self._thinking is not None:
+                body["thinking"] = self._thinking
+            if self._output_config is not None:
+                body["output_config"] = self._output_config
             system = "\n".join(m["content"] for m in messages if m.get("role") == "system")
             if json_mode:
                 system = (system + "\n只输出合法 JSON，不要输出任何其他文字。").strip()
