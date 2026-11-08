@@ -1,5 +1,11 @@
 # 运行与维护
 
+Anthropic 模型配置可指定 `thinking` 和 `output_config`（如 `{"effort":"low"}`）；它们会随请求发送，并分别进入响应缓存身份。省略时沿用服务端默认行为。`output_config` 用于其他协议时会在初始化报错。
+
+同一输入从生成评测转为 Judge 包时，精确重复的 `ai_replies` 不再导致重新抽取盲序：仅当该字段与外层 `candidate_replies` 完全相同才忽略它。上下文、真人答案、候选内容、其他元数据、模型或采样范围变化仍使用独立缓存。
+
+程序调用 `wiki_delivery.inspect(batches, selected_jobs={(batch_path, job_id)})` 可只校验所选页面及其完整修订链的产物，避免检查无关页面。批次绑定仍整体检查；不传 `selected_jobs` 时保持完整目录检查。
+
 已完成的 embedding 搜索用 `evaluate_judge.py embedding --study <study> --change <说明>`
 冻结训练内部选定的主候选。入口只重建选定模型以确认训练来源，不重新搜索参数或调用大模型。
 普通 `compare --candidate <judge> --saved-draw-manifest <path>` 默认只允许已存观察；

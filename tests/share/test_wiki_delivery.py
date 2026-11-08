@@ -137,6 +137,59 @@ def test_catalog_reuses_revision_ancestors_and_rechecks_them_each_refresh(tmp_pa
     assert 'original knowledge changed' in value['jobs'][0]['error']
 
 
+@pytest.mark.parametrize('unrelated_count', [1, 12])
+def test_selected_delivery_checks_only_referenced_artifacts(tmp_path, monkeypatch, unrelated_count):
+    selected, _ = batch_fixture(tmp_path / 'selected')
+    unrelated = []
+    for number in range(unrelated_count):
+        batch, source = batch_fixture(tmp_path / str(number))
+        source.write_text('{}')
+        unrelated.append(batch)
+    checked, original = [], delivery.inspect_job
+
+    def counted(batch, job, saved):
+        checked.append((str(batch), job['id']))
+        return original(batch, job, saved)
+
+    monkeypatch.setattr(delivery, 'inspect_job', counted)
+    result = delivery.inspect([selected, *unrelated], selected_jobs={(str(selected), 'page')})
+    assert checked == [(str(selected), 'page')]
+    assert len(result['batches']) == unrelated_count + 1
+    assert len(result['jobs']) == 1 and result['jobs'][0]['reuse_eligible']
+    with pytest.raises(ValueError, match='absent from delivery manifests'):
+        delivery.inspect([selected], selected_jobs={(str(selected), 'unknown')})
+
+
+@pytest.mark.parametrize('select_latest', [False, True])
+def test_selected_delivery_preserves_revision_overlay_and_source_checks(tmp_path, select_latest):
+    from src.share.wiki import wiki_revision_batch as revision_batch
+    from test_wiki_revision import KeepClient
+    from test_wiki_revision_batch import prepared
+
+    source, revision, knowledge_path = prepared(tmp_path)
+    revision_batch.run(revision, client=KeepClient())
+    latest = tmp_path / 'latest'
+    revision_batch.prepare(revision, latest)
+    revision_batch.run(latest, client=KeepClient())
+    batches = [source, revision, latest]
+    selection = {(str(latest if select_latest else source), 'page')}
+    result = delivery.inspect(batches, selected_jobs=selection)
+    assert len(result['jobs']) == 1
+    assert result['jobs'][0]['batch'] == str(latest)
+    assert result['jobs'][0]['reuse_eligible']
+    progress = read_json(latest / 'progress.json')
+    progress['jobs']['page']['stage'] = 'incomplete'
+    write_json(latest / 'progress.json', progress)
+    unfinished = delivery.inspect(batches, selected_jobs=selection)['jobs'][0]
+    assert not unfinished['reuse_eligible'] and unfinished['revision_stage'] == 'incomplete'
+    progress['jobs']['page']['stage'] = 'complete'
+    write_json(latest / 'progress.json', progress)
+    knowledge_path.write_text('{}')
+    invalid = delivery.inspect(batches, selected_jobs=selection)['jobs'][0]
+    assert invalid['stage'] == 'invalid' and not invalid['reuse_eligible']
+    assert 'original knowledge changed' in invalid['error']
+
+
 def test_reused_outputs_are_linked_without_copying_facts_or_confirming_identity(tmp_path):
     batch, source = batch_fixture(tmp_path, reused=True)
     before = source.read_bytes()

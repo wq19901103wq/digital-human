@@ -258,13 +258,39 @@ def _require_revision_original(manifest, job_id, binding, seen=None, *, cache=No
         _require_revision_original(parent, job_id, original.get('revision_source'), seen, cache=cache)
 
 
-def inspect(batches, *, cache=None):
-    """Only verified completed pages are deliverable; retain every other job/gap."""
+def _selected_lineage(manifests, revisions, selected_jobs):
+    """Keep exact selected jobs and their whole revision chains for overlay."""
+    if selected_jobs is None:
+        return None
+    selected = {(str(Path(batch).resolve()), job_id) for batch, job_id in selected_jobs}
+    inventory = {(path, job['id']) for path, manifest in manifests.items()
+                 for job in manifest['jobs']}
+    if not selected <= inventory:
+        raise ValueError('selected Wiki job is absent from delivery manifests')
+    parents = {revision: source for source, revision in revisions.items()}
+    pending = list(selected)
+    while pending:
+        batch, job_id = pending.pop()
+        for related in (parents.get(batch), revisions.get(batch)):
+            key = (related, job_id)
+            if related is not None and key not in selected:
+                selected.add(key)
+                pending.append(key)
+    return selected
+
+
+def inspect(batches, *, cache=None, selected_jobs=None):
+    """Verify all jobs, or only selected pages with their complete revision lineage.
+
+    Manifest bindings remain batch-wide; artifact checks cover the selected
+    lineage. The default catalog inspection still retains every job and gap.
+    """
     cache = {} if cache is None else cache
     manifests = {str(Path(p).resolve()): read_json(Path(p) / 'manifest.json') for p in batches}
     if len(manifests) != len(batches):
         raise ValueError('duplicate batch path')
     revisions = _revision_sources(manifests)
+    selected = _selected_lineage(manifests, revisions, selected_jobs)
     replaced = {}
     for path, manifest in manifests.items():
         if manifest['schema'] not in ('wiki_batch_v1', 'wiki_supplement_v1'):
@@ -286,6 +312,8 @@ def inspect(batches, *, cache=None):
         active_ids = {item['id'] for item in active}
         summaries.append(dict(path=path, manifest_sha256=sha256_file(batch / 'manifest.json'), **status))
         for job in manifest['jobs']:
+            if selected is not None and (path, job['id']) not in selected:
+                continue
             saved = progress.get('jobs', {}).get(job['id'], {})
             stage = saved.get('stage', 'pending')
             if stage == 'running' and (not status['running'] or job['id'] not in active_ids):
