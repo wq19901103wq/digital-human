@@ -131,11 +131,14 @@ def memo_key(layer, identity, context):
 
 
 def blind_input(identity):
-    """仅 LR/GBDT 盲序的来源定位可变；其余输入（包括答案正文）仍精确匹配。"""
+    """LR/GBDT 盲序忽略来源定位及精确重复的回复，实际输入仍精确匹配。"""
     if (not isinstance(identity, dict) or set(identity) != {"case", "candidate_replies", "client"}
             or not isinstance(identity["case"], dict)):
         return None
-    return {**identity, "case": {k: v for k, v in identity["case"].items() if k != "generation_trace_ref"}}
+    case = {k: v for k, v in identity["case"].items() if k != "generation_trace_ref"}
+    if "ai_replies" in case and case["ai_replies"] == identity["candidate_replies"]:
+        case.pop("ai_replies")  # Gen case 与冻结 Judge 包的同一回复已由外层绑定。
+    return {**identity, "case": case}
 
 
 class Store:
@@ -235,7 +238,7 @@ class Store:
     def save_blind_alias(self, key, identity, source):
         """调用方持有目标键锁；不覆盖已经分配的盲序，冻结旧进程也可直接读取。"""
         origin = {**source["origin"], "cache_reuse": {
-            "source_key": source["key"], "reason": "generation_trace_ref_only"}}
+            "source_key": source["key"], "reason": "generation_trace_ref_and_exact_reply_copy"}}
         blob = canonical(source["value"])
         with self.connect() as db:
             db.execute("INSERT OR IGNORE INTO entries VALUES (?,?,?,?,?,?,?)",

@@ -294,10 +294,10 @@ def test_rebuilt_pack_reuses_lr_blinding_and_exact_feature_request(tmp_path, bun
     cfg, directory = bundle
     cfg = {**cfg, "llm": {"provider": "codex_cli", "model": "luna", "reasoning_effort": "low",
                          "timeout_seconds": 360, "codex_cli_version": "0.144.1"}}
-    original = {**case, "ai_replies": ["九点"], "generation_trace_ref": "old-generation"}
+    original = dict(case)  # Gen 评测的 case 不携带 Judge 包的重复回复字段。
     first, _ = judge(tmp_path, LRJudge(cfg, directory), original)
     monkeypatch.setattr(corrected.random, "random", lambda: .1)
-    rebuilt = {**original, "generation_trace_ref": "reused-generation"}
+    rebuilt = {**original, "ai_replies": ["九点"], "generation_trace_ref": "reused-generation"}
     second, log = judge(tmp_path, LRJudge(cfg, directory), rebuilt, "rebuilt")
     assert first == second and len(codex[0]) == 1
     hits = [e["data"] for e in log.value["operations"][0]["events"] if e["kind"] == "cache_hit"]
@@ -311,6 +311,34 @@ def blind_draw(root, case, *, exp="a", round=0, client="luna", replies=None, pro
     identity = {"case": case, "candidate_replies": replies or case["ai_replies"], "client": client}
     with log.operation("judge", "baseline", round, {}):
         return cache.memo("blind_order", identity, produce)
+
+
+@pytest.mark.parametrize("change", ["none", "context", "human", "candidate", "copy", "metadata",
+                                    "round", "sample_epoch", "epoch", "fixed"])
+def test_gen_to_judge_blind_alias_requires_exact_inputs(tmp_path, case, monkeypatch, change):
+    original = {k: v for k, v in case.items() if k != "ai_replies"}
+    assert blind_draw(tmp_path, original, replies=["九点"]) is False
+    rebuilt = copy.deepcopy({**original, "ai_replies": ["九点"], "generation_trace_ref": "reused"})
+    options = {"exp": "b", "replies": ["九点"]}
+    if change == "context":
+        rebuilt["context"][0]["text"] = "changed"
+    elif change == "human":
+        rebuilt["human_reply"] = ["changed"]
+    elif change == "candidate":
+        options["replies"] = ["changed"]
+    elif change == "copy":
+        rebuilt["ai_replies"] = ["changed"]
+    elif change == "metadata":
+        rebuilt["relationship"] = "changed"
+    elif change == "round":
+        options["round"] = 1
+    elif change == "sample_epoch":
+        options["cache"] = {"sample_epoch": "independent"}
+    elif change == "epoch":
+        monkeypatch.setenv("DH_CACHE_EPOCH", "other-epoch")
+    elif change == "fixed":
+        options["dataset"] = "fixed_test"
+    assert blind_draw(tmp_path, rebuilt, produce=lambda: True, **options) is (change != "none")
 
 
 @pytest.mark.parametrize("change", ["context", "human", "candidate", "model", "case_id", "metadata",
