@@ -29,8 +29,14 @@ def main():
     source.add_argument('--source-data', help='复用已有版本的冻结原始消息，仅重新切分')
     source.add_argument('--reimport-data', help='从旧版清单指定且哈希一致的原始导出补全消息类型')
     source.add_argument('--refresh-fixed-data', help='仅换未使用的固定批次；保留学习及开发材料')
+    source.add_argument('--repair-fixed-data', help='仅替换非真人固定答案；保留有效题与全部非固定材料')
+    parser.add_argument('--human-account', action='append', help='修复固定答案时显式指定的真人账号')
+    source.add_argument('--rebuild-judge-data', help='按题答隔离同规模补齐 Judge；保留固定和 Gen 材料')
+    parser.add_argument('--generator', help='Judge 重建绑定的生成器版本')
     parser.add_argument('--fixed-seed', type=int, default=43)
     parser.add_argument('--fixed-chat-cap', type=int, help='仅新固定批次的每聊天上限；不改开发规则')
+    parser.add_argument('--minimize-fixed-chat-cap', action='store_true',
+                        help='固定答案修复时仅将每聊天上限放宽至可补齐的最小值')
     parser.add_argument('--build', action='store_true')
     parser.add_argument('--development-start', type=int)
     parser.add_argument('--acceptance-start', type=int)
@@ -41,7 +47,28 @@ def main():
     args = parser.parse_args()
     if args.fixed_chat_cap is not None and not args.refresh_fixed_data:
         parser.error('--fixed-chat-cap 仅可用于 --refresh-fixed-data')
+    if args.minimize_fixed_chat_cap and not args.repair_fixed_data:
+        parser.error('--minimize-fixed-chat-cap 仅可用于 --repair-fixed-data')
     versions.switch_instance(args.instance)
+    if args.human_account and not args.repair_fixed_data:
+        parser.error('--human-account 仅可用于 --repair-fixed-data')
+    if args.repair_fixed_data:
+        if not args.human_account:
+            parser.error('--repair-fixed-data 需要 --human-account')
+        from src.data.acceptance_repair import repair
+        print(json.dumps(repair(args.repair_fixed_data, human_accounts=args.human_account,
+                         seed=args.fixed_seed, build=args.build,
+                         minimize_chat_cap=args.minimize_fixed_chat_cap), ensure_ascii=False), flush=True)
+        return
+    if args.rebuild_judge_data:
+        if not args.generator:
+            parser.error('--rebuild-judge-data 需要 --generator')
+        from src.data.judge_rebuild import rebuild
+        print(json.dumps(rebuild(args.rebuild_judge_data, args.generator, build=args.build),
+                         ensure_ascii=False), flush=True)
+        return
+    if args.generator:
+        parser.error('--generator 仅可用于 --rebuild-judge-data')
     if args.refresh_fixed_data:
         from src.data.acceptance_refresh import refresh
         print(json.dumps(refresh(args.refresh_fixed_data, seed=args.fixed_seed,

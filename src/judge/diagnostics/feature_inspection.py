@@ -4,10 +4,12 @@ from __future__ import annotations
 import json
 from pathlib import Path
 
-from src.infrastructure import cache, tracing
+from src.infrastructure import cache
+from src.infrastructure import tracing
 from src.share import versions as shares
 from src.iteration import versions
-from src.infrastructure.storage import read_json, write_json
+from src.infrastructure.storage import read_json
+from src.infrastructure.storage import write_json
 from src.judge.features import background_features as features
 from src.judge.codex_transport import client as CodexJudgeClient
 
@@ -72,7 +74,7 @@ def inspect_contribution(experiment: Path, case_id: str, judge_ref: str, output:
     return report
 
 
-def inspect(experiment: Path, case_id: str, share_ref: str, judge_ref: str,
+def inspect(experiment: Path, case_id: str, share_ref: str | None, judge_ref: str,
             output: Path, *, branch: str = 'candidate', round_index: int = 0,
             client=None, conditions=None, memory_index=None, memory_model=None,
             reasoning_effort=None, extraction_mode='joint') -> dict:
@@ -90,12 +92,19 @@ Neither these calls nor this report may be used as a formal adoption result.
     conditions = conditions or ['context_only', 'with_wiki']
     if set(conditions) - {'context_only', 'with_background', 'with_wiki', 'with_memory'}:
         raise ValueError('未知诊断条件')
-    share = shares.load(share_ref)
-    knowledge = read_json(share['dir'] / 'content' / 'knowledge.json')
-    projection = features.diagnostic_projection(knowledge, saved['case'])
+    share = None
+    projection = None
+    if any(condition != 'context_only' for condition in conditions):
+        if not share_ref:
+            raise ValueError('背景诊断需要已冻结 Share；纯上文诊断不需要 Share')
+        share = shares.load(share_ref)
+        knowledge = read_json(share['dir'] / 'content' / 'knowledge.json')
+        if 'with_background' in conditions or 'with_memory' in conditions:
+            projection = features.diagnostic_projection(knowledge, saved['case'])
     wiki = None
     if 'with_wiki' in conditions:
-        from src.share.memory.wiki_lookup import context_accounts, diagnostic_projection
+        from src.share.memory.wiki_lookup import context_accounts
+        from src.share.memory.wiki_lookup import diagnostic_projection
         accounts = context_accounts(versions.data_version_dir(saved['versions']['data_ref']), saved['case'])
         wiki = diagnostic_projection(knowledge, saved['case'], saved['mapping']['blind_case'], accounts)
     config = versions.judge_dir(judge_ref)['config']
@@ -113,7 +122,8 @@ Neither these calls nor this report may be used as a formal adoption result.
               'judge_ref': judge_ref, 'client': client.cache_identity(),
               'diagnostic_overrides': ({'reasoning_effort': reasoning_effort}
                                        if reasoning_effort is not None else {}),
-              'share_ref': share_ref, 'share_sha256': share['manifest']['sha256'],
+              'share_ref': share_ref if share is not None else None,
+              'share_sha256': share['manifest']['sha256'] if share is not None else None,
               'projection': projection, 'old_features': saved['old_features'],
               'option_origins': {key: saved['mapping'][key]
                                  for key in ('human_option', 'candidate_option')},
@@ -126,7 +136,8 @@ Neither these calls nor this report may be used as a formal adoption result.
                           else wiki['payload'] if condition == 'with_wiki' else projection['payload'])
             payload = features.build_input(saved['mapping']['blind_case'], background)
             if condition == 'with_memory':
-                from src.share.memory.memory_search import SearchMemory, enrich
+                from src.share.memory.memory_search import SearchMemory
+                from src.share.memory.memory_search import enrich
                 from src.share.memory.memory_dense import configured
                 memory = SearchMemory(versions.data_version_dir(saved['versions']['data_ref']),
                                       saved['case'], background,

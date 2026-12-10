@@ -125,6 +125,10 @@ def test_schema_separates_senders_and_requires_judgment_evidence(blind):
     refs_by_role = {a['properties']['speaker_role']['enum'][0]:
                    a['properties']['evidence_refs']['items']['enum'] for a in alternatives}
     assert refs_by_role == {'self': ['context:0:1'], 'other': ['context:0:0']}
+    for option in ('option_A', 'option_B'):
+        refs = schema[option]['properties']['attribution_checks']['items']['properties']['context_refs']
+        assert refs['items']['enum'] == ['context:0:0', 'context:0:1']
+        assert refs.get('minItems', 0) == 0
     observation = schema['option_A']['properties']['features']['properties']['entity_reference']
     judged, unjudged = observation['anyOf']
     assert judged['properties']['evidence_refs']['minItems'] == 1
@@ -136,6 +140,105 @@ def test_schema_separates_senders_and_requires_judgment_evidence(blind):
     value['context_attribution'][0]['evidence_refs'].append('context:0:0')
     with pytest.raises(ValueError, match='同角色'):
         features.parse_response(json.dumps(value), payload)
+
+
+def test_schema_without_context_disallows_invented_refs_and_attributions(blind):
+    blind['context_original'] = []
+    payload = features.build_input(blind, {'facts': [{'ref': 'fact:1'}]})
+    schema = features.response_schema(payload)['properties']
+    assert schema['context_attribution']['maxItems'] == 0
+    assert separate.response_schema(payload)['properties']['context_attribution']['maxItems'] == 0
+    for option in ('option_A', 'option_B'):
+        refs = schema[option]['properties']['attribution_checks']['items']['properties']['context_refs']
+        assert refs['maxItems'] == 0
+        assert 'enum' not in refs['items']
+    value = response()
+    value['option_A']['attribution_checks'] = [{
+        'claim': '现在开始查询', 'claim_mode': 'new_commitment',
+        'context_owner': 'unknown', 'context_refs': [],
+        'alignment': 'new_or_unverifiable', 'reason': '没有可核验的上文'}]
+    assert features.parse_response(json.dumps(value), payload) == value
+
+
+def test_feature_schema_matches_parser_evidence_sources_per_option(blind):
+    payload = features.build_input(blind, {'facts': [{'ref': 'fact:1'}]})
+    payload['search_memory'] = [{'result': {'history': [{'ref': 'memory:1'}]}}]
+    schema = features.response_schema(payload)['properties']
+    for option in ('option_A', 'option_B'):
+        expected = ['context:0', 'fact:1', 'memory:1', option]
+        for feature in schema[option]['properties']['features']['properties'].values():
+            for observation in feature['anyOf']:
+                assert observation['properties']['evidence_refs']['items']['enum'] == expected
+        for ref in expected:
+            value = response()
+            value[option]['features']['self_history_consistency'].update(
+                state='supported', evidence_refs=[ref])
+            assert features.parse_response(json.dumps(value), payload) == value
+        for ref in ('option_B' if option == 'option_A' else 'option_A',
+                    f'{option}:0', 'context:missing', 'fact:missing', 'memory:missing'):
+            value = response()
+            value[option]['features']['self_history_consistency']['evidence_refs'] = [ref]
+            with pytest.raises(ValueError, match='引用非法'):
+                features.parse_response(json.dumps(value), payload)
+
+
+@pytest.mark.parametrize('include_background', [False, True])
+def test_feature_schema_without_sources_allows_only_own_option(blind, include_background):
+    blind['context_original'] = []
+    payload = features.build_input(blind, {'facts': []})
+    if not include_background:
+        del payload['background']
+    schema = features.response_schema(payload)['properties']
+    assert separate.response_schema(separate.build_input(payload))['properties'][
+        'context_attribution']['maxItems'] == 0
+    value = response()
+    for option in ('option_A', 'option_B'):
+        for feature in schema[option]['properties']['features']['properties'].values():
+            judged, unjudged = feature['anyOf']
+            assert judged['properties']['evidence_refs']['items']['enum'] == [option]
+            assert unjudged['properties']['evidence_refs']['items']['enum'] == [option]
+        value[option]['features']['reply_internal_consistency'].update(
+            state='supported', evidence_refs=[option])
+    assert features.parse_response(json.dumps(value), payload) == value
+
+
+def test_feature_schema_without_payload_preserves_unconstrained_refs():
+    schema = features.response_schema()['properties']
+    for option in ('option_A', 'option_B'):
+        for feature in schema[option]['properties']['features']['properties'].values():
+            for observation in feature['anyOf']:
+                assert observation['properties']['evidence_refs']['items'] == {'type': 'string'}
+
+
+def test_separate_reply_extraction_uses_option_scoped_evidence_schema(blind):
+    payload = features.build_input(blind, {'facts': []})
+    attribution_value = {'context_attribution': []}
+    reply = response()
+    del reply['context_attribution']
+
+    class Client:
+        def run(self, prompt, schema):
+            assert set(schema['properties']) == {'option_A', 'option_B'}
+            for option in ('option_A', 'option_B'):
+                feature = schema['properties'][option]['properties']['features']['properties'][
+                    'self_history_consistency']
+                for observation in feature['anyOf']:
+                    assert observation['properties']['evidence_refs']['items']['enum'] == [
+                        'context:0', option]
+            return json.dumps(reply)
+
+    assert separate.extract_replies(Client(), payload, attribution_value) == response()
+
+
+@pytest.mark.parametrize('claim_mode', ['new_claim', 'new_commitment', 'other_reference', 'quotation'])
+def test_unverifiable_claims_keep_empty_context_refs(blind, claim_mode):
+    payload = features.build_input(blind, {'facts': []})
+    value = response()
+    value['option_A']['attribution_checks'] = [{
+        'claim': '无法从上文核验的说法', 'claim_mode': claim_mode,
+        'context_owner': 'unknown', 'context_refs': [],
+        'alignment': 'new_or_unverifiable', 'reason': '不反向伪造上文'}]
+    assert features.parse_response(json.dumps(value), payload) == value
 
 
 def test_attribution_cannot_merge_two_other_speakers(blind):
@@ -152,7 +255,8 @@ def test_attribution_cannot_merge_two_other_speakers(blind):
         features.parse_response(json.dumps(value), payload)
 
 
-@pytest.mark.parametrize('bad_refs', [[], ['option_A'], ['fact:1'], ['context:missing']])
+@pytest.mark.parametrize('bad_refs', [[], ['option_A'], ['option_B'], ['fact:1'],
+                                    ['memory:1'], ['context:missing'], ['context:0', 'option_A']])
 def test_ownership_shift_requires_context_not_reply_or_wiki(blind, bad_refs):
     payload = features.build_input(blind, {'facts': [{'ref': 'fact:1'}]})
     value = response()
@@ -301,6 +405,36 @@ def test_diagnostic_resume_reuses_requests_and_share_change_invalidates(
     blind['option_A'] = ['全新回复']
     inspection.inspect(*args, **staged_args)
     assert (separate_client.context_calls, separate_client.reply_calls) == (1, 3)
+
+
+def test_context_only_diagnostic_never_loads_share(monkeypatch, tmp_path, case, blind):
+    def reject_share(*args):
+        raise AssertionError('context-only diagnostics must not read Share')
+
+    monkeypatch.setattr(inspection.shares, 'load', reject_share)
+    monkeypatch.setattr(inspection.versions, 'judge_dir', lambda ref: {
+        'config': {'llm': {'model': 'synthetic-test'}}})
+    monkeypatch.setattr(inspection, 'saved_case', lambda *args: {
+        'case': case, 'mapping': {'blind_case': blind, 'human_option': 'A', 'candidate_option': 'B'},
+        'old_features': None, 'versions': {}, 'source_trace': 'a' * 32})
+
+    class Client:
+        def cache_identity(self):
+            return {'model': 'synthetic-test'}
+
+        def run(self, prompt, schema):
+            return json.dumps(response())
+
+    output = tmp_path / 'diagnostic'
+    for share_ref in (None, 'unused-share'):
+        report = inspection.inspect(tmp_path, case['case_id'], share_ref, 'j-0001',
+                                    output, client=Client(), conditions=['context_only'])
+        assert report['status'] == 'ok'
+        assert report['share_ref'] is report['share_sha256'] is report['projection'] is None
+        assert not report['formal_accuracy_evidence']
+    with pytest.raises(ValueError, match='背景诊断需要已冻结 Share'):
+        inspection.inspect(tmp_path, case['case_id'], None, 'j-0001', output,
+                           client=Client(), conditions=['with_wiki'])
 
 
 def test_separate_context_input_excludes_replies_background_and_labels(blind):

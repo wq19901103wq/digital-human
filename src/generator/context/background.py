@@ -35,6 +35,9 @@ _PLAN = '''为本人接下来回复聊天按需调用 search_memory(query, top_k
 
 def validate_policy(config):
     value = config.get('background')
+    from . import wiki_tools
+    if isinstance(value, dict) and value.get('policy') in wiki_tools.POLICIES:
+        return wiki_tools.validate_policy(config)
     if not isinstance(value, dict) or value.get('policy') != POLICY:
         raise ConfigError('Gen Share 必须显式指定 account_wiki_memory_v1')
     if set(value) != {'policy', 'memory'}:
@@ -44,6 +47,13 @@ def validate_policy(config):
             or not all(memory.get(k) for k in ('index', 'model', 'identity'))):
         raise ConfigError('Gen search_memory 必须冻结索引、模型路径及内容指纹')
     return value
+
+
+def create_background(config, share, sources):
+    from . import wiki_tools
+    policy = validate_policy(config)
+    cls = wiki_tools.Background if policy['policy'] in wiki_tools.POLICIES else Background
+    return cls(config, share, sources)
 
 
 def configure(model_ref, share_ref, index, model):

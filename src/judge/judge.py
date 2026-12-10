@@ -29,11 +29,73 @@ DEFAULT_TEMPLATE_PATH = Path(__file__).resolve().parents[2] / "prompts" / "judge
 
 
 def build_judge(settings: dict, info: dict):
+    """Build and validate once, then watch only direct runtime inputs."""
+    judge = _build_judge(settings, info)
+    if getattr(judge, '_material_seal', None) is not None:
+        from ..iteration.materials.seals import runtime_inputs
+        judge._material_seal = runtime_inputs(judge._material_seal)
+    from .parallel_transport import install
+    return install(judge)
+
+
+def _build_judge(settings: dict, info: dict):
     """按冻结版本选通道；Codex 裁判不经过生成器的 API 默认配置。"""
+    from .features import response_role_features, utterance_correction_features
+    if info['config'].get('feature_channel') == utterance_correction_features.CHANNEL:
+        from .scoring.utterance_correction_runtime import UtteranceCorrectionJudge
+        from .codex_transport import install
+        utterance_correction_features.require_policy(info['config'])
+        install()
+        return UtteranceCorrectionJudge(info['config'], info['dir'])
+    if info['config'].get('feature_channel') == response_role_features.CHANNEL:
+        from .scoring.response_role_runtime import ResponseRoleJudge
+        from .codex_transport import install
+        response_role_features.require_policy(info['config'])
+        install()
+        return ResponseRoleJudge(info['config'], info['dir'])
+    from .features import identity_background_features, identity_group_features, identity_ownership_features
+    if info['config'].get('feature_channel') == identity_background_features.CHANNEL:
+        identity_background_features.require_policy(info['config'])
+    if info['config'].get('feature_channel') == identity_group_features.CHANNEL:
+        identity_group_features.require_policy(info['config'])
+    if info['config'].get('feature_channel') == identity_ownership_features.CHANNEL:
+        identity_ownership_features.require_policy(info['config'])
     from ..iteration.shares import require_runtime
     require_runtime(info['config'])
     from . import normalize_mode
     from .corrected import MODE, CorrectedJudge
+    if 'ownership_role_correction' in info['config']:
+        from .scoring.ownership_roles import RoleVerifiedOwnershipJudge, validate_config
+        validate_config(info['config'])
+        from .codex_transport import install
+        install()
+        return RoleVerifiedOwnershipJudge(info['config'], info['dir'])
+    if 'ownership_semantics' in info['config']:
+        from .scoring.ownership_context import runtime_class
+        judge_class = runtime_class(info['config'])
+        from .codex_transport import install
+        install()
+        return judge_class(info['config'], info['dir'])
+    if 'ownership_schema' in info['config']:
+        from .scoring.ownership_schema import SharedEvidenceOwnershipJudge, validate_config
+        validate_config(info['config'])
+        from .codex_transport import install
+        install()
+        return SharedEvidenceOwnershipJudge(info['config'], info['dir'])
+    if 'ownership_output' in info['config']:
+        from .scoring.ownership_output import CompactOwnershipJudge, validate_config
+        validate_config(info['config'])
+        from .codex_transport import install
+        install()
+        return CompactOwnershipJudge(info['config'], info['dir'])
+    if 'feature_channel' in info['config']:
+        from .identity_channels import runtime_class
+        judge_class = runtime_class(info['config']['feature_channel'])
+        if normalize_mode(info['config'].get('mode')) != MODE:
+            raise ConfigError('联合特征只允许来源裁判的纯GBDT模式')
+        from .codex_transport import install
+        install()
+        return judge_class(info['config'], info['dir'])
     if normalize_mode(info["config"].get("mode")) == MODE:
         from .codex_transport import install
         install()

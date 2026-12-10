@@ -29,6 +29,7 @@ COMPATIBILITY = (
     ('src.generator.learned_selection', 'src.generator.fewshot.learned_selection'),
     ('src.judge.contribution', 'src.judge.scoring.contribution'),
     ('src.judge.ownership', 'src.judge.scoring.ownership'),
+    ('src.judge.identity_channels', 'src.judge.scoring.identity_channels'),
 )
 
 
@@ -115,7 +116,7 @@ def test_retired_implementations_have_no_production_imports():
 
 
 def test_domain_names_do_not_restore_redundant_or_misleading_packages():
-    retired = ('src/bootstrap/wiki', 'src/generator/fewshot_ranker', 'src/generator/fewshot/ranker',
+    retired = ('src/generator/fewshot_ranker', 'src/generator/fewshot/ranker',
                'src/judge/models', 'src/judge/training')
     assert all(not list((ROOT / folder).rglob('*.py')) for folder in retired)
     prefixes = tuple(folder.replace('/', '.') for folder in retired)
@@ -130,3 +131,13 @@ def test_training_inventory_uses_the_existing_retrieval_and_history_sources():
         'src/generator/fewshot/' + name
         for name in ('session.py', 'prepare.py', 'rank.py', 'recall_engines.py')}
     assert all(path.is_file() for path in samples.IMPLEMENTATION_FILES)
+
+
+@pytest.mark.parametrize('module', ('identity_features', 'identity_refined_features'))
+def test_identity_channel_tracks_real_scoring_source_files(module):
+    layout = {'context_schema': {'known_group_names': [], 'known_group_members': []},
+              'feature_names': [f'feature_{index}' for index in range(352)]}
+    channel = import_module('src.judge.features.' + module).channel_document(layout)
+    assert all((ROOT / 'src' / name).is_file() for name in channel['code'])
+    assert 'judge/scoring/identity_runtime.py' in channel['code']
+    assert all(not name.startswith('judge/models/') for name in channel['code'])

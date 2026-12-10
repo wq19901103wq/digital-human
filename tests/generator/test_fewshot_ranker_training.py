@@ -10,6 +10,7 @@ pytest.importorskip('xgboost')  # 可选重依赖
 from src.infrastructure.config import ConfigError
 from src.generator.fewshot import extraction
 from src.generator.fewshot import features
+from src.generator.fewshot import local_features
 from src.generator.fewshot import schema
 from src.generator.fewshot.training import optimization as training
 from src.infrastructure.storage import read_json
@@ -25,6 +26,93 @@ def record(i=1):
         chat_type='private', relationship='private', chat_name='chat', source_chat_id='chat',
         input_cutoff={'timestamp': i*100+10}, source_span={'end_timestamp': i*100+20},
         context_message_ids=[f'c{i}'], reply_message_ids=[f'a{i}'])
+
+
+def test_local_features_are_answer_blind_and_enforce_history_boundary():
+    target, historical = record(10), record()
+    original = local_features.combine(local_features.context(target), local_features.example(historical))
+    changed = deepcopy(target)
+    for key in ('human_reply', 'generated_reply', 'reply', 'z'):
+        changed[key] = 'TARGET_SECRET_CHANGED'
+    assert local_features.combine(local_features.context(changed), local_features.example(historical)) == original
+    assert 'SECRET' not in json.dumps(original)
+    historical['source_span']['end_timestamp'] = target['input_cutoff']['timestamp']
+    with pytest.raises(ConfigError, match='strictly earlier'):
+        local_features.combine(local_features.context(target), local_features.example(historical))
+    changed['context'][0]['timestamp'] = 10000
+    with pytest.raises(ConfigError, match='cutoff'):
+        local_features.context(changed)
+
+
+def test_local_assembly_reuses_examples_and_preserves_observation_order(monkeypatch):
+    target, historical = record(10), dict(record(), id='historical')
+    calls = []
+    original = local_features.example
+    def prepare(value):
+        calls.append(value['id'])
+        return original(value)
+    monkeypatch.setattr(local_features, 'example', prepare)
+    groups = [dict(target=target, candidates=[{'example': historical}], indices=[1]),
+              dict(target=record(11), candidates=[{'example': historical}], indices=[0])]
+    rows = local_features.assemble(groups)
+    assert calls == ['historical']
+    assert rows[0] == local_features.combine(local_features.context(record(11)), original(historical))
+    assert rows[1] == local_features.combine(local_features.context(target), original(historical))
+
+
+def test_local_comparison_reuses_control_and_completed_result(tmp_path, monkeypatch):
+    from src.generator.fewshot.training import local_comparison as comparison
+    source, reference, output = (tmp_path/name for name in ('source', 'reference', 'output'))
+    source.mkdir()
+    write_json(source/'completed.json', {})
+    manifest = dict(dataset={'frozen': 'dataset'})
+    write_json(reference/'manifest.json', dict(kind='cached_fewshot_architecture_comparison',
+        source_manifest_sha256=comparison.digest(manifest), dataset=manifest['dataset'],
+        source_completed_sha256=comparison.sha256_file(source/'completed.json')))
+    comparison.seal(reference, read_json(reference/'manifest.json'), [])
+    observations = [dict(target_id='t', example_id='e', z=1, split='validation', recall_rank=0)]
+    write_json(reference/'xgb_chat_pair'/'predictions.json', dict(rows=[dict(observations[0], logit=.25)]))
+    monkeypatch.setattr(comparison, 'load_completed', lambda path: (manifest, [], observations, {}, [], {}))
+    monkeypatch.setattr(comparison.local_features, 'assemble', lambda groups: [{'local': 'value'}])
+    fits = []
+    def fit(*args):
+        fits.append(True)
+        return {}, [.5], {'trials': []}
+    monkeypatch.setattr(comparison.boosting, 'train', fit)
+    monkeypatch.setattr(comparison.boosting, 'score_document', lambda *args: [.5])
+    monkeypatch.setattr(comparison, 'evaluate', lambda obs, scores, baseline: {'validation': {'scores': scores}})
+    result = comparison.run(source, reference, output)
+    assert result['methods']['xgb_semantic_saved']['validation']['scores'] == [.25]
+    assert result['methods']['xgb_local']['validation']['scores'] == [.5]
+    assert comparison.run(source, reference, output) == result
+    assert fits == [True] and result['new_model_requests'] == 0
+
+
+def test_local_profile_matches_saved_matrix_and_never_fills_missing_cache(monkeypatch):
+    from src.generator.fewshot.training import local_profile as profile
+    calls = []
+    tasks = {'key': {'frozen': 'request'}}
+    binding = dict(count=1, request_keys_sha256=profile.digest(sorted(tasks)))
+    def prepare(groups, identity):
+        calls.append('semantic')
+        return tasks, {}
+    def local(groups):
+        calls.append('local')
+        return [{'local': 'feature'}]
+    monkeypatch.setattr(profile.extraction, 'prepare', prepare)
+    monkeypatch.setattr(profile.extraction, 'cached', lambda *args: {'cached': 'feature'})
+    monkeypatch.setattr(profile.optimization, 'assemble', lambda *args: [{'saved': 'feature'}])
+    monkeypatch.setattr(profile.local_features, 'assemble', local)
+    ticks = iter(range(100))
+    monkeypatch.setattr(profile.time, 'perf_counter', lambda: next(ticks))
+    result = profile.measure([], {}, 'cache', [{'saved': 'feature'}], binding, repeats=2)
+    assert calls == ['semantic', 'local', 'local', 'semantic']
+    assert result['speedup'] == 3 and result['time_reduction_fraction'] == pytest.approx(2/3)
+    with pytest.raises(ConfigError, match='differs from saved'):
+        profile.measure([], {}, 'cache', [{'changed': 'feature'}], binding, repeats=2)
+    monkeypatch.setattr(profile.extraction, 'cached', lambda *args: None)
+    with pytest.raises(ConfigError, match='will not request a model'):
+        profile.measure([], {}, 'cache', [{'saved': 'feature'}], binding, repeats=2)
 
 
 def test_independent_views_keep_all_bubbles_and_reject_future_context():

@@ -65,6 +65,12 @@ def verify(directory, record, original, study, source_spec, arm):
     cfg, old_cfg = read(directory / 'config.json'), read(original / 'config.json')
     expected = {**old_cfg, 'decision_policy': 'gbdt_only', 'scorer_file': 'scorer.json',
         'assets': {**old_cfg['assets'], **additions, 'learning.json': sha256_file(directory / 'learning.json')}}
+    if 'context_render' in cfg:
+        from ..judge.corrected import CONTEXT_RENDER_LEGACY, CONTEXT_RENDER_SPEAKER_ROSTER
+        require(isinstance(cfg['context_render'], str) and cfg['context_render'] in
+                (CONTEXT_RENDER_LEGACY, CONTEXT_RENDER_SPEAKER_ROSTER),
+                'GBDT context rendering policy is unsupported')
+        expected['context_render'] = cfg['context_render']
     if 'ownership_correction' in cfg:
         from src.judge.scoring.ownership import validate_policy
         validate_policy(cfg['ownership_correction'])

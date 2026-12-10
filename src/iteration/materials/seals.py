@@ -1,4 +1,4 @@
-"""Cheap per-request material seals: full provenance check once, stamp watch after.
+"""Full provenance seals at validation; fixed direct-input watches during execution.
 
 实现自 src/iteration/learning_guard.py 迁入（检索/历史来源/材料验证三线模块化设计 §3）。
 """
@@ -15,7 +15,7 @@ def _require(value, message):
 
 
 class MaterialSeal:
-    """Cheap per-request check after a full provenance check at construction."""
+    """Capture the complete material and provenance inventory for validation."""
     def __init__(self, directory):
         self.directory = Path(directory)
         from src.data.history.sources import stamp
@@ -66,3 +66,46 @@ class RunSeal:
             seal.check()
         _require(all(stamp(p) == saved for p, saved in self.files.items()),
                  '运行中冻结输入变化；禁止继续请求、写入有效结果或晋级')
+
+
+class InputSeal:
+    """Watch only captured direct inputs, without traversing provenance or directories."""
+
+    def __init__(self, files):
+        self.files = dict(files)
+
+    def check(self):
+        from src.iteration.control import check
+        check()
+        from src.data.history.sources import stamp
+        _require(all(stamp(path) == saved for path, saved in self.files.items()),
+                 '运行中冻结输入变化；禁止继续请求、写入有效结果或晋级')
+
+
+def runtime_inputs(seal):
+    """Reuse pre-validation stamps; evidence is checked at entry, not per request.
+
+    Loaded model assets and data inputs remain watched. Historical evidence is
+    not read during inference and is checked again by creation/adoption gates.
+    """
+    if isinstance(seal, InputSeal):
+        return seal
+    if hasattr(seal, 'materials'):
+        files = dict(seal.files)
+        materials = seal.materials
+    elif hasattr(seal, 'stamps'):
+        files = {}
+        materials = [seal]
+    else:
+        files = dict(seal.files)
+        materials = []
+    for material in materials:
+        for name, saved in material.stamps.items():
+            path = material.directory / name
+            _require(path not in files or files[path] == saved,
+                     '同一冻结输入的来源封印不一致；禁止继续')
+            files[path] = saved
+    result = InputSeal(files)
+    if hasattr(seal, 'generation_permits'):
+        result.generation_permits = seal.generation_permits
+    return result

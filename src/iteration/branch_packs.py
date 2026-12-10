@@ -8,7 +8,9 @@ import time
 import uuid
 from threading import local
 
-from src.infrastructure.config import ConfigError, load_settings, sha256_file
+from src.infrastructure.config import ConfigError
+from src.infrastructure.config import load_settings
+from src.infrastructure.config import sha256_file
 from ..generator.generator import ReplyGenerator
 from ..llm import LLMRefusal, build_clients
 from src.infrastructure.tracing import CaseTrace
@@ -16,24 +18,46 @@ from . import acceptance, control, data_guard, datasets, experiment, gates, runt
 from .materials import validation
 from .materials.seals import RunSeal
 from .parallel import completed_map
-from src.infrastructure.storage import write_json, file_lock, read_json, write_once_json
+from src.infrastructure.storage import write_json
+from src.infrastructure.storage import file_lock
+from src.infrastructure.storage import read_json
+from src.infrastructure.storage import write_once_json
 
 
 _INVALID_GENERATION = "生成结果两次都无效（JSON 结构/非空/条数校验失败）"
 
 
 @versions.transaction
-def prepare_initial(kind='calibration', sample=None, reuse_generations=None):
+def prepare_initial(kind='calibration', sample=None, reuse_generations=None, *, reuse_original_fixed=False,
+                    candidate_ref=None, reuse_pack=None):
     """Freeze a complete development list before any transport call.
 
     Fixed replies are created only by a branch after binding its acceptance
     receipt. A standalone builder cannot expose the entire sealed pool.
     """
     current = versions.load_pointers()
+    if reuse_pack and (kind != 'calibration' or reuse_generations):
+        raise ConfigError('开发回复包复用只适用于 calibration，不能叠加生成实验复用')
+    if candidate_ref is not None and kind != 'validation':
+        raise ConfigError('指定验收 Judge 只适用于 validation')
+    if reuse_original_fixed and kind != 'validation':
+        raise ConfigError('原固定题复用只适用于 validation')
     if kind == 'validation':
+        candidate = versions.judge_dir(candidate_ref or current['iteration_judge'])
+        protocol = experiment._protocol_snapshot(load_settings())
         gates.require_fixed_entry('judge_eval', current['data'], current['production_judge'],
-                                  current['iteration_judge'], experiment._protocol_snapshot(load_settings()))
-        raise ConfigError('固定回复包必须由候选分支绑定验收批次后构建；请使用 iterate_branches.py')
+                                  candidate['id'], protocol)
+        if not reuse_original_fixed:
+            raise ConfigError('固定回复包必须由候选分支绑定验收批次后构建；请使用 iterate_branches.py')
+        total = acceptance.original_batch_size(current['data'])
+        if sample is not None and sample != total:
+            raise ConfigError('原固定题必须使用完整清单，禁止重新抽样')
+        spec = {'id': time.strftime('judge-fixed_test-%Y%m%d-%H%M%S-') + uuid.uuid4().hex[:8],
+                'kind': experiment.KIND_JUDGE_EVAL, 'data_ref': current['data'],
+                'baseline_ref': current['production_judge'], 'candidate_ref': candidate['id'],
+                'judge_ref': current['production_judge'], 'generator_ref': current['production_gen'],
+                'protocol': protocol}
+        return prepare_batch(acceptance.claim(spec), current, reuse_generations)
     if kind != 'calibration':
         raise ConfigError('未知回复包用途')
     from src.data.history.sources import load
@@ -50,6 +74,9 @@ def prepare_initial(kind='calibration', sample=None, reuse_generations=None):
     if reuse_generations:
         from . import generation_reuse
         recipe['generation_reuse'] = generation_reuse.prepare(recipe, cases, reuse_generations)
+    elif reuse_pack:
+        from . import generation_reuse
+        recipe['generation_reuse'] = generation_reuse.prepare_pack(recipe, cases, reuse_pack)
     ref = time.strftime('pack-calibration-%Y%m%d-%H%M%S-') + uuid.uuid4().hex[:8]
     directory = versions.PRIVATE / 'judge_eval' / ref
     runtime.freeze(directory)
@@ -113,7 +140,7 @@ def build(ref: str, workers: int = 1) -> None:
                 raise ConfigError("源包指纹不一致，拒绝续建")
             source = json.loads(source_path.read_text())
         else:
-            from ..history.sources import load
+            from src.data.history.sources import load
             source = {'data_ref': recipe['data_ref'], 'c0_gen_version': recipe['generator_ref'],
                       'rows': load(versions.data_version_dir(recipe['data_ref'])).role(recipe['purpose'])}
         cases = datasets.pack_cases(source)
@@ -151,7 +178,7 @@ def build(ref: str, workers: int = 1) -> None:
             try:
                 with trace.operation("generation", "baseline", 0, {"forced_reply": True}) as op:
                     if saved_generation is not None:
-                        from ..tracing import note
+                        from src.infrastructure.tracing import note
                         note('generation_reuse', saved_generation['source'])
                         result = saved_generation['result']
                     else:
@@ -195,19 +222,32 @@ def build(ref: str, workers: int = 1) -> None:
             write_json(directory / "progress.json", progress)
 
 
-def prepare_batch(receipt, current):
+def prepare_batch(receipt, current, reuse_generations=None):
     cases = acceptance.rows(receipt)
     ref = 'pack-validation-' + receipt['experiment_id']
     directory = versions.PRIVATE / 'judge_eval' / ref
-    recipe = {'data_ref': current['data'], 'generator_ref': current['production_gen'],
+    path = directory / 'recipe.json'
+    previous = read_json(path) if path.exists() else None
+    recipe = {'kind': 'judge_pack', 'purpose': 'fixed_test',
+              'data_ref': current['data'], 'generator_ref': current['production_gen'],
               'dataset': 'fixed_test', 'acceptance': receipt}
+    if previous is not None:
+        for key in ('kind', 'purpose'):
+            if key not in previous:
+                recipe.pop(key)
     info = versions.load_generator(recipe['generator_ref'])
     data = versions.data_version_dir(recipe['data_ref'])
     recipe['data_snapshot'] = data_guard.generation_snapshot(cases, data, [info['config']])
     recipe['learning_snapshot'] = validation.snapshot(current['data'], [info['dir']], 'fixed_test')
     validation.verify_generation(recipe, cases)
-    path = directory / 'recipe.json'
-    if path.exists() and json.loads(path.read_text()) != recipe:
+    if reuse_generations:
+        from . import generation_reuse
+        recipe['generation_reuse'] = generation_reuse.prepare(recipe, cases, reuse_generations)
+    elif previous is not None and previous.get('generation_reuse'):
+        from . import generation_reuse
+        recipe['generation_reuse'] = previous['generation_reuse']
+        generation_reuse.load(recipe, cases)
+    if previous is not None and previous != recipe:
         raise ConfigError('sealed validation recipe changed')
     if not path.exists():
         write_json(path, recipe)
@@ -236,7 +276,7 @@ def recover_terminal_failures(ref: str) -> dict:
                 raise ConfigError('源包指纹不一致，拒绝恢复')
             cases = datasets.pack_cases(read_json(path))
         else:
-            from ..history.sources import load
+            from src.data.history.sources import load
             cases = load(versions.data_version_dir(recipe['data_ref'])).role(recipe['purpose'])
         seal = validation.verify_generation(recipe, cases)
         info = versions.load_generator(recipe['generator_ref'])

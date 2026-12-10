@@ -4,9 +4,10 @@
 /private/
 /runs/
 /dashboard/
-/.env
-/.env.*
-!/.env.example
+.env
+.env.*
+*.env
+!.env.example
 /.venv/
 __pycache__/
 *.pyc
@@ -15,6 +16,18 @@ __pycache__/
 .DS_Store
 /.dashboard.pid
 logs/
+*.db
+*.db-wal
+*.db-shm
+*.db-journal
+*.sqlite
+*.sqlite3
+*.sqlite*-wal
+*.sqlite*-shm
+*.sqlite*-journal
+backups/
+*.bak
+*.bak.*
 
 # 单仓化边界：以下仅留本地，不进 git（公开仓即唯一仓库）
 AGENTS.md

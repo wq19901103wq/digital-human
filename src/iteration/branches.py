@@ -12,11 +12,12 @@ from src.infrastructure.config import ConfigError
 from src.infrastructure.config import load_settings
 from src.infrastructure.config import sha256_file
 from src.infrastructure.config import valid_name
-from . import datasets, experiment, gates, protocol, versions
+from . import datasets, experiment, gates, jobs as job_status, protocol, versions
 from src.infrastructure.storage import write_json
 
 _MISSING = object()
-_TERMINAL = {"rejected", "superseded", "promoted", "integrated", "conflict", "blocked", "development_accepted"}
+_RESULTS_ONLY = {"development_complete", "fixed_complete"}
+TERMINAL = _RESULTS_ONLY | {"rejected", "superseded", "promoted", "integrated", "conflict", "blocked", "development_accepted"}
 
 
 _name = valid_name
@@ -152,7 +153,8 @@ def submit(name: str, kind: str, change: str, *, overrides: dict | None = None,
            candidate_ref: str | None = None, development_pack: str | None = None,
            validation_pack: str | None = None, saved_draw_manifest: str | None = None,
            prompt_recipe: str | None = None, from_branch: str | None = None,
-           revalidate: bool = False) -> dict:
+           revalidate: bool = False, stage: str | None = None,
+           smoke: bool = False, auto_adopt: bool = False) -> dict:
     """创建/更新一个方向。每次提交冻结新的提案；已有在途实验保留。
 
     revalidate=True 仅允许在分支已完成开发晋级（stage_limit=fixed_test）且
@@ -174,9 +176,8 @@ def submit(name: str, kind: str, change: str, *, overrides: dict | None = None,
     current = basis()
     packs = {}
     if kind == "judge":
-        from . import acceptance
-        if not development_pack or (not validation_pack and not acceptance.exists(current['data'])):
-            raise ConfigError("Judge 分支必须同时提供开发校准包和固定验证包")
+        if not development_pack:
+            raise ConfigError("Judge 分支必须提供开发校准包")
         packs = {ds: _pack_info(ref, current, ds, sealed=ds == 'fixed_test') for ds, ref in
                  (("development", development_pack), ("fixed_test", validation_pack)) if ref}
     origin = current[f"production_{kind}"]
@@ -198,12 +199,12 @@ def submit(name: str, kind: str, change: str, *, overrides: dict | None = None,
     development_ref = accepted.get('candidate_ref') if accepted.get('basis') == current else origin
     before = _snapshot(kind, development_ref)
     if prompt_recipe:
-        from .training import mechanical_generator
-        candidate_ref = mechanical_generator(current['data'], before['config'], recipe=prompt_recipe)
+        from .training import generator_with_prompt_recipe
+        candidate_ref = generator_with_prompt_recipe(current['data'], development_ref, prompt_recipe)
     if candidate_ref:
         _name(candidate_ref)
         after = _snapshot(kind, candidate_ref)
-        if kind == "gen":
+        if kind == "gen" and not prompt_recipe:
             from .materials import validation
             validation.require_materials(current["data"], [_version(kind, candidate_ref)["dir"]])
     else:
@@ -233,7 +234,9 @@ def submit(name: str, kind: str, change: str, *, overrides: dict | None = None,
     if from_branch is not None:
         proposal['development_source'] = accepted
     write_json(rev_dir / f"{revision}.json", proposal)
-    state.update(revision=revision, paused=False)
+    state.update(revision=revision, paused=False,
+                 stage_limit=stage or ('fixed_test' if revalidate else 'development'),
+                 smoke=smoke, auto_adopt=auto_adopt)
     write_json(state_path, state)
     return proposal
 
@@ -315,9 +318,7 @@ def _new_round(state: dict, proposal: dict, current: dict) -> dict:
             record.update(baseline_ref=development_ref, candidate_ref=candidate)
             if state["kind"] == "judge":
                 from .branch_packs import prepare
-                record["packs"] = {ds: prepare(pack, current, ds)
-                                   for ds, pack in proposal["packs"].items()
-                                   if ds == 'development' or proposal['protocol'].get('gate_schema', 1) < 2}
+                record["packs"]["development"] = prepare(proposal["packs"]["development"], current, "development")
                 record['fixed_pack_source'] = proposal['packs'].get('fixed_test')
     except ConfigError as exc:
         record.update(phase="conflict" if "重放冲突" in str(exc) else "blocked", reason=str(exc))
@@ -338,11 +339,6 @@ def _ensure_trial(record: dict, dataset: str) -> Path:
         raise ConfigError("全量已前进，不能在过期轮次上创建新评测")
     smoke = dataset == "smoke"
     actual_dataset = "development" if smoke or dataset == "entry" else dataset
-    if dataset == "development":
-        check = experiment.load_experiment(_trial_id(record, "smoke"))
-        result = experiment.state_of(check)
-        if result.get("status") != "finished" or result.get("metrics", {}).get("failures") != 0:
-            raise ConfigError("冒烟未完成或仍有失败，禁止启动开发全量")
     entry = None
     if dataset == "fixed_test":
         dev = experiment.load_experiment(_development_id(record))
@@ -405,6 +401,7 @@ def _ensure_trial(record: dict, dataset: str) -> Path:
             spec['saved_draw_replay'] = checked
     else:
         from .data_guard import generation_snapshot
+        spec["trigger_preflight"] = False
         spec["data_snapshot"] = generation_snapshot(cases[:2] if smoke else cases, data_dir,
                                                      [baseline["config"], candidate["config"]])
     if record['protocol'].get('gate_schema', 1) >= 2:
@@ -456,7 +453,7 @@ def promote_experiment(exp_id: str) -> dict:
             branch_state['development'] = {'candidate_ref': spec['candidate_ref'], 'basis': record['basis'],
                                            'experiment_id': exp_id}
             write_json(_root(record['name']) / 'state.json', branch_state)
-            if branch_state.get('stage_limit') == 'development':
+            if branch_state.get('stage_limit', 'development') == 'development':
                 record.update(phase='development_accepted', reason='已保留有收益的开发版；本分支仅运行开发比较')
                 _save_round(record)
         return ptr  # 各分支保留自己的开发版，不争抢共享 iteration 指针。
@@ -500,33 +497,48 @@ def _fixed_job(record):
     path = versions.PRIVATE / 'experiments' / _trial_id(record, 'fixed_test')
     if (path / 'spec.json').exists():
         return {'kind': 'experiment', 'id': path.name}
-    if record['protocol'].get('gate_schema', 1) >= 2:
-        if record['kind'] == 'judge' and 'fixed_test' not in record['packs']:
-            # Check before binding the reusable fixed set. Once bound, polling the
-            # same pack does not reconstruct development evidence repeatedly.
+    if record['kind'] == 'judge' and 'fixed_test' not in record['packs']:
+        if record['protocol'].get('gate_schema', 1) >= 2:
             _entry(record, required=True)
-            from .branch_packs import prepare, prepare_batch
-            from . import acceptance
-            source = record['fixed_pack_source']
-            if source is None:
-                receipt = acceptance.claim(_acceptance_spec(record))
-                record['packs']['fixed_test'] = prepare_batch(receipt, record['basis'])
-                _save_round(record)
-                return {'kind': 'pack', 'id': record['packs']['fixed_test']}
+        from .branch_packs import prepare, prepare_batch
+        from . import acceptance
+        source = record.get('fixed_pack_source')
+        if source is None:
+            if not acceptance.exists(record['basis']['data']):
+                raise ConfigError('Judge 固定验收需要验证包或固定题清单')
+            receipt = acceptance.claim(_acceptance_spec(record))
+            record['packs']['fixed_test'] = prepare_batch(receipt, record['basis'])
+        else:
             if 'sealed_basis' in source:
                 checked = _pack_info(source['ref'], source['sealed_basis'], 'fixed_test')
                 if checked['sha256'] != source['sha256']:
                     raise ConfigError('原评估包已变化，禁止偷偷换样本')
             record['packs']['fixed_test'] = prepare(source, record['basis'], 'fixed_test')
-            _save_round(record)
-        pack = record['packs'].get('fixed_test')
-        if pack and not (versions.PRIVATE / 'judge_eval' / pack / 'pack.json').exists():
-            return {'kind': 'pack', 'id': pack}
+        _save_round(record)
+    pack = record['packs'].get('fixed_test')
+    if pack:
+        job = {'kind': 'pack', 'id': pack}
+        task = job_status.snapshot(job)
+        if task['active'] or not task['finished']:
+            return job
     return {'kind': 'experiment', 'id': _ensure_trial(record, 'fixed_test').name}
 
 
+def _phase_job(record):
+    phase = record['phase']
+    if phase == 'preparing':
+        pack = record['packs'].get('development')
+        return {'kind': 'pack', 'id': pack} if pack else None
+    job = {'kind': 'experiment', 'id': _trial_id(record, phase)}
+    if phase == 'fixed_test' and not (job_status.directory(job) / 'spec.json').exists():
+        pack = record['packs'].get('fixed_test')
+        if pack:
+            return {'kind': 'pack', 'id': pack}
+    return job
+
+
 @versions.transaction
-def advance(name: str | None = None) -> list[dict]:
+def advance(name: str | None = None, *, waiting: set | None = None) -> list[dict]:
     """推进所有分支的状态机，返回可调度任务；模型调用均在锁外的独立进程。"""
     jobs = []
     for path in sorted((versions.PRIVATE / "branches").glob("*/state.json")):
@@ -539,43 +551,75 @@ def advance(name: str | None = None) -> list[dict]:
         proposal = _read(root / "revisions" / f"{state['revision']}.json")
         record = round_of(f"{state['name']}/{state['rounds'][-1]}") if state["rounds"] else None
         current = basis()
+        stage_limit = state.get('stage_limit', 'development')
+        smoke = state.get('smoke', False)
+        auto_adopt = state.get('auto_adopt', False)
         if record and versions.load_pointers().get("branch_promotions", {}).get(
                 _trial_id(record, "fixed_test")) == record.get("candidate_ref") and record.get("candidate_ref"):
             record["phase"] = "promoted"
             _save_round(record)
-        if record and record["phase"] not in _TERMINAL:
-            exp_id = _trial_id(record, record["phase"] if record["phase"] != "preparing" else "smoke")
-            exp_path = versions.PRIVATE / "experiments" / exp_id
-            running = (exp_path / "spec.json").exists() and experiment.state_of(exp_path).get("status") != "finished"
-            if record["basis"] != current or record["revision"] != state["revision"]:
-                # 已开始的轮次继续保留/完成自己的快照；不把新旧基线结果混写。
-                from src.infrastructure.storage import locked
-                from .progress import is_active
-                if running and (locked(exp_path / ".run.lock") or
-                                is_active(experiment.state_of(exp_path).get("progress", {}))):
+        if record and record["phase"] not in TERMINAL:
+            phase = record['phase']
+            job = _phase_job(record)
+            task = job_status.snapshot(job) if job else {}
+            stale = record['basis'] != current or record['revision'] != state['revision']
+            limited = ((phase == 'smoke' and not smoke) or
+                       (phase in ('entry', 'fixed_test') and stage_limit == 'development'))
+            if task.get('active') and (stale or limited or task['finished']):
+                if waiting is not None:
+                    waiting.add((job['kind'], job['id']))
+                continue
+            if stale:
+                if (record['revision'] == state['revision'] and job and job['kind'] == 'experiment'
+                        and task['finished'] and (phase == 'fixed_test' or
+                            (phase == 'development' and stage_limit == 'development'))):
+                    record.update(phase='fixed_complete' if phase == 'fixed_test' else 'development_complete',
+                                  reason='对照已完成，保留原基线结果')
+                    _save_round(record)
                     continue
                 record.update(phase="superseded", reason="全量或提案已更新，开启新轮次")
                 _save_round(record)
-        if record and record["phase"] in _TERMINAL:
+        if record and record["phase"] in TERMINAL:
             if record["revision"] == state["revision"] and (record["basis"] == current or
-                                                             record["phase"] in {"promoted", "integrated"}):
+                    record["phase"] in _RESULTS_ONLY | {"promoted", "integrated"}):
                 continue
             record = None
         if record is None:
             record = _new_round(state, proposal, current)
-        if record["phase"] in _TERMINAL:
+        if record["phase"] in TERMINAL:
             continue
         try:
             if record["phase"] == "preparing":
-                pending = [pack for pack in record["packs"].values()
-                           if not (versions.PRIVATE / "judge_eval" / pack / "pack.json").exists()]
-                if pending:
-                    jobs.extend({"kind": "pack", "id": pack} for pack in pending)
-                    continue
-                record["phase"] = "smoke"
+                pack = record["packs"].get("development")
+                if pack:
+                    job = {"kind": "pack", "id": pack}
+                    task = job_status.snapshot(job)
+                    if not task['finished'] or task['active']:
+                        jobs.append(job)
+                        continue
+                record["phase"] = "smoke" if smoke else "development"
                 _save_round(record)
+            if record["phase"] == "smoke":
+                development = versions.PRIVATE / "experiments" / _trial_id(record, "development")
+                if not smoke or (development / "spec.json").exists():
+                    job = {'kind': 'experiment', 'id': _trial_id(record, 'smoke')}
+                    if job_status.snapshot(job)['active']:
+                        if waiting is not None:
+                            waiting.add((job['kind'], job['id']))
+                        continue
+                    record["phase"] = "development"
+                    _save_round(record)
             dataset = record["phase"]
-            if state.get('stage_limit') == 'development' and dataset in ('entry', 'fixed_test'):
+            if stage_limit == 'development' and dataset in ('entry', 'fixed_test'):
+                job = _phase_job(record)
+                if dataset == 'fixed_test' and job['kind'] == 'experiment' and job_status.snapshot(job)['finished']:
+                    record.update(phase='fixed_complete', reason='固定验收已完成')
+                else:
+                    development = experiment.load_experiment(_development_id(record))
+                    result = experiment.state_of(development)
+                    record.update(phase='development_complete', resume_phase=dataset,
+                                  reason=result.get('reason', '开发对照已完成'))
+                _save_round(record)
                 continue
             if dataset == 'fixed_test':
                 job = _fixed_job(record)
@@ -586,8 +630,13 @@ def advance(name: str | None = None) -> list[dict]:
             else:
                 exp_path = _ensure_trial(record, dataset)
             result = experiment.state_of(exp_path)
+            job = {"kind": "experiment", "id": exp_path.name}
             if result.get("status") != "finished":
-                jobs.append({"kind": "experiment", "id": exp_path.name})
+                jobs.append(job)
+                continue
+            if job_status.snapshot(job)['active']:
+                if waiting is not None:
+                    waiting.add((job['kind'], job['id']))
                 continue
             if dataset == "smoke":
                 if result.get("metrics", {}).get("failures") != 0:
@@ -597,18 +646,26 @@ def advance(name: str | None = None) -> list[dict]:
                 development = _ensure_trial(record, "development")
                 jobs.append({"kind": "experiment", "id": development.name})
                 continue
+            if dataset == 'development' and stage_limit == 'development' and not auto_adopt:
+                record.update(phase='development_complete', reason=result.get('reason', '开发对照已完成'))
+                _save_round(record)
+                continue
+            if dataset == 'fixed_test' and not auto_adopt:
+                record.update(phase='fixed_complete', reason=result.get('reason', '固定验收已完成'))
+                _save_round(record)
+                continue
             if dataset in ('development', 'entry') and record['protocol'].get('gate_schema', 1) >= 2:
                 if dataset == 'development':
                     if result.get('verdict') != 'merge_to_iteration_baseline':
                         record.update(phase='rejected', reason=result.get('reason', '未达开发晋级门槛'))
                         _save_round(record)
                         continue
-                    if state.get('development', {}).get('experiment_id') == exp_path.name:
-                        _accepted_source(state['name'], state['kind'], current)
-                    else:
-                        promote_experiment(exp_path.name)
-                    # Incremental gains must be verified against production directly; never add them.
-                    if state.get('stage_limit') == 'development':
+                    if auto_adopt:
+                        if state.get('development', {}).get('experiment_id') == exp_path.name:
+                            _accepted_source(state['name'], state['kind'], current)
+                        else:
+                            promote_experiment(exp_path.name)
+                    if stage_limit == 'development':
                         record.update(phase='development_accepted', reason='已保留有收益的开发版；本分支仅运行开发比较')
                         _save_round(record)
                         continue
@@ -631,9 +688,13 @@ def advance(name: str | None = None) -> list[dict]:
                     _save_round(record)
                     jobs.append(_fixed_job(record))
                 else:
-                    record.update(phase='development_accepted', reason=
-                        f"已保留开发版；对生产版确认净胜 {receipt['net_win_confirmed']:+d}/{receipt['pairs']}，"
-                        f"固定准入需 +{receipt['required_net_win']}，等待下一次改动")
+                    accepted = _read(path).get('development', {})
+                    adopted = (accepted.get('candidate_ref') == record['candidate_ref'] and
+                               accepted.get('basis') == record['basis'] and
+                               accepted.get('experiment_id') == _development_id(record))
+                    record.update(phase='development_accepted' if adopted else 'development_complete',
+                                  reason=f"对生产版确认净胜 {receipt['net_win_confirmed']:+d}/{receipt['pairs']}，"
+                                         f"固定准入需 +{receipt['required_net_win']}")
                     _save_round(record)
             else:
                 required = 'merge_to_iteration_baseline' if dataset == 'development' else 'adopt'
@@ -641,9 +702,10 @@ def advance(name: str | None = None) -> list[dict]:
                     record.update(phase='rejected', reason=result.get('reason', '未达晋升门槛'))
                     _save_round(record)
                 elif dataset == 'development':
-                    promote_experiment(exp_path.name)
-                    if state.get('stage_limit') == 'development':
-                        record.update(phase='development_accepted', reason='已保留有收益的开发版；本分支仅运行开发比较')
+                    if auto_adopt:
+                        promote_experiment(exp_path.name)
+                    if stage_limit == 'development':
+                        record.update(phase='development_complete', reason=result.get('reason', '开发对照已完成'))
                         _save_round(record)
                         continue
                     record['phase'] = 'fixed_test'
@@ -670,20 +732,35 @@ def fresh_jobs(jobs: list[dict]) -> list[dict]:
 
 
 @versions.transaction
-def set_stage_limit(name: str, stage: str) -> None:
-    if stage not in {'development', 'fixed_test'}:
+def set_stage_limit(name: str, stage: str | None = None, *, smoke: bool | None = None,
+                    auto_adopt: bool | None = None) -> None:
+    if stage is not None and stage not in {'development', 'fixed_test'}:
         raise ConfigError('stage limit must be development or fixed_test')
     path = _root(name) / 'state.json'
     state = _read(path)
-    if stage == 'fixed_test' and state.get('stage_limit') == 'development' and state['rounds']:
+    if stage is not None:
+        state['stage_limit'] = stage
+    if smoke is not None:
+        state['smoke'] = smoke
+    if auto_adopt is not None:
+        state['auto_adopt'] = auto_adopt
+    if state['rounds']:
         record = round_of(f"{name}/{state['rounds'][-1]}")
-        if record['phase'] == 'development_accepted':
-            # Reuse the finished trial; advance still checks its evidence and
-            # production entry gate before allocating a fixed batch.
-            record['phase'] = 'development'
-            record.pop('reason', None)
-            _save_round(record)
-    state['stage_limit'] = stage
+        if record['revision'] == state['revision']:
+            phase = record['phase']
+            resume = None
+            if phase == 'development_accepted' and stage == 'fixed_test':
+                resume = 'development'
+            elif record['basis'] == basis():
+                if phase == 'development_complete' and (stage == 'fixed_test' or auto_adopt is True):
+                    resume = record.get('resume_phase', 'development') if stage == 'fixed_test' else 'development'
+                elif phase == 'fixed_complete' and state.get('stage_limit') == 'fixed_test' and auto_adopt is True:
+                    resume = 'fixed_test'
+            if resume:
+                record['phase'] = resume
+                record.pop('resume_phase', None)
+                record.pop('reason', None)
+                _save_round(record)
     write_json(path, state)
 
 
@@ -699,7 +776,7 @@ def set_paused(name: str, paused: bool) -> None:
                     record.get('baseline_ref') and not any(
                         (versions.PRIVATE / 'experiments' / _trial_id(record, stage) / 'spec.json').exists()
                         for stage in ('smoke', 'development', 'entry', 'fixed_test')):
-                phase = 'smoke'  # Legacy block before the first experiment was created.
+                phase = 'preparing'  # Legacy block before the first experiment was created.
             if phase not in {'preparing', 'smoke', 'development', 'entry', 'fixed_test'}:
                 raise ConfigError('blocked round has no recoverable stage; submit a corrected proposal')
             record.update(phase=phase)

@@ -19,6 +19,14 @@ def main(argv=None):
     actions = parser.add_subparsers(dest='action', required=True)
     freeze = actions.add_parser('freeze')
     freeze.add_argument('--source', type=Path, required=True)
+    library = actions.add_parser('freeze-wiki', help='冻结目录中已完成且归属明确的 Wiki 材料')
+    library.add_argument('--catalog', type=Path, required=True)
+    library.add_argument('--self-account', required=True)
+    library.add_argument('--source-sha256', help='混合来源目录中显式选择生成器绑定的原始消息 SHA256')
+    profile = actions.add_parser('add-self-profile', help='冻结以本人原始消息为来源的精简基础资料')
+    profile.add_argument('--share', required=True)
+    profile.add_argument('--data', required=True)
+    profile.add_argument('--facts', type=Path, required=True)
     actions.add_parser('list')
     show = actions.add_parser('show')
     show.add_argument('ref')
@@ -31,11 +39,30 @@ def main(argv=None):
     configure.add_argument('--share', required=True)
     configure.add_argument('--memory-index', type=Path, required=True)
     configure.add_argument('--memory-model', type=Path, required=True)
+    tools = actions.add_parser('configure-gen-wiki', help='冻结本人身份常驻、按需查询 Wiki 的候选')
+    tools.add_argument('--model', required=True)
+    tools.add_argument('--share', required=True)
+    tools.add_argument('--self-name', required=True)
+    tools.add_argument('--self-account', required=True)
+    from src.generator.context.wiki_tools import POLICY, POLICIES
+    tools.add_argument('--policy', choices=POLICIES, default=POLICY)
+    judge = actions.add_parser('configure-judge', help='冻结本人身份与按题 Wiki 资料的 Judge 候选')
+    judge.add_argument('--model', required=True)
+    judge.add_argument('--share', required=True)
+    judge.add_argument('--data', required=True)
+    judge.add_argument('--self-name', required=True)
+    judge.add_argument('--self-account', required=True)
     args = parser.parse_args(argv)
     versions.switch_instance(args.instance)
     if args.action == 'freeze':
         ref = shares.create(args.source)
         result = shares.load(ref)['manifest']
+    elif args.action == 'freeze-wiki':
+        from src.share.library import freeze
+        result = freeze(args.catalog, args.self_account, source_sha256=args.source_sha256)
+    elif args.action == 'add-self-profile':
+        from src.share.self_profile import freeze
+        result = freeze(args.share, args.data, args.facts)
     elif args.action == 'show':
         result = shares.load(args.ref)['manifest']
     elif args.action == 'bind':
@@ -46,6 +73,16 @@ def main(argv=None):
         result = {'kind': 'gen', 'version': configure(args.model, args.share,
                   args.memory_index, args.memory_model), 'share_ref': args.share,
                   'pointers_changed': False, 'runtime_policy': 'account_wiki_memory_v1'}
+    elif args.action == 'configure-gen-wiki':
+        from src.generator.context.wiki_tools import configure
+        result = {'kind': 'gen', 'version': configure(args.model, args.share,
+                  args.self_name, args.self_account, policy=args.policy), 'share_ref': args.share,
+                  'pointers_changed': False, 'runtime_policy': args.policy}
+    elif args.action == 'configure-judge':
+        from src.judge.background import configure, POLICY
+        result = {'kind': 'judge', 'version': configure(args.model, args.share, args.data,
+                  args.self_name, args.self_account), 'share_ref': args.share,
+                  'pointers_changed': False, 'runtime_policy': POLICY}
     else:
         result = shares.inventory()
     print(json.dumps(result, ensure_ascii=False, indent=2))

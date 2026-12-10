@@ -1,6 +1,7 @@
 """Recovery, source-preserving derivation, migration and live workflow contracts."""
 import json
 import os
+import shutil
 from collections import Counter
 from datetime import datetime, timezone
 
@@ -10,7 +11,8 @@ from leakage_support import historical
 from test_leakage_guards import env as _env_fixture
 
 from src.data import history_build as history
-from src.infrastructure.config import ConfigError, sha256_file
+from src.infrastructure.config import ConfigError
+from src.infrastructure.config import sha256_file
 from src.data.history.sources import load
 from src.iteration import baseline, branches, datasets, journal, protocol, task_state, training_evidence, versions
 from src.iteration.materials import validation
@@ -106,6 +108,33 @@ def test_migration_is_explicit_atomic_and_not_a_performance_promotion(env):
     assert baseline.apply(receipt.stem) == adopted
 
 
+def test_migration_proof_reuses_disk_sources_without_changing_evidence(env, monkeypatch):
+    from src.generator import history_sources
+
+    dirs = [env.gdir, versions.judge_dir('j-0001')['dir']]
+    expected = validation.snapshot('d-test', dirs, 'development')
+    history_sources._load.cache_clear()
+    readers = []
+    original_role = history_sources.HistorySources.role
+
+    def no_full_memory_load(*args, **kwargs):
+        pytest.fail('migration must not load all raw messages into memory')
+
+    def role(source, *args, **kwargs):
+        readers.append(source._disk_reader)
+        return original_role(source, *args, **kwargs)
+
+    monkeypatch.setattr(history_sources.HistorySources, '__init__', no_full_memory_load)
+    monkeypatch.setattr(history_sources.HistorySources, 'role', role)
+    proof, seal = baseline._proof(versions.load_pointers())
+    assert proof == expected
+    assert readers and all(reader.closed for reader in readers)
+    assert history_sources._load.cache_info().currsize == 0
+    assert history_sources.HistorySources.__init__ is no_full_memory_load
+    seal.check()
+    assert not env.calls
+
+
 @pytest.mark.parametrize('change', ['pointer', 'material'])
 def test_migration_rechecks_receipt_before_switch(env, change):
     receipt = baseline.prepare('d-test', 'g-0001', 'j-0001', reason='核验迁移')
@@ -117,6 +146,68 @@ def test_migration_rechecks_receipt_before_switch(env, change):
     with pytest.raises(ConfigError):
         baseline.apply(receipt.stem)
     assert versions.load_pointers() == before
+
+
+@pytest.mark.parametrize('role', [None, 'iteration'])
+def test_generator_migration_preserves_other_pointers_and_supports_rollback(env, role):
+    shutil.copytree(env.gdir, versions.GEN_ROOT / 'g-0002')
+    before = {**versions.load_pointers(), 'iteration_judge': 'j-development',
+              'baseline_migration': 'previous-migration',
+              'branch_promotions': {'previous': 'g-0001'}}
+    versions.save_pointers(before)
+    options = {} if role is None else {'role': role}
+    path = baseline.prepare_generator('g-0002', reason='用户明确选择生成器起点', **options)
+    original = path.read_bytes()
+    receipt = json.loads(original)
+    assert versions.load_pointers() == before
+    assert receipt['kind'] == 'generator_baseline_migration'
+    assert receipt['performance_claim'] is False
+    assert receipt['before'] == before
+    expected = {key: value for key, value in before.items() if key != 'baseline_migration'}
+    expected['iteration_gen'] = 'g-0002'
+    if role is None:
+        expected['production_gen'] = 'g-0002'
+        assert 'generator_role' not in receipt  # Existing receipts remain supported.
+    else:
+        assert receipt['generator_role'] == 'iteration'
+    assert receipt['after'] == expected
+    adopted = baseline.apply(path.stem)
+    assert adopted == {**expected, 'baseline_migration': path.stem}
+    assert baseline.apply(path.stem) == adopted
+    assert baseline.rollback(path.stem, reason='撤销') == before
+    assert baseline.rollback(path.stem, reason='恢复') == before
+    assert path.read_bytes() == original
+    assert not env.calls
+
+
+@pytest.mark.parametrize('role', ['both', 'iteration'])
+@pytest.mark.parametrize('change', ['iteration_judge', 'metadata', 'config', 'material'])
+def test_generator_migration_rejects_stale_pointers_or_target_materials(env, change, role):
+    target = versions.GEN_ROOT / 'g-0002'
+    shutil.copytree(env.gdir, target)
+    path = baseline.prepare_generator('g-0002', reason='核验生成器迁移', role=role)
+    original = path.read_bytes()
+    if change == 'iteration_judge':
+        versions.save_pointers({**versions.load_pointers(), 'iteration_judge': 'j-newer'})
+    elif change == 'metadata':
+        versions.save_pointers({**versions.load_pointers(), 'branch_promotions': {'new': 'g-0001'}})
+    elif change == 'config':
+        config = json.loads((target / 'config.json').read_text())
+        config['llm']['model'] = 'fake-newer'
+        write_json(target / 'config.json', config)
+    else:
+        (target / 'persona.md').write_text('unproven future fact')
+    before = versions.load_pointers()
+    with pytest.raises(ConfigError):
+        baseline.apply(path.stem)
+    assert versions.load_pointers() == before
+    assert path.read_bytes() == original
+
+
+def test_generator_migration_requires_reason(env):
+    with pytest.raises(ConfigError, match='必须说明原因'):
+        baseline.prepare_generator('g-0001', reason=' ')
+    assert not (versions.PRIVATE / 'baseline_migrations').exists()
 
 
 def test_rollback_restores_exact_pointer_tuple_and_preserves_migration(env):

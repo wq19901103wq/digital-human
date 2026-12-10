@@ -340,9 +340,12 @@ def test_learned_judge_closure_change_cannot_reuse(materials, learned_judge, tar
 def test_learned_judge_frozen_input_change_fails_closed(materials, learned_judge):
     with material_reuse.verified_materials(materials.module):
         materials.module.require_materials('current', [learned_judge.directory])
+    expected = config.sha256_file(learned_judge.input)
     learned_judge.input.write_text('changed input')
-    with material_reuse.verified_materials(materials.module), pytest.raises(ConfigError, match='frozen input'):
+    with material_reuse.verified_materials(materials.module), pytest.raises(ConfigError, match='frozen input') as error:
         materials.module.require_materials('current', [learned_judge.directory])
+    assert f'path={learned_judge.input}' in str(error.value)
+    assert f'expected={expected}' in str(error.value)
     assert len(materials.calls) == 1
 
 

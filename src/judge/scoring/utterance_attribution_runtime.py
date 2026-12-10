@@ -1,0 +1,57 @@
+"""Independent utterance observations; the fitted GBDT is the sole decision."""
+from __future__ import annotations
+
+import json
+from pathlib import Path
+
+from src.infrastructure.config import ConfigError, sha256_file
+from src.iteration.materials.seals import MaterialSeal
+from src.judge.background import Background
+from src.judge.corrected import CodexJudgeClient, RUNTIME_PATH
+from src.judge.features import utterance_attribution_features as channel
+from src.judge.gbdt import GBDTScorer
+from src.judge.lr_retrain import LRJudge
+
+
+class UtteranceAttributionGBDTJudge(LRJudge):
+    decision_policy = 'gbdt_only'
+
+    def __init__(self, config, version_dir, *, feature_client=None, replay=None):
+        channel.require_policy(config, replay=replay)
+        from src.share.versions import require_runtime
+        require_runtime(config)
+        directory = Path(version_dir)
+        self.config = config
+        self.replay = None
+        self.source_check = None
+        self.on_progress = None
+        self.last_verdict = {}
+        self._material_seal = MaterialSeal(directory)
+        if sha256_file(RUNTIME_PATH) != config.get('runtime_sha256'):
+            raise ConfigError('言论归属基础runtime与冻结版本不符')
+        assets = config.get('assets', {})
+        if not {'base_layout.json', 'feature_channel.json', 'scorer.json'} <= assets.keys():
+            raise ConfigError('言论归属缺少冻结布局、通道或GBDT资产')
+        for name, digest in assets.items():
+            if Path(name).name != name or name in ('', '.', '..') or sha256_file(directory / name) != digest:
+                raise ConfigError('言论归属冻结资产不匹配：' + name)
+        layout = json.loads((directory / 'base_layout.json').read_text())
+        self.model = channel.load_layout(layout)
+        from .identity_bindings import bound_channel
+        self.channel = bound_channel(json.loads((directory / 'feature_channel.json').read_text()),
+                                     channel.channel_document(layout))
+        self.scorer = GBDTScorer(json.loads((directory / 'scorer.json').read_text()))
+        if self.scorer.dimensions != len(self.channel['feature_names']):
+            raise ConfigError('言论归属GBDT必须匹配完整特征布局')
+        self.background = Background(channel.compatible_config(config))
+        self.feature_client = feature_client or CodexJudgeClient(config['feature_llm'])
+        self._check_sources()
+
+    def extract_features(self, blind):
+        return channel.extract(self.feature_client, blind, self._check_sources)
+
+    def probability_a(self, features, blind, metadata):
+        left, right = channel.option_vectors(self.model, features, blind, metadata)
+        if len(left) != self.scorer.dimensions or len(right) != self.scorer.dimensions:
+            raise ConfigError('言论归属GBDT推理向量维度不符')
+        return float(self.scorer.probability_a(left[None, :], right[None, :])[0])

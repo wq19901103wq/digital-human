@@ -284,8 +284,7 @@ def fixed_entry(kind: str, data_ref: str, baseline_ref: str, candidate_ref: str,
                 spec.get('smoke') or spec.get('candidate_ref') != candidate_ref or
                 (evidence_id and path.parent.name != evidence_id)):
             continue
-        if spec.get('data_ref') == data_ref or (kind == 'gen_ab' and
-                datasets.fixed_refresh_compatible(spec['data_ref'], data_ref)):
+        if spec.get('data_ref') == data_ref or datasets.fixed_refresh_compatible(spec['data_ref'], data_ref):
             candidates.append((path.parent, spec))
     if kind == 'judge_eval' and development_pack is None and candidates:
         development_pack = candidates[0][1].get('pack_ref')

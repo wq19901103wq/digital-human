@@ -193,9 +193,11 @@ def test_changed_reconstruction_helper_blocks_verified_ranker_reuse(tmp_path, mo
     result = {'verified': True}
     monkeypatch.setattr(provenance, '_verified', {key: ({path: stamp(path) for path in paths}, result)})
     assert provenance.reconstruct(model, 'data') is result
-    (tmp_path / PREFIX / 'training' / (helper + '.py')).write_text('changed')
-    with pytest.raises(ConfigError, match='Ranker evidence changed after loading'):
+    changed = tmp_path / PREFIX / 'training' / (helper + '.py')
+    changed.write_text('changed')
+    with pytest.raises(ConfigError, match='Ranker evidence changed after loading') as error:
         provenance.reconstruct(model, 'data')
+    assert str(changed) in str(error.value)
 
 
 if __name__ == '__main__':

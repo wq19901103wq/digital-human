@@ -127,11 +127,13 @@ class RecordedCalls:
         calls = {}
         active_key = None
         matched_key = False
+        validation_call_id = None
         for event_index, event in enumerate(operation.get('events', [])):
             kind, data = event.get('kind'), event.get('data', {})
             if kind in ('cache_lookup', 'cache_hit') and data.get('layer') == 'llm_request':
                 active_key = data.get('key')
                 matched_key |= active_key == request_key
+                validation_call_id = None
             include = request_key is None or active_key == request_key
             if kind in ('llm', 'codex') and include:
                 actual_model = event.get('request', {}).get('config' if kind == 'codex' else 'body', {}).get('model')
@@ -143,6 +145,11 @@ class RecordedCalls:
                 call_id = (experiment_id, trace_ref, index, event_index)
                 calls[call_id] = dict(elapsed_ms=_milliseconds(event.get('elapsed_ms')),
                     failed=event['status'] == 'failed')
+                validation_call_id = call_id if kind == 'codex' else None
+            if kind == 'codex_response_validation':
+                if validation_call_id is not None and data.get('valid') is False:
+                    calls[validation_call_id]['failed'] = True
+                validation_call_id = None
             if kind == 'cache_hit' and include and data.get('layer') in (operation['kind'], 'llm_request'):
                 is_request = data['layer'] == 'llm_request'
                 if is_request and (not isinstance(data.get('key'), str) or not data['key']):

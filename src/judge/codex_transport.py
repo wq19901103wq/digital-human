@@ -6,6 +6,7 @@ import json
 import math
 import os
 from functools import wraps
+from contextlib import contextmanager
 from contextvars import ContextVar
 from pathlib import Path
 import re
@@ -22,7 +23,25 @@ CLI_VERSION = '0.144.1'
 PROVIDER = 'digital_human_https'
 CONFIG_TIMEOUT_SECONDS = 180
 FEATURE_FORMAT_ATTEMPTS = 2
-SESSION_CONFIG = {'features.apps': False}
+SESSION_CONFIG = {
+    'features.apps': False,
+    'features.shell_tool': False,
+    'features.multi_agent': False,
+    'features.goals': False,
+    'features.plugins': False,
+    'features.remote_plugin': False,
+    'features.browser_use': False,
+    'features.computer_use': False,
+    'features.image_generation': False,
+    'features.tool_suggest': False,
+    'features.code_mode_host': False,
+    'tools.view_image': False,
+    'web_search': 'disabled',
+}
+TOOL_EVENT_TYPES = frozenset({'item.started', 'item.updated', 'item.completed',
+    'tool_call', 'function_call', 'command_execution', 'mcp_tool_call', 'web_search_call'})
+TOOL_ITEM_TYPES = frozenset({'tool_call', 'function_call', 'command_execution',
+    'mcp_tool_call', 'web_search', 'web_search_call'})
 _settings_lock = Lock()
 _settings = None
 _failure_details = ContextVar('codex_transport_failure_details', default=None)
@@ -30,6 +49,10 @@ _public_probe = ContextVar('codex_transport_public_probe', default=False)
 SERVICE_ERROR_CODES = frozenset({'rate_limit_exceeded', 'insufficient_quota',
     'usage_limit_reached', 'invalid_api_key', 'unauthorized', 'permission_denied',
     'model_not_found', 'server_error', 'service_unavailable'})
+OWNERSHIP_CACHE_ALIAS = {
+    '4ded31ef62d568cfe104be5a9567017d4e6bd8765ad0461cafe2384ea44af0e4':
+        '022f2513706fa7beb679f39f4d620f87efaabd6ba278a958badcb23c25bd855d',
+}
 
 
 class CodexTransportError(RuntimeError):
@@ -42,13 +65,39 @@ class CodexServiceBlocked(CodexTransportError):
     pass
 
 
+def service_failure_reason(error):
+    """Classify structured service diagnostics; credentials never auto-retry."""
+    if not isinstance(error, CodexTransportError):
+        return None
+    detail = error.details
+    signals = set(detail.get('terminal_signals', []))
+    errors = detail.get('service_errors', [])
+    codes = {item.get('code') for item in errors}
+    statuses = {status for item in errors for status in item.get('http_statuses', [])}
+    if (signals & {'authentication_error', 'permission_denied', 'unsupported_model'}
+            or codes & {'invalid_api_key', 'unauthorized', 'permission_denied', 'model_not_found'}
+            or statuses & {401, 403}):
+        return 'service_blocked'
+    if ('rate_limit' in signals or 429 in statuses
+            or codes & {'rate_limit_exceeded', 'insufficient_quota', 'usage_limit_reached'}):
+        return 'service_rate_limited'
+    if codes & {'server_error', 'service_unavailable'} or any(status >= 500 for status in statuses):
+        return 'service_unavailable'
+    if _retryable_connection_diagnostics(detail):
+        return 'service_unavailable'
+    return None
+
+
 def retryable_connection_failure(error):
     if not isinstance(error, CodexTransportError) or isinstance(error, CodexServiceBlocked):
         return False
-    detail = error.details
+    return _retryable_connection_diagnostics(error.details)
+
+
+def _retryable_connection_diagnostics(detail):
     if not detail.get('exit_code') or set(detail.get('signals', [])) & {
             'rate_limit', 'authentication_error', 'permission_denied',
-            'unsupported_model', 'invalid_request'}:
+            'unsupported_model', 'invalid_request', 'output_token_limit', 'tool_call'}:
         return False
     if any(item.get('code') in SERVICE_ERROR_CODES or item.get('http_statuses')
            for item in detail.get('service_errors', [])):
@@ -194,6 +243,13 @@ def provider_config(response, version=CLI_VERSION):
         config = layer['config']
         if config.get('features', {}).get('apps') is True:
             raise RuntimeError('Managed Codex configuration requires app integrations')
+        if kind in {'legacyManagedConfigTomlFromFile', 'legacyManagedConfigTomlFromMdm'}:
+            for name, expected in SESSION_CONFIG.items():
+                actual = config
+                for part in name.split('.'):
+                    actual = actual.get(part) if isinstance(actual, dict) else None
+                if actual is not None and actual != expected:
+                    raise RuntimeError('Managed Codex configuration overrides tool policy: ' + name)
         if kind in {'legacyManagedConfigTomlFromFile', 'legacyManagedConfigTomlFromMdm'} and (
                 'model_provider' in config):
             raise RuntimeError('Managed provider overrides the HTTP transport session flags')
@@ -271,6 +327,7 @@ def _failure_signals(text):
     signals = {'mcp_connection_error': 'rmcp::transport' in text and 'http/request failed' in text,
                'model_catalog_error': 'failed to refresh available models' in text,
                'stream_disconnected': 'stream disconnected' in text,
+               'output_token_limit': 'incomplete response' in text and 'max_output_tokens' in text,
                'request_timeout': 'timed out' in text or 'timeout' in text,
                'authentication_error': 'unauthorized' in text or 'invalid_api_key' in text
                                        or 401 in statuses,
@@ -311,13 +368,21 @@ def _connection_errors(text):
     return [kind for kind, phrases in patterns.items() if any(phrase in text for phrase in phrases)]
 
 
-def failure_details(result, *, public_probe=False):
-    terminal_events, messages, service_errors = [], [], []
+def failure_details(result, *, public_probe=False, tool_event_check=None):
+    terminal_events, messages, service_errors, tool_events = [], [], [], []
     for line in (result.stdout or '').splitlines():
         try:
             event = json.loads(line)
         except ValueError:
             continue
+        if tool_event_check is not None and tool_event_check(event):
+            item = event.get('item') if isinstance(event.get('item'), dict) else {}
+            summary = {
+                'event_type': event.get('type') if event.get('type') in TOOL_EVENT_TYPES else 'other',
+                'item_type': item.get('type') if item.get('type') in TOOL_ITEM_TYPES else 'other',
+            }
+            if summary not in tool_events:
+                tool_events.append(summary)
         if not isinstance(event, dict) or event.get('type') not in {'error', 'turn.failed'}:
             continue
         terminal_events.append(event['type'])
@@ -353,6 +418,9 @@ def failure_details(result, *, public_probe=False):
                'signals': _failure_signals(terminal_text + '\n' + stderr),
                'terminal_signals': _failure_signals(terminal_text),
                'stderr_signals': _failure_signals(stderr)}
+    if tool_events:
+        details.update(failure_kind='tool_call', tool_events=tool_events)
+        details['signals'].append('tool_call')
     if service_errors:
         details['service_errors'] = service_errors
     connection_errors = {source: kinds for source, text in
@@ -369,17 +437,33 @@ class _TransportSubprocess:
     _digital_human_transport = MODE
 
     def __init__(self, original, receipt_directory, provenance, *, feature_format_retry=True,
-                 tracing=None, stop_on_service_failure=False):
+                 tracing=None, stop_on_service_failure=False, diagnostic_directory=None,
+                 tool_event_check=None):
         self._original = original
         self._receipt_directory = receipt_directory
         self._provenance = provenance
         self._feature_format_retry = feature_format_retry
         self._tracing = tracing
         self._stop_on_service_failure = stop_on_service_failure
+        self._diagnostic_directory = diagnostic_directory
+        self._tool_event_check = tool_event_check
         self._service_lock = Lock()
         self._blocked = None
         self._receipt_lock = Lock()
         self._recorded = False
+        self._instructions = ContextVar('codex_judge_developer_instructions', default=None)
+
+    @contextmanager
+    def instructions(self, content):
+        if not isinstance(content, str) or not content.strip():
+            raise ValueError('Judge developer instructions must be nonempty text')
+        token = self._instructions.set(content)
+        try:
+            if self._tracing is not None:
+                self._tracing.note('judge_instructions', {'role': 'developer', 'content': content})
+            yield
+        finally:
+            self._instructions.reset(token)
 
     def __getattr__(self, name):
         return getattr(self._original, name)
@@ -400,6 +484,8 @@ class _TransportSubprocess:
                 value = {'schema': 1, 'mode': MODE, 'codex_cli_version': CLI_VERSION,
                          'provider_sha256': _digest(config), 'supports_websockets': False,
                          'session_config': dict(SESSION_CONFIG),
+                         'ownership_cache_aliases': dict(OWNERSHIP_CACHE_ALIAS),
+                         'private_failure_diagnostics': self._diagnostic_directory is not None,
                          'stop_on_service_failure': self._stop_on_service_failure,
                          'feature_format_retry': {'enabled': self._feature_format_retry,
                              'max_attempts': FEATURE_FORMAT_ATTEMPTS if self._feature_format_retry else 1,
@@ -413,6 +499,9 @@ class _TransportSubprocess:
                      f'model_providers.{PROVIDER}=' + _toml(config)]
         for name, value in SESSION_CONFIG.items():
             overrides += ['--config', name + '=' + _toml(value)]
+        instructions = self._instructions.get()
+        if instructions is not None:
+            overrides += ['--config', 'developer_instructions=' + _toml(instructions)]
         _failure_details.set(None)
         try:
             result = self._original.run(command[:-1] + overrides + ['-'], **kwargs)
@@ -420,25 +509,39 @@ class _TransportSubprocess:
             captured = [value.decode('utf-8', errors='replace') if isinstance(value, bytes) else value
                         for value in (error.stdout, error.stderr)]
             detail = failure_details(subprocess.CompletedProcess([], 124,
-                stdout=captured[0], stderr=captured[1]), public_probe=_public_probe.get())
+                stdout=captured[0], stderr=captured[1]), public_probe=_public_probe.get(),
+                tool_event_check=self._tool_event_check)
             detail.update(exit_code_source='client_timeout', failure_kind='subprocess_timeout',
                           timeout_seconds=error.timeout)
             if 'request_timeout' not in detail['signals']:
                 detail['signals'].append('request_timeout')
-            self._record_failure(detail)
+            self._record_failure(detail, subprocess.CompletedProcess([], 124,
+                stdout=captured[0], stderr=captured[1]))
             raise
-        if getattr(result, 'returncode', 0):
-            self._record_failure(failure_details(result, public_probe=_public_probe.get()))
+        if result is not None:
+            detail = failure_details(result, public_probe=_public_probe.get(),
+                                     tool_event_check=self._tool_event_check)
+            if result.returncode or detail.get('tool_events'):
+                self._record_failure(detail, result)
         return result
 
-    def _record_failure(self, detail):
+    def _record_failure(self, detail, result=None):
+        if self._diagnostic_directory is not None and result is not None:
+            directory = Path(self._diagnostic_directory)
+            name = uuid.uuid4().hex + '.json'
+            diagnostics = failure_details(result, public_probe=True,
+                                          tool_event_check=self._tool_event_check)
+            try:
+                directory.mkdir(parents=True, exist_ok=True, mode=0o700)
+                with (directory / name).open('x', encoding='utf-8') as output:
+                    json.dump(dict(schema=1, created_at=time.time(), **diagnostics), output,
+                              ensure_ascii=False, sort_keys=True)
+            except OSError as error:
+                detail['private_diagnostic_error'] = {'errno': error.errno}
+            else:
+                detail['private_diagnostic_ref'] = name
         _failure_details.set(detail)
-        blocking = bool(set(detail['terminal_signals']) & {
-            'rate_limit', 'authentication_error', 'permission_denied', 'unsupported_model'})
-        blocking = blocking or any(item.get('code') in SERVICE_ERROR_CODES or
-            any(status == 429 or status in (401, 403) or status >= 500
-                for status in item.get('http_statuses', []))
-            for item in detail.get('service_errors', []))
+        blocking = service_failure_reason(CodexTransportError(detail)) is not None
         if self._stop_on_service_failure and blocking:
             with self._service_lock:
                 if self._blocked is None:
@@ -499,8 +602,40 @@ def _install_feature_format_retry(module):
     module.CodexJudgeClient.run = run
 
 
+def _install_request_cache_aliases(module):
+    """The pinned ownership edit only passes explicit background to extraction.
+
+    Its empty-background request is unchanged. Full prompts, schemas, clients,
+    stages, partitions and sampling epochs still participate in cache keys.
+    Unknown source bytes are never normalized, including later ownership edits.
+    """
+    aliases = getattr(getattr(module, 'cache', None), '_CODE_DIGEST_ALIASES', None)
+    if aliases is not None:
+        for current, previous in OWNERSHIP_CACHE_ALIAS.items():
+            if current in aliases and aliases[current] != previous:
+                raise RuntimeError('Conflicting ownership request cache compatibility')
+            aliases[current] = previous
+
+
+def _install_instruction_identity(module):
+    original = getattr(module.CodexJudgeClient, 'cache_identity', None)
+    if not callable(original) or getattr(original, '_digital_human_instructions', False):
+        return
+
+    @wraps(original)
+    def identity(client):
+        value = original(client)
+        instructions = module.subprocess._instructions.get()
+        if instructions is not None:
+            value = {**value, 'judge_instructions': {'role': 'developer', 'content': instructions}}
+        return value
+
+    identity._digital_human_instructions = True
+    module.CodexJudgeClient.cache_identity = identity
+
+
 def install(module=None, *, expected_root=None, receipt_directory=None, provenance=None,
-            feature_format_retry=True, stop_on_service_failure=False):
+            feature_format_retry=True, stop_on_service_failure=False, diagnostic_directory=None):
     """Patch only the authenticated Judge module for the entire worker lifetime."""
     if module is None:
         from . import corrected as module
@@ -509,11 +644,15 @@ def install(module=None, *, expected_root=None, receipt_directory=None, provenan
         raise RuntimeError('Codex transport target is outside the authenticated runtime')
     if not callable(getattr(getattr(module, 'CodexJudgeClient', None), 'run', None)):
         raise RuntimeError('Codex transport target has no pinned Judge client')
+    diagnostic_directory = Path(diagnostic_directory).resolve() if diagnostic_directory is not None else None
+    _install_request_cache_aliases(module)
     if getattr(module.subprocess, '_digital_human_transport', None) == MODE:
         if module.subprocess._feature_format_retry != feature_format_retry:
             raise RuntimeError('Codex transport retry policy cannot change during a worker lifetime')
         if module.subprocess._stop_on_service_failure != stop_on_service_failure:
             raise RuntimeError('Codex transport service policy cannot change during a worker lifetime')
+        if module.subprocess._diagnostic_directory != diagnostic_directory:
+            raise RuntimeError('Codex transport diagnostic directory cannot change during a worker lifetime')
         return
     if feature_format_retry:
         _install_feature_format_retry(module)
@@ -523,7 +662,15 @@ def install(module=None, *, expected_root=None, receipt_directory=None, provenan
     module.subprocess = _TransportSubprocess(module.subprocess,
         Path(receipt_directory) if receipt_directory is not None else None, provenance or {},
         feature_format_retry=feature_format_retry, tracing=getattr(module, 'tracing', None),
-        stop_on_service_failure=stop_on_service_failure)
+        stop_on_service_failure=stop_on_service_failure, diagnostic_directory=diagnostic_directory,
+        tool_event_check=getattr(getattr(module, 'runtime', None), '_event_has_tool_call', None))
+    _install_instruction_identity(module)
+
+
+def instructions(content):
+    from . import corrected
+    install()
+    return corrected.subprocess.instructions(content)
 
 
 def check_available(module=None):

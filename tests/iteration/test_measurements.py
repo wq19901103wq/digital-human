@@ -241,6 +241,39 @@ def test_unfinished_source_never_replayed(instance):
     assert plan['replay'] == {} and plan['run'] == ['c1', 'c2']
 
 
+@pytest.mark.parametrize('dataset', ['development', 'fixed_test'])
+@pytest.mark.parametrize('extra_rounds', [0, 2])
+def test_smoke_measurements_never_replayed_into_formal_experiment(instance, dataset, extra_rounds):
+    source = _gen_experiment(instance, dataset=dataset)
+    spec = json.loads((source / 'spec.json').read_text())
+    spec['smoke'] = True
+    spec['protocol']['flip_extra_rounds'] = extra_rounds
+    _write(source / 'spec.json', spec)
+    rows = [json.loads(line) for line in (source / 'cases.jsonl').read_text().splitlines()]
+    for row in rows:
+        row.update(flip_verified=None, flip_verification_skipped='smoke')
+    _write(source / 'cases.jsonl', '\n'.join(json.dumps(row, ensure_ascii=False) for row in rows))
+    measurements.record_experiment(source)
+
+    assert len(list(measurements.iter_side_measurements(source))) == 4
+    plan = measurements.plan_replay(instance, {**spec, 'smoke': False}, ['c1', 'c2'])
+    assert plan == {'replay': {}, 'run': ['c1', 'c2']}
+
+
+def test_formal_replay_skips_earlier_smoke_source(instance):
+    smoke = _gen_experiment(instance, name='smoke-source')
+    spec = json.loads((smoke / 'spec.json').read_text())
+    _write(smoke / 'spec.json', {**spec, 'smoke': True})
+    measurements.record_experiment(smoke)
+    formal = _gen_experiment(instance, name='formal-source')
+    measurements.record_experiment(formal)
+
+    plan = measurements.plan_replay(instance, spec, ['c1', 'c2'])
+    assert plan == {'replay': {'c1': ('formal-source', 1), 'c2': ('formal-source', 2)}, 'run': []}
+    assert measurements.plan_replay(instance, {**spec, 'smoke': True}, ['c1', 'c2']) == {
+        'replay': {}, 'run': ['c1', 'c2']}
+
+
 @pytest.mark.parametrize('source_dataset', ['fixed_test', 'development'])
 def test_fixed_replay_reuses_only_same_role_and_skips_completed_cases(instance, source_dataset):
     source = _gen_experiment(instance, name='fixed-source', dataset=source_dataset)

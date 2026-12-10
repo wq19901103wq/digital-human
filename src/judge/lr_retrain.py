@@ -61,7 +61,8 @@ def fit(rows, entries, artifact):
 
 
 def extract(client, blind, source_check=None):
-    prompt = rt.feature_extractor_prompt(blind)
+    from .background import feature_prompt
+    prompt = feature_prompt(rt.feature_extractor_prompt(blind), blind)
     for attempt in range(2):
         if source_check:
             source_check()
@@ -181,7 +182,10 @@ class FeatureReplay:
                     return {'mapping': {'human_option': 'B' if swap else 'A', 'candidate_option': 'A' if swap else 'B',
                         'blind_case': blind, 'context_metadata': metadata}, 'features': extract(client, blind, source_check),
                         'provenance': {'source': 'independent_supplement', 'round': round_index}}
-                saved = cache.memo('paired_lr_features', identity, produce)
+                feature_identity = {**identity,
+                    'context_render': self.source_config.get('context_render', 'legacy'),
+                    'context_serializer': 'xml_text_v1'}
+                saved = cache.memo('paired_lr_features', feature_identity, produce)
             self.memo[key] = saved
         if source_check:
             source_check()
@@ -192,15 +196,31 @@ class LRJudge(CorrectedJudge):
     """Feature-only LR inference. An experiment may supply a paired replay provider."""
     decision_policy = 'lr_only'
 
-    def __init__(self, *args, replay=None, **kwargs):
-        super().__init__(*args, **kwargs)
+    def __init__(self, config, version_dir, *args, replay=None, **kwargs):
+        from .background import Background
+        if config.get('background') is not None and replay is not None:
+            raise ConfigError('启用本人背景的 Judge 不得复用无背景旧特征')
+        super().__init__(config, version_dir, *args, **kwargs)
         self.replay = replay
+        self.background = Background(config) if config.get('background') is not None else None
+
+    def _check_sources(self):
+        super()._check_sources()
+        background = getattr(self, 'background', None)
+        if background is not None:
+            background.check()
 
     def probability_a(self, features, blind, metadata):
         return rt.score_formal_judge_pair(self.model, features, blind['option_A'], blind['option_B'], metadata)
 
+    def extract_features(self, blind):
+        return extract(self.feature_client, blind, self._check_sources)
+
     def is_ai(self, case, candidate_replies):
         self._stage('extracting')
+        background = getattr(self, 'background', None)
+        if background is not None and self.replay is not None:
+            raise ConfigError('启用本人背景的 Judge 不得复用无背景旧特征')
         if self.replay is not None:
             if candidate_replies != case['ai_replies']:
                 raise ConfigError('配对复用的候选回复已变化')
@@ -213,8 +233,10 @@ class LRJudge(CorrectedJudge):
             swap = cache.memo('blind_order', identity, lambda: random.random() < .5)
             a, b = (candidate_replies, case['human_reply']) if swap else (case['human_reply'], candidate_replies)
             blind, metadata = blind_case(case, a, b, self.config)
+            if background is not None:
+                blind['background'] = background.query(case)
             result = {'mapping': {'human_option': 'B' if swap else 'A', 'candidate_option': 'A' if swap else 'B',
-                'blind_case': blind, 'context_metadata': metadata}, 'features': extract(self.feature_client, blind, self._check_sources)}
+                'blind_case': blind, 'context_metadata': metadata}, 'features': self.extract_features(blind)}
         mapping, features = result['mapping'], result['features']
         tracing.note('blind_mapping', mapping)
         tracing.note('features', {'valid': True, 'parsed': features})

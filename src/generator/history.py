@@ -9,6 +9,10 @@ class HistoryError(ConfigError):
 
 
 def validate_case(case: dict) -> dict:
+    from src.data.online import OnlineCase, validate_online
+    if isinstance(case, OnlineCase):
+        validate_online(case._owner.sources, case)
+        return case['input_cutoff']
     cutoff = case.get('input_cutoff')
     span = case.get('source_span', {})
     if (not isinstance(cutoff, dict) or not isinstance(cutoff.get('timestamp'), (int, float))
@@ -19,6 +23,9 @@ def validate_case(case: dict) -> dict:
 
 
 def eligible(row: dict, case: dict) -> bool:
+    from src.data.online import OnlineCase
+    if isinstance(case, OnlineCase):
+        return case._owner.eligible(case, row)
     cutoff = validate_case(case)
     span = row.get('source_span', {})
     if (not span.get('chat_id') or not isinstance(span.get('end_timestamp'), (int, float))

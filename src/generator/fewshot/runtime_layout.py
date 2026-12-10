@@ -30,6 +30,7 @@ def relocated_file(root, name):
 def execution_files(root):
     names = [*RELOCATED.values(), PREFIX + '__init__.py', PREFIX + 'runtime_layout.py',
              PREFIX + 'provenance.py', PREFIX + 'learned_selection.py',
+             PREFIX + 'local_features.py',
              *(PREFIX + 'training/' + name + '.py' for name in RECONSTRUCTION_TRAINING_NAMES)]
     return {Path(root) / name for name in names}
 

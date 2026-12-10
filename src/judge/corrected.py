@@ -11,6 +11,7 @@ import tempfile
 import xml.etree.ElementTree as ET
 from datetime import datetime
 from pathlib import Path
+from xml.sax.saxutils import escape
 from zoneinfo import ZoneInfo
 
 from ..config import ConfigError, sha256_file
@@ -168,8 +169,8 @@ def _resolve_quote_lead(text: str, name_to_pid: dict[str, str]) -> str:
 
 
 def _roster_fragment(ids: dict[tuple, str], self_name: str) -> str:
-    labels = [f"P1=本人（{self_name}）"]
-    labels += [f"{pid}={key[1]}" for key, pid in ids.items() if key[0] == "other"]
+    labels = [f"P1=本人（{escape(self_name)}）"]
+    labels += [f"{pid}={escape(key[1])}" for key, pid in ids.items() if key[0] == "other"]
     return (
         "<speaker_roster>\n"
         "发言人名册（编号由导出记录固定；message 的 role=\"self\" 均为 P1=本人，与出现顺序无关）：\n"
@@ -177,6 +178,17 @@ def _roster_fragment(ids: dict[tuple, str], self_name: str) -> str:
         "事实：选项 A 与选项 B 都是由本人（P1）发送的候选回复，不是替最后发言的其他人续写。\n"
         "每条 message 行首编号即发言人；行首“[引用 Pk（名字）：…”的引用发言人同样由记录解析。\n"
         "</speaker_roster>")
+
+
+def _roster_xml_repair_needed(case: dict, config: dict) -> bool:
+    """Isolate changed roster text before whole-judge lookup; keep blind draws."""
+    if config.get("context_render", CONTEXT_RENDER_LEGACY) != CONTEXT_RENDER_SPEAKER_ROSTER:
+        return False
+    messages = case.get("context") or []
+    ids = _speaker_roster_ids(messages)
+    self_name = next((str(m["sender"]) for m in messages if m["is_self"]), "本人")
+    names = [self_name, *(key[1] for key in ids if key[0] == "other")]
+    return any(escape(name) != name for name in names)
 
 
 def blind_case(case: dict, reply_a: list[str], reply_b: list[str],
@@ -268,7 +280,9 @@ class CorrectedJudge:
             result = self._is_ai(case, candidate_replies, identity if initial and feature else None)
             self._check_sources()
             return {"identified_ai": result, "last_verdict": self.last_verdict}
-        result = cache.memo("judge", identity if initial and feature else None, produce)
+        result_identity = ({**identity, "roster_xml_text": 1}
+                           if _roster_xml_repair_needed(case, self.config) else identity)
+        result = cache.memo("judge", result_identity if initial and feature else None, produce)
         self._check_sources()
         self.last_verdict = result["last_verdict"]
         return result["identified_ai"]

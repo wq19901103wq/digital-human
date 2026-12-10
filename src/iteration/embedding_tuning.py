@@ -19,6 +19,7 @@ from ..judge import embedding as net, corrected_v1 as rt
 from ..judge.gbdt import GBDTScorer, option_vectors
 from . import comparisons, draw_replay, experiment, record_contract, task_state, versions
 from .materials import RunSeal
+from .materials.seals import runtime_inputs
 from .materials import validation as guard
 from src.infrastructure.storage import file_lock
 from src.infrastructure.storage import read_json
@@ -260,6 +261,7 @@ def _run(directory, source, arm, pack_ref, saved_draws, workers):
         versions.generator_dir(pack['c0_gen_version']), baseline['dir']])
     learning_snapshot = shared_learning_snapshot(pack, baseline)
     material_seal.check()
+    material_seal = runtime_inputs(material_seal)
     grid = recipes()
     spec = dict(schema=1, kind='embedding_dnn_tuning', dataset='training', id=directory.name,
         source=str(arm_path), data_ref=root_spec['data_ref'], generator_ref=root_spec['generator_ref'],
@@ -277,7 +279,7 @@ def _run(directory, source, arm, pack_ref, saved_draws, workers):
         learning_snapshot=learning_snapshot)
     bind_batch(directory, spec)
     task_state.update(directory, 'preparing_shared_training', total=len(rows))
-    seal = guard.verify_training(arm_path, source_spec, rows, entries, complete=True)
+    seal = runtime_inputs(guard.verify_training(arm_path, source_spec, rows, entries, complete=True))
     local_seal = RunSeal(files=[*map(Path, spec['inputs']), pack_path,
         Path(saved_draws), *[baseline['dir'] / n for n in ['config.json', *baseline['config']['assets']]]])
     def check():

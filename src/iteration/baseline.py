@@ -23,12 +23,15 @@ def _selection(data, generator, judge):
             'production_judge': judge, 'iteration_judge': judge}
 
 
-def _proof(target):
+def _proof(target, *, generator_role='production'):
+    from src.generator import disk_history, disk_source_reads, fewshot
     from . import gbdt_evidence, pack_transport, runtime
-    dirs = [versions.generator_dir(target['production_gen']),
+    dirs = [versions.generator_dir(target[generator_role + '_gen']),
             versions.judge_dir(target['production_judge'])['dir']]
     seal = RunSeal([versions.data_version_dir(target['data']), *dirs])
-    with pack_transport.archived_gbdt_paths(gbdt_evidence, runtime):
+    with pack_transport.archived_gbdt_paths(gbdt_evidence, runtime), \
+            disk_source_reads.source_reads(disk_history, retrievers=fewshot), \
+            pack_transport.indexed_source_transport(fewshot), guard.verified_materials():
         proof = guard.snapshot(target['data'], dirs, 'development')
     seal.check()
     return proof, seal
@@ -44,6 +47,31 @@ def prepare(data, generator, judge, *, reason):
     receipt = {'schema': 1, 'kind': 'baseline_migration', 'id': uuid.uuid4().hex,
                'before': before, 'after': target, 'source_proof': proof,
                'reason': reason, 'created_at': time.time(), 'performance_claim': False}
+    receipt['sha256'] = digest(receipt)
+    path = versions.PRIVATE / 'baseline_migrations' / (receipt['id'] + '.json')
+    seal.check()
+    write_json(path, receipt)
+    return path
+
+
+@versions.transaction
+def prepare_generator(generator, *, reason, role='both'):
+    """Migrate both Gen pointers or only development; retain other pointers."""
+    if not reason or not reason.strip():
+        raise ConfigError('生成器基线迁移必须说明原因')
+    if role not in ('both', 'iteration'):
+        raise ConfigError('生成器迁移角色必须为 both 或 iteration')
+    before = versions.load_pointers()
+    target = {key: value for key, value in before.items() if key != 'baseline_migration'}
+    target['iteration_gen'] = generator
+    if role == 'both':
+        target['production_gen'] = generator
+    proof, seal = _proof(target, generator_role='iteration')
+    receipt = dict(schema=1, kind='generator_baseline_migration', id=uuid.uuid4().hex,
+        before=before, after=target, source_proof=proof, reason=reason,
+        created_at=time.time(), performance_claim=False)
+    if role == 'iteration':
+        receipt['generator_role'] = role
     receipt['sha256'] = digest(receipt)
     path = versions.PRIVATE / 'baseline_migrations' / (receipt['id'] + '.json')
     seal.check()
@@ -126,7 +154,8 @@ def apply(receipt_id):
     if receipt['kind'] == 'data_baseline_migration':
         proof, seal = _data_proof(receipt['after']['data'], receipt['source_proof']['report'])
     else:
-        proof, seal = _proof(receipt['after'])
+        role = 'iteration' if receipt.get('generator_role') == 'iteration' else 'production'
+        proof, seal = _proof(receipt['after'], generator_role=role)
     if proof != receipt['source_proof']:
         raise ConfigError('迁移材料或来源规则变化；禁止采用旧凭证')
     # Receipt persists the exact previous tuple before the single atomic switch.

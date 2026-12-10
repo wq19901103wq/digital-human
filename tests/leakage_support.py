@@ -27,7 +27,7 @@ def mechanical(directory):
     return record
 
 
-def historical(directory):
+def historical(directory, *, self_account=None, chat_type='private', source_chat_id='source-0'):
     directory.mkdir(parents=True, exist_ok=True)
     write_json(directory / 'manifest.json', {'id': directory.name})
     messages = []
@@ -36,9 +36,13 @@ def historical(directory):
         # span stays inside its own temporal window.
         session = [(False, f'问题{j}') for j in range(9)] + [(True, '回复'), (True, '接着说')]
         for offset, (self_, text) in enumerate(session):
-            messages.append({'chat_id': 'chat-0', 'chat_type': 'private', 'source_chat_id': 'source-0',
+            row = {'chat_id': f'{chat_type}:{self_account}:person' if self_account else 'chat-0',
+                'chat_type': chat_type, 'source_chat_id': source_chat_id,
                 'chat_name': '例子', 'sender': '本人' if self_ else '朋友', 'is_self': self_,
-                'text': f'{text}-{i}', 'timestamp': 100000 + i * 10000 + offset})
+                'text': f'{text}-{i}', 'timestamp': 100000 + i * 10000 + offset}
+            if self_account:
+                row['event'] = {'sender_id': self_account if self_ else 'person'}
+            messages.append(row)
     examples = history.examples(messages)
     cases = [history.as_case(e) for e in examples]
     history.write_rows(directory / 'messages.jsonl', messages)

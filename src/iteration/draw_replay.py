@@ -207,7 +207,7 @@ class SavedDrawReplay:
         actual, self.manifest = manifest(frozen['path'], pack, baseline, candidate)
         require(actual == frozen, 'Replay manifest identity differs')
         self.rows = {str(row['case_id']): row for row in pack['rows']}
-        from .materials.seals import MaterialSeal
+        from .materials.seals import MaterialSeal, runtime_inputs
         self.info, self.memo = source_info(self.manifest), {}
         self.source_seal = MaterialSeal(self.info['dir'])
         self.supplement = None
@@ -217,6 +217,8 @@ class SavedDrawReplay:
                         for info in (baseline, candidate)), 'Supplement requires two feature-only scorers')
             from ..judge.lr_retrain import FeatureReplay
             self.supplement = FeatureReplay(None, None, self.info['config'], pack['rows'])
+        self.source_seal.check()
+        self.source_seal = runtime_inputs(self.source_seal)
 
     def get(self, case, round_index, client, source_check=None):
         self.source_seal.check()
@@ -287,5 +289,9 @@ def scorers(frozen, pack, baseline, candidate, *, supplement_missing=False):
     replay = SavedDrawReplay(frozen, pack, baseline, candidate, supplement_missing=supplement_missing)
     classes = dict(hybrid=HybridReplayJudge, lr_only=LRJudge, gbdt_only=GBDTJudge,
                    score_fusion=FusionJudge, embedding_only=EmbeddingJudge)
-    return tuple(classes[info['config'].get('decision_policy', 'hybrid')](
+    from .materials.seals import runtime_inputs
+    judges = tuple(classes[info['config'].get('decision_policy', 'hybrid')](
         info['config'], info['dir'], replay=replay) for info in (baseline, candidate))
+    for judge in judges:
+        judge._material_seal = runtime_inputs(judge._material_seal)
+    return judges

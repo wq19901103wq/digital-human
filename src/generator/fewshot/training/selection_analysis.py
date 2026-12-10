@@ -116,6 +116,7 @@ def report(output, *, spec_path, generator, budgets, case_ids=()):
             last_report = time.time()
             for case in cases:
                 rows = learned_selection.recall(retriever, case,
+                    same_sender_recall=switches.get('same_sender_recall'),
                     source_overlap_policy=switches.get('source_overlap_policy'))
                 records.append(analyze_case(case, rows, selector, retriever, count=count, budgets=budgets))
                 if time.time()-last_report >= 15 or len(records) == len(cases):

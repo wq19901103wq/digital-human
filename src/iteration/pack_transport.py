@@ -2,9 +2,13 @@
 from __future__ import annotations
 
 import argparse
+import ast
+import fcntl
 from contextlib import ExitStack, contextmanager, nullcontext
 from functools import lru_cache, wraps
+import hashlib
 import importlib.util
+import inspect
 import json
 import math
 import os
@@ -12,9 +16,44 @@ from pathlib import Path
 import runpy
 import subprocess
 import sys
-from threading import Lock, local
+from threading import Lock, RLock, local
 import time
+from types import FunctionType
 import uuid
+
+
+LEARNED_SOURCE_SCAN_RUNTIME = '9c8756278d7a6809a8756e79c33c0b392197180f22a879d11d5b6398e976068e'
+LEARNED_SOURCE_SCAN_REPLACEMENT = 'de66d0f61bf708245fe6aac4e88790fcbaa0876e93b95c3a1a5440a515827ac1'
+HISTORY_FEATURE_CACHE_MODE = 'canonical_text_and_flags_fresh_copy_v2'
+HISTORY_QUEUE_QUANTUM_SECONDS = 900
+
+
+@contextmanager
+def history_queue_waiter():
+    """A kernel-owned shared lock witnesses waiting, without stale PID files."""
+    from src.iteration import versions
+    path = versions.PRIVATE.parent / '.history_memory.waiters.lock'
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with path.open('a+') as stream:
+        fcntl.flock(stream, fcntl.LOCK_SH)
+        try:
+            yield
+        finally:
+            fcntl.flock(stream, fcntl.LOCK_UN)
+
+
+def history_queue_contended():
+    """Probe only the queue witness, never material directories or provenance."""
+    from src.iteration import versions
+    path = versions.PRIVATE.parent / '.history_memory.waiters.lock'
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with path.open('a+') as stream:
+        try:
+            fcntl.flock(stream, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            return True
+        fcntl.flock(stream, fcntl.LOCK_UN)
+    return False
 
 
 def live_disk_history():
@@ -111,10 +150,20 @@ def history_memory_capacity():
 
 
 def needs_history_memory(directory, kind):
-    """Saved-reply Judge evaluation does not load the generation history archive."""
+    """Only jobs performing generation need a resident history-recall slot."""
     from src.iteration.storage import read_json
     if kind in {'experiment', 'promotion'}:
         return read_json(Path(directory) / 'spec.json').get('kind') != 'judge_eval'
+    if kind == 'training':
+        # These studies reconstruct certified saved replies and fit features;
+        # they never open a generation recall session. Supplement studies do
+        # generate new replies and deliberately remain subject to the lane.
+        try:
+            from src.judge.scoring.identity_channels import KINDS
+        except ModuleNotFoundError:
+            return True  # Older archives have no saved-reply training branch.
+        proposal = read_json(Path(directory) / 'proposal.json', default={})
+        return proposal.get('kind') not in KINDS
     return True
 
 
@@ -126,9 +175,7 @@ def history_memory_lane(output, *, required=True):
     并发槽全局有界，但不按实例隔离；多实例部署需要更强隔离时应改配置而非散锁。
     """
     from src.iteration import control, versions
-    from src.infrastructure.storage import LockBusy
-    from src.infrastructure.storage import file_lock
-    from src.infrastructure.storage import write_json
+    from src.iteration.storage import LockBusy, file_lock, write_json
     output = Path(output)
     if not required:
         control.check(output)
@@ -143,20 +190,20 @@ def history_memory_lane(output, *, required=True):
     state('waiting')
     try:
         with ExitStack() as stack:
-            while slot is None:
-                control.check()
-                for index in range(capacity):
-                    # Slot zero must remain the old lock: a live frozen worker
-                    # already holding it counts toward the new two-slot limit.
-                    name = '.history_memory.lock' if index == 0 else '.history_memory.1.lock'
-                    try:
-                        stack.enter_context(file_lock(versions.PRIVATE.parent / name, blocking=False))
-                    except LockBusy:
-                        continue
-                    slot = index
-                    break
-                if slot is None:
-                    time.sleep(.1)
+            with history_queue_waiter():
+                while slot is None:
+                    control.check(output)
+                    for index in range(capacity):
+                        # Slot zero also counts a live frozen single-lane worker.
+                        name = '.history_memory.lock' if index == 0 else '.history_memory.1.lock'
+                        try:
+                            stack.enter_context(file_lock(versions.PRIVATE.parent / name, blocking=False))
+                        except LockBusy:
+                            continue
+                        slot = index
+                        break
+                    if slot is None:
+                        time.sleep(.1)
             control.check()
             state('active')
             yield
@@ -171,10 +218,15 @@ def history_feature_cache(module):
     Keys include the complete text and all feature flags. Per-case history
     eligibility and row overrides are deliberately outside this cache.
     """
+    if (not hasattr(module, '_situation_tags') or
+            getattr(module._situation_tags, '_history_feature_cache_mode', None) == HISTORY_FEATURE_CACHE_MODE):
+        yield
+        return
     originals = {}
     def wrap(original):
         results = {}
         lock = Lock()
+        signature = inspect.signature(original)
         @lru_cache(maxsize=256)
         def cached(*args, **kwargs):
             result = original(*args, **kwargs)
@@ -188,7 +240,10 @@ def history_feature_cache(module):
             return result
         @wraps(original)
         def call(*args, **kwargs):
-            return cached(*args, **kwargs).copy()
+            bound = signature.bind(*args, **kwargs)
+            bound.apply_defaults()
+            return cached(*bound.args, **bound.kwargs).copy()
+        call._history_feature_cache_mode = HISTORY_FEATURE_CACHE_MODE
         return call
     original_terms = module._terms
     @wraps(original_terms)
@@ -220,9 +275,40 @@ def time_slice_value(value):
     return value
 
 
+def preflight_case_order(items, count):
+    if type(count) is not int or count < 4:
+        raise ValueError('preflight cases must be an integer of at least four')
+    groups = {}
+    for item in items:
+        groups.setdefault(item[1]['chat_type'], []).append(item)
+    selected = []
+    for chat_type, share in (('group', .75), ('private', .25)):
+        pool = groups.get(chat_type, [])
+        quota = min(len(pool), int(count * share))
+        longest = sorted(pool, key=lambda item: len(item[1]['context']), reverse=True)[:min(2, quota)]
+        selected.extend(longest)
+        selected_ids = {item[0] for item in selected}
+        remaining = [item for item in pool if item[0] not in selected_ids]
+        needed = quota - len(longest)
+        selected.extend(remaining[index * len(remaining) // needed] for index in range(needed))
+    selected_ids = {item[0] for item in selected}
+    remaining = [item for item in items if item[0] not in selected_ids]
+    return selected + remaining
+
+
 @contextmanager
-def case_time_slice(seconds, *, profile=None, unattempted_results=None):
+def case_time_slice(seconds, *, profile=None, unattempted_results=None, preflight_cases=None,
+                    retry_failed_results=None, retained_failed_results=None, yield_when=None):
     """Start the work budget after lazy preparation, then drain all results."""
+    if preflight_cases is not None and (seconds is None or type(preflight_cases) is not int or preflight_cases < 4):
+        raise ValueError('preflight cases require a time slice and an integer of at least four')
+    if retry_failed_results is not None and (seconds is None or preflight_cases is not None
+                                             or unattempted_results is not None
+                                             or retained_failed_results is not None):
+        raise ValueError('failed-only retries require an exclusive experiment time slice')
+    if retained_failed_results is not None and (seconds is None or preflight_cases is not None
+                                                or unattempted_results is not None):
+        raise ValueError('retaining failed records requires an exclusive experiment time slice')
     if seconds is None:
         yield
         return
@@ -230,10 +316,27 @@ def case_time_slice(seconds, *, profile=None, unattempted_results=None):
     seconds = time_slice_value(seconds)
     original = runner.completed_map
     attempted = set(runner._final_records(Path(unattempted_results))[0]) if unattempted_results is not None else None
+    failed = None
+    if retry_failed_results is not None:
+        records, _ = runner._final_records(Path(retry_failed_results))
+        failed = {case_id for case_id, record in records.items() if record.get('status') == 'failed'}
+    retained = set()
+    if retained_failed_results is not None:
+        records, _ = runner._final_records(Path(retained_failed_results))
+        retained = {case_id for case_id, record in records.items() if record.get('status') == 'failed'}
 
     def completed(function, items, workers=1):
+        selection_drained = False
+        if retained:
+            items = [item for item in items if str(item[1]['case_id']) not in retained]
+        if failed is not None:
+            pending = list(items)
+            items = [item for item in pending if str(item[1]['case_id']) in failed]
+            selection_drained = len(items) < len(pending)
         if attempted is not None:
             items = sorted(items, key=lambda item: str(item[1]['case_id']) in attempted)
+        if preflight_cases is not None:
+            items = preflight_case_order(list(items), preflight_cases)
         started = time.monotonic()
         deadline = started + seconds
         drained = False
@@ -263,7 +366,9 @@ def case_time_slice(seconds, *, profile=None, unattempted_results=None):
             submitted = 0
             for item in items:
                 with lock:
-                    drained = bool(submitted and time.monotonic() >= deadline)
+                    drained = bool(submitted and ((time.monotonic() >= deadline and
+                        (yield_when is None or yield_when())) or
+                        (preflight_cases is not None and submitted >= preflight_cases)))
                 if drained:
                     return
                 submitted += 1
@@ -281,11 +386,12 @@ def case_time_slice(seconds, *, profile=None, unattempted_results=None):
         finally:
             for kind, original_stage in stages.items():
                 kind.stage = original_stage
+            drained = drained or selection_drained
             elapsed = time.monotonic() - started
             if profile is not None:
                 profile.record_slice(elapsed_seconds=elapsed, lazy_preparation_seconds=warmup,
                     budget_seconds=seconds, success=saved, failed=failures, workers=workers,
-                    drain_requested=drained)
+                    drain_requested=drained, preflight_cases=preflight_cases)
             print(f'Time slice ended: elapsed={elapsed:.3f}s; lazy preparation={warmup:.3f}s; '
                   f'persisted success={saved}; failed={failures}', flush=True)
         if drained:
@@ -340,6 +446,17 @@ def feature_response_cache_validation(module_name='src.generator.fewshot.supplem
     @wraps(original)
     def extract(directory, key, request, client):
         if request['kind'] != supplemental.concern.KIND:
+            schema = supplemental.extraction.schema
+            if request['kind'] in schema.DEFINITIONS:
+                def validate(raw):
+                    value = json.loads(raw)
+                    try:
+                        return schema.validate(request['kind'], value)
+                    except schema.ConfigError as exc:
+                        raise ValueError(str(exc)) from exc
+
+                with cache.validation(validate):
+                    return original(directory, key, request, client)
             return original(directory, key, request, client)
         previous = getattr(failures, 'rejected', None)
         rejected = failures.rejected = []
@@ -456,6 +573,111 @@ def snapshot_generation(snapshot, runtime):
 
 
 @contextmanager
+def prepared_render_transport(fewshot):
+    """Let archived sessions consume the same prepared rendering implementation."""
+    rendering = load_external_module('_digital_human_prepared_render',
+        Path(__file__).resolve().parents[1] / 'generator' / 'fewshot' / 'rendering.py')
+    owner = fewshot.PreparedPool
+    original_freeze = owner._freeze
+    original_render = fewshot.RecallSession.render_selected
+
+    @wraps(original_freeze)
+    def freeze(pool):
+        original_freeze(pool)
+        if pool.history_sources is not None and not hasattr(pool, '_render_examples'):
+            object.__setattr__(pool, '_render_examples', rendering.PreparedExamples(pool.rows))
+
+    owner._freeze = freeze
+    fewshot.RecallSession.render_selected = rendering.render_selected
+    try:
+        yield rendering
+    finally:
+        owner._freeze = original_freeze
+        fewshot.RecallSession.render_selected = original_render
+
+
+@contextmanager
+def prepared_approval_transport(fewshot, *, profile=None):
+    """Reuse complete approval only for unchanged, deeply frozen prepared pools."""
+    owner = fewshot.PreparedPool
+    original = owner.is_approved
+    approved = {}
+    lock = RLock()
+
+    @wraps(original)
+    def is_approved(pool):
+        if not getattr(pool, '_frozen', False):
+            return original(pool)
+        pool.check()
+        report = pool.report or {}
+        identity = (report.get('review_status'), report.get('examples_sha256'), pool.examples_sha256)
+        with lock:
+            entry = approved.get(id(pool))
+            if entry is not None and entry[0] is pool and entry[1] == identity:
+                if profile is not None:
+                    profile.record('history_pool_approval_reused', 0.0)
+                return entry[2]
+        result = original(pool)
+        pool.check()
+        with lock:
+            approved[id(pool)] = (pool, identity, result)
+        return result
+
+    try:
+        owner.is_approved = is_approved
+        yield
+    finally:
+        owner.is_approved = original
+
+
+@contextmanager
+def indexed_eligibility_transport(fewshot, *, profile=None):
+    """Prepare resident headers once; eligibility then needs no SQL or reader lock."""
+    eligibility = load_external_module('_digital_human_history_eligibility',
+        Path(__file__).resolve().parents[1] / 'generator' / 'history_eligibility.py')
+    engine = fewshot.SqliteIndexedRecallEngine
+    owner = fewshot.PreparedPool
+    original_excluded = engine.excluded_ids
+    original_freeze = owner._freeze
+    prepared = {}
+
+    def prepare(pool):
+        entry = prepared.get(id(pool))
+        if entry is None:
+            timing = profile.span('retrieval_eligibility_prepare') if profile is not None else nullcontext()
+            with timing:
+                entry = (pool, eligibility.PreparedEligibility.from_rows(pool.rows))
+            prepared[id(pool)] = entry
+        return entry[1]
+
+    @wraps(original_freeze)
+    def freeze(pool):
+        original_freeze(pool)
+        if pool.history_policy:
+            prepare(pool)
+
+    @wraps(original_excluded)
+    def excluded_ids(reader_engine, pool, request):
+        reader = reader_engine._reader
+        # No disk resource is used below, so close need not wait for this filter.
+        if reader.closing or reader.closed:
+            raise ValueError('disk history reader is closed')
+        metadata = prepare(pool)  # Also supports pools created before this scope.
+        timing = profile.span('retrieval_excluded_memory_filter') if profile is not None else nullcontext()
+        with timing:
+            return metadata.excluded_ids(request.history_case, request.exclude_ids)
+
+    try:
+        owner._freeze = freeze
+        engine.excluded_ids = excluded_ids
+        yield
+    finally:
+        owner._freeze = original_freeze
+        engine.excluded_ids = original_excluded
+        prepared.clear()
+
+
+@contextmanager
 def fewshot_profile_instrument(profile, fewshot):
     """Hang transport timing spans on the new fewshot package entry points.
 
@@ -463,6 +685,10 @@ def fewshot_profile_instrument(profile, fewshot):
     old PersonaFewShotRetriever; modern archives do not contain that class.
     """
     from src.infrastructure import tracing
+    from src.generator import generator, history_sources
+    from src.generator.fewshot import extraction, learned_selection, supplemental
+    from src.iteration import control, runtime
+    from src.iteration.materials import seals
     originals = []
 
     def replace(owner, name, wrapper):
@@ -499,10 +725,30 @@ def fewshot_profile_instrument(profile, fewshot):
         return call
 
     try:
+        for owner, method, metric in (
+            (generator.ReplyGenerator, '_check_sources', 'generation_source_check'),
+            (generator.ReplyGenerator, '_check_request_sources', 'generation_request_source_check'),
+            (seals.RunSeal, '__init__', 'material_seal_capture'),
+            (seals.RunSeal, 'check', 'material_seal_check'),
+            (seals.MaterialSeal, '__init__', 'material_source_capture'),
+            (seals.MaterialSeal, 'check', 'material_source_check'),
+            (seals.MaterialSeal, '_stamps', 'material_directory_stamps'),
+            (runtime, 'evidence_path', 'evidence_path_resolve'),
+            (history_sources.HistorySources, 'check', 'history_source_stamp_check'),
+            (control, 'check', 'control_check'),
+            (learned_selection.LearnedSelector, 'select', 'learned_selection'),
+            (learned_selection.LearnedSelector, 'tasks', 'learned_feature_tasks'),
+            (extraction, 'extract_one', 'learned_feature_extract'),
+            (extraction, 'cached', 'learned_feature_cache_read'),
+            (supplemental, 'extract_one', 'learned_supplemental_extract'),
+            (supplemental, 'cached', 'learned_supplemental_cache_read'),
+        ):
+            replace(owner, method, measured(metric))
         replace(fewshot.RecallSession, 'is_approved', measured('history_pool_approval'))
         replace(fewshot.RecallSession, 'is_approved', approval)
         replace(fewshot.RecallSession, 'retrieve', measured('retrieval_compute'))
-        replace(fewshot.RecallSession, '_candidate_rows', measured('retrieval_candidate_selection'))
+        if hasattr(fewshot.RecallSession, '_candidate_rows'):
+            replace(fewshot.RecallSession, '_candidate_rows', measured('retrieval_candidate_selection'))
         if hasattr(fewshot.RecallSession, '_sparse_candidates'):
             replace(fewshot.RecallSession, '_sparse_candidates', measured('retrieval_sparse_selection'))
         for engine in (fewshot.InMemoryRecallEngine, fewshot.SqliteIndexedRecallEngine):
@@ -517,10 +763,32 @@ def fewshot_profile_instrument(profile, fewshot):
             setattr(owner, name, original)
 
 
-def launch(directory, *, instance, job, workers, seconds, kind='pack', feature_output=None):
+def launch(directory, *, instance, job, workers, seconds, kind='pack', feature_output=None,
+           time_slice_seconds=None, preflight_cases=None, cache_only=False, training_preflight_only=False,
+           cooperative_history=False, stop_on_service_failure=False):
     from . import runtime, versions
-    seconds = timeout_value(seconds)
+    if cooperative_history:
+        if kind != 'experiment' or cache_only or preflight_cases is not None or time_slice_seconds is not None:
+            raise ValueError('cooperative history requires an exclusive experiment resume')
+        time_slice_seconds = HISTORY_QUEUE_QUANTUM_SECONDS
+    if cache_only and (kind != 'experiment' or time_slice_seconds is not None or preflight_cases is not None):
+        raise ValueError('cache-only requires an exclusive experiment resume')
+    if training_preflight_only and (kind != 'training' or cache_only or time_slice_seconds is not None
+                                   or preflight_cases is not None or feature_output is not None):
+        raise ValueError('training preflight requires an exclusive training worker')
+    if time_slice_seconds is not None:
+        time_slice_seconds = time_slice_value(time_slice_seconds)
+        if kind != 'experiment':
+            raise ValueError('time slices require an experiment worker')
+    if preflight_cases is not None:
+        if time_slice_seconds is None or type(preflight_cases) is not int or preflight_cases < 4:
+            raise ValueError('preflight cases require an experiment time slice and at least four cases')
+    if not (cache_only and seconds == 0):
+        seconds = timeout_value(seconds)
     snapshot = runtime.verify(Path(directory) / 'runtime.json')
+    if stop_on_service_failure and (kind not in {'experiment', 'pack'}
+                                   or snapshot_generation(snapshot, runtime) != 'fewshot'):
+        raise ValueError('service pauses require an authenticated modern experiment or pack')
     transport = Path(__file__).resolve()
     if snapshot_generation(snapshot, runtime) == 'fewshot':
         archived_transport = snapshot / 'src' / 'iteration' / 'pack_transport.py'
@@ -528,16 +796,46 @@ def launch(directory, *, instance, job, workers, seconds, kind='pack', feature_o
             raise runtime.ConfigError('modern snapshot is missing src/iteration/pack_transport.py')
     command = [sys.executable, '-B', '-u', str(transport),
                '--snapshot', str(snapshot), '--instance', instance, '--job', job,
-               '--workers', str(workers), '--timeout-seconds', str(seconds), '--kind', kind]
+               '--workers', str(workers), '--kind', kind]
+    if seconds:
+        command.extend(['--timeout-seconds', str(seconds)])
     if feature_output is not None:
         if kind != 'features':
             raise ValueError('feature output requires features operation')
         command.extend(['--feature-output', str(Path(feature_output).resolve())])
+    if time_slice_seconds is not None:
+        command.extend(['--time-slice-seconds', str(time_slice_seconds)])
+    if preflight_cases is not None:
+        command.extend(['--preflight-cases', str(preflight_cases)])
+    if cache_only:
+        command.append('--cache-only')
+    if training_preflight_only:
+        command.append('--training-preflight-only')
+    if cooperative_history:
+        command.append('--cooperative-history')
+    if stop_on_service_failure:
+        command.append('--stop-on-service-failure')
     return subprocess.call(command, cwd=snapshot, env={**os.environ,
         'DH_ENV_FILE': connection_env_file(),
         'DH_INSTANCES_ROOT': str(versions.PRIVATE.parent),
         'DH_JOB_DIR': str(directory),
         'DH_SETTINGS_FILE': str(snapshot / 'settings.snapshot.yaml')})
+
+
+def launch_queued_experiment(directory, **kwargs):
+    """Automatically resume voluntary handoffs without spending failure retries."""
+    from src.iteration import control
+    from src.iteration.storage import read_json
+    directory = Path(directory)
+    while True:
+        control.check(directory)
+        state = read_json(directory / 'state.json', default={})
+        if state.get('status') == 'finished':
+            return 0
+        code = launch(directory, kind='experiment', cooperative_history=True, **kwargs)
+        state = read_json(directory / 'state.json', default={})
+        if code != 75 or state.get('reason') != 'time_slice_complete':
+            return code
 
 
 def complete_saved_features(directory, output, workers, *, generation=None):
@@ -694,45 +992,732 @@ def authenticated_snapshot_imports(snapshot):
             sys.path[:] = previous_path
 
 
-def install_judge_transport(snapshot, directory, driver):
-    from src.judge import corrected
+@contextmanager
+def promotion_materials(snapshot, *, generation=None):
+    """Reuse existing material receipts inside the authenticated adoption executor."""
+    from src.infrastructure.config import ConfigError
+    from src.iteration import runtime
+
+    snapshot = Path(snapshot).resolve()
+    generation = generation or snapshot_generation(snapshot, runtime)
+    if generation == 'fewshot':
+        from src.iteration.materials import validation
+
+        if not Path(validation.__file__).resolve().is_relative_to(snapshot):
+            raise ConfigError('Promotion material reuse requires authenticated archive validation')
+        adapter = load_external_module('_digital_human_promotion_material_asset_reuse',
+                                       Path(__file__).with_name('materials') / 'asset_reuse.py')
+        with validation.verified_materials(), adapter.verified_assets(validation):
+            yield
+    elif generation == 'few_shot':
+        from src.iteration import learning_guard
+
+        if not Path(learning_guard.__file__).resolve().is_relative_to(snapshot):
+            raise ConfigError('Promotion material reuse requires authenticated archive validation')
+        with live_material_reuse().verified_materials(learning_guard):
+            yield
+    else:
+        raise ConfigError('Promotion material reuse requires a known snapshot generation')
+
+
+def install_judge_transport(snapshot, directory, driver, *, stop_on_service_failure=False):
+    from src.judge import codex_transport, corrected
     adapter = load_external_module('_digital_human_codex_transport',
         Path(__file__).resolve().parents[1] / 'judge' / 'codex_transport.py')
     adapter.settings()
     authentication = load_external_module('_digital_human_runtime_auth_receipt',
                                          Path(__file__).with_name('runtime_auth.py'))
     adapter.install(corrected, expected_root=snapshot,
-        receipt_directory=directory / 'codex_transport_overrides', provenance={
+        stop_on_service_failure=stop_on_service_failure,
+        receipt_directory=directory / 'codex_transport_overrides',
+        diagnostic_directory=directory / 'codex_transport_failures', provenance={
             'bootstrap_sha256': authentication.file_digest(__file__),
             'archive_driver_sha256': authentication.file_digest(driver.__file__),
             'snapshot_bytecode_policy': 'empty_external_cache_prefix_v1',
             'runtime_ref': snapshot.name})
+    @wraps(adapter.install)
+    def install(module=None, **kwargs):
+        kwargs.setdefault('diagnostic_directory', directory / 'codex_transport_failures')
+        kwargs.setdefault('stop_on_service_failure', stop_on_service_failure)
+        return adapter.install(corrected if module is None else module, **kwargs)
+
+    codex_transport.install = install
+    scheduling = load_external_module('_digital_human_judge_parallel_transport',
+        Path(__file__).resolve().parents[1] / 'judge' / 'parallel_transport.py')
+    scheduling.install_builder(importlib.import_module('src.judge.judge'))
+    return adapter
+
+
+@contextmanager
+def service_pause_transport(adapter, directory, *, kind='experiment'):
+    """Stop admission on a service block, then persist every admitted case."""
+    from src.iteration import branch_packs, control, runner
+    from src.judge import corrected
+    from src.llm import LLMError
+    owner = branch_packs if kind == 'pack' else runner
+    original = owner.completed_map
+    service_errors = []
+    failed = object()
+
+    def reason():
+        if kind == 'pack':
+            # Generation has its own provider; Judge quota must not block it.
+            return 'service_unavailable' if service_errors else None
+        try:
+            adapter.check_available(corrected)
+        except adapter.CodexServiceBlocked as error:
+            return adapter.service_failure_reason(error)
+        return None
+
+    def completed(function, items, workers=1):
+        def evaluate(item):
+            try:
+                return function(item)
+            except LLMError as error:
+                if kind != 'pack' or not error.retryable:
+                    raise
+                service_errors.append(error)
+                return failed
+
+        def admitted():
+            for item in items:
+                if reason():
+                    return
+                yield item
+        for result in original(evaluate, admitted(), workers):
+            if result is not failed:
+                yield result
+        stopped = reason()
+        if stopped:
+            control.check(directory)
+            raise control.StopRequested(stopped)
+
+    owner.completed_map = completed
+    try:
+        yield
+    finally:
+        owner.completed_map = original
+
+
+@contextmanager
+def training_connection_transport(kind, adapter):
+    if kind != 'training':
+        yield
+        return
+    from src.iteration import training_operations as operations
+    from src.llm import LLMError
+    generator = operations.ReplyGenerator
+    original = generator.generate
+
+    @wraps(original)
+    def generate(*args, **kwargs):
+        try:
+            return original(*args, **kwargs)
+        except operations.ConfigError as error:
+            if adapter.retryable_connection_failure(error.__cause__):
+                raise LLMError(str(error.__cause__), retryable=True) from error
+            raise
+
+    generator.generate = generate
+    try:
+        yield
+    finally:
+        generator.generate = original
+
+
+def install_modern_judge_input_transport(snapshot, directory, driver):
+    from src.infrastructure.config import ConfigError
+    from src.infrastructure.storage import write_once_json
+    from src.judge.corrected import CorrectedJudge
+    from src.iteration.materials import validation
+
+    shares = importlib.import_module('src.iteration.shares')
+    if any(not Path(module_path).resolve().is_relative_to(snapshot.resolve())
+           for module_path in (validation.__file__, shares.__file__,
+                               sys.modules[CorrectedJudge.__module__].__file__)):
+        raise ConfigError('Judge input transport requires authenticated archive modules')
+    if (snapshot / 'src/judge/ownership.py').is_file():
+        importlib.import_module('src.judge.ownership')
+    input_seals = load_external_module('_digital_human_judge_runtime_input_seals',
+                                      Path(__file__).with_name('materials') / 'seals.py')
+    asset_reuse = load_external_module('_digital_human_judge_material_asset_reuse',
+                                      Path(__file__).with_name('materials') / 'asset_reuse.py')
+    authentication = load_external_module('_digital_human_judge_input_auth',
+                                         Path(__file__).with_name('runtime_auth.py'))
+    write_once_json(directory / 'runtime_input_transport_overrides' / (uuid.uuid4().hex + '.json'),
+        dict(schema=1, kind='modern_judge_runtime_inputs', runtime_ref=snapshot.name,
+             bootstrap_sha256=authentication.file_digest(__file__),
+             archive_driver_sha256=authentication.file_digest(driver.__file__),
+             archive_validation_sha256=authentication.file_digest(validation.__file__),
+             runtime_input_seals_sha256=authentication.file_digest(input_seals.__file__),
+             asset_reuse_sha256=authentication.file_digest(asset_reuse.__file__),
+             material_reuse_policy='independent_asset_receipts_v1',
+             evidence_watch_policy='full_provenance_at_entry_direct_inputs_at_effect_boundaries_v4',
+             created_at=time.time(), pid=os.getpid()))
+    original_instrument = driver.fewshot_profile_instrument
+
+    @contextmanager
+    def instrument(profile, package):
+        from src.infrastructure import tracing
+        from src.generator import history_sources
+        from src.iteration import runtime
+        from src.iteration.materials import seals
+
+        sources = sys.modules[history_sources.HistorySources.__module__]
+        original_check = input_seals.InputSeal.check
+
+        @wraps(original_check)
+        def checked(seal):
+            with profile.span('runtime_input_check'):
+                return original_check(seal)
+
+        input_seals.InputSeal.check = checked
+        try:
+            with asset_reuse.verified_assets(validation), \
+                    runtime_inputs_transport(validation, input_seals.runtime_inputs, CorrectedJudge), \
+                    evidence_watch_transport(runtime, sources, seals, profile=profile,
+                                             judge_owner=CorrectedJudge, tracing=tracing), \
+                    original_instrument(profile, package):
+                yield
+        finally:
+            input_seals.InputSeal.check = original_check
+
+    driver.fewshot_profile_instrument = instrument
+
+
+def learned_source_check_override(module):
+    from src.infrastructure.config import ConfigError
+
+    archived_path = Path(module.__file__)
+    archived_source = archived_path.read_bytes()
+    archived_digest = hashlib.sha256(archived_source).hexdigest()
+    evidence = dict(archived_learned_selection_sha256=archived_digest,
+                    learned_selection_sha256=None)
+    if archived_digest != LEARNED_SOURCE_SCAN_RUNTIME:
+        return None, evidence
+    # Derive the already reviewed optimization from the authenticated archive.
+    # Live selection can evolve independently without changing frozen behavior.
+    replacement_source = archived_source.replace(
+        b'        from src.generator.fewshot.boosting import score_document\n',
+        b'        from src.generator.fewshot.boosting import score_document\n'
+        b'        from src.iteration import control\n')
+    replacement_source = replacement_source.replace(
+        b'            check()\n', b'            control.check()\n')
+    replacement_source = replacement_source.replace(
+        b'        scores =', b'        check()\n        scores =')
+    replacement_digest = hashlib.sha256(replacement_source).hexdigest()
+    if replacement_digest != LEARNED_SOURCE_SCAN_REPLACEMENT:
+        raise ConfigError('learned source-check transport requires reviewed selection bytes')
+    namespace = dict(__name__='_digital_human_learned_source_checks', __file__=str(archived_path))
+    exec(compile(replacement_source, str(archived_path), 'exec'), namespace)
+    source = namespace['LearnedSelector'].select
+    original = module.LearnedSelector.select
+    replacement = FunctionType(source.__code__, original.__globals__, source.__name__,
+                               source.__defaults__, source.__closure__)
+    replacement.__kwdefaults__ = source.__kwdefaults__
+    evidence['learned_selection_sha256'] = replacement_digest
+    return replacement, evidence
+
+
+@contextmanager
+def learned_source_check_transport(module, replacement):
+    if replacement is None:
+        yield
+        return
+    original = module.LearnedSelector.select
+    module.LearnedSelector.select = replacement
+    try:
+        yield
+    finally:
+        module.LearnedSelector.select = original
+
+
+@contextmanager
+def runtime_inputs_transport(validation, runtime_inputs, *owners):
+    """Apply the direct-input policy after archived entry checks and initialization."""
+    originals = [(validation, name, getattr(validation, name))
+                 for name in ('execution_seal', 'verify_generation')]
+    originals.extend((owner, '__init__', owner.__init__) for owner in owners)
+
+    def entry(original):
+        @wraps(original)
+        def call(*args, **kwargs):
+            return runtime_inputs(original(*args, **kwargs))
+        return call
+
+    def initialize(original):
+        @wraps(original)
+        def call(self, *args, **kwargs):
+            original(self, *args, **kwargs)
+            seal = getattr(self, '_material_seal', None)
+            if seal is not None:
+                self._material_seal = runtime_inputs(seal)
+        return call
+
+    try:
+        for owner, name, original in originals:
+            setattr(owner, name, initialize(original) if name == '__init__' else entry(original))
+        yield
+    finally:
+        for owner, name, original in originals:
+            setattr(owner, name, original)
+
+
+@contextmanager
+def training_input_transport(snapshot, runtime, validation, isolation, directory):
+    """Repair bookkeeping classification without changing an archived study's identity."""
+    directory = Path(directory)
+    if directory.parent.resolve() != (runtime.versions.PRIVATE / 'judge_training').resolve():
+        yield
+        return
+    spec_path = directory / 'spec.json'
+    if not spec_path.is_file():
+        yield
+        return
+    spec = json.loads(spec_path.read_text())
+    if spec.get('kind') not in ('history_lr_training', 'history_gbdt_training'):
+        yield
+        return
+    if spec.get('id') != directory.name:
+        raise runtime.ConfigError('training input transport requires the owning study specification')
+    snapshot = Path(snapshot).resolve()
+    manifest = json.loads((snapshot / 'manifest.json').read_text())['files']
+    source_root = Path(__file__).parent
+    targets = [(runtime, source_root / 'runtime.py',
+                ('training_material_paths', 'material_inputs', 'verify_inputs')),
+               (validation, source_root / 'materials/validation.py', ('verify_generation', 'judge_dependencies')),
+               (isolation, source_root.parent / 'data/judge_isolation.py', ('generation_permits',))]
+    for owner, path, names in targets:
+        relative = str(path.relative_to(source_root.parent.parent))
+        archived = snapshot / relative
+        if (Path(owner.__file__).resolve() != archived or relative not in manifest
+                or runtime.sha256_file(archived) != manifest[relative]):
+            raise runtime.ConfigError('training input transport requires authenticated archive modules')
+    missing = object()
+    originals, sources = [], {}
+    try:
+        replacements = []
+        for owner, path, names in targets:
+            source = path.read_bytes()
+            sources[str(path)] = hashlib.sha256(source).hexdigest()
+            definitions = {node.name: node for node in ast.parse(source).body
+                           if isinstance(node, ast.FunctionDef) and node.name in names}
+            if set(definitions) != set(names):
+                raise runtime.ConfigError('training input transport source entrypoints changed')
+            namespace = dict(owner.__dict__)
+            exec(compile(ast.Module(body=[definitions[name] for name in names], type_ignores=[]),
+                         str(path), 'exec'), namespace)
+            replacements.append((owner, names, namespace))
+        inputs = spec['inputs']
+        projected = replacements[0][2]['material_inputs'](inputs)
+        if projected == inputs:
+            yield
+            return
+        if any(Path(name).parent != directory for name in inputs if name not in projected):
+            raise runtime.ConfigError('training input transport cannot exclude another study inputs')
+        for owner, names, namespace in replacements:
+            for name in names:
+                originals.append((owner, name, getattr(owner, name, missing)))
+                replacement = namespace[name]
+                setattr(owner, name, FunctionType(replacement.__code__, owner.__dict__, name,
+                                                 replacement.__defaults__, replacement.__closure__))
+        from src.infrastructure.storage import write_once_json
+        write_once_json(directory / 'recall_transport_overrides' / (uuid.uuid4().hex + '.json'),
+            dict(schema=1, kind='training_material_input_projection',
+                 policy='own_training_bookkeeping_only_v1',
+                 spec_sha256=hashlib.sha256(spec_path.read_bytes()).hexdigest(),
+                 excluded_inputs={name: value for name, value in inputs.items() if name not in projected},
+                 implementation=sources))
+        yield
+    finally:
+        for owner, name, original in reversed(originals):
+            if original is missing:
+                delattr(owner, name)
+            else:
+                setattr(owner, name, original)
+
+
+@contextmanager
+def evidence_watch_transport(runtime, sources, seals, *, profile=None, request_owner=None,
+                             judge_owner=None, tracing=None):
+    """Reuse thread-local scans between effect boundaries, never across requests or returns."""
+    original_hash = runtime.sha256_file
+    original_stamp = sources.stamp
+    original_checks = [(owner, 'check', owner.check) for owner in (seals.RunSeal, seals.MaterialSeal)]
+    if request_owner is not None:
+        original_checks.extend((request_owner, name, getattr(request_owner, name))
+                               for name in ('_check_sources', '_check_request_sources'))
+    if judge_owner is not None:
+        original_checks.append((judge_owner, '_check_sources', judge_owner._check_sources))
+    original_operations = []
+    if request_owner is not None and tracing is not None:
+        original_operations.extend((request_owner, name, getattr(request_owner, name))
+                                   for name in ('generate', 'build_prompt')
+                                   if hasattr(request_owner, name))
+    if judge_owner is not None and tracing is not None:
+        original_operations.append((judge_owner, 'is_ai', judge_owner.is_ai))
+    original_step = tracing.step if tracing is not None else None
+    digests = {}
+    digest_locks = {}
+    digest_locks_guard = Lock()
+    scan = local()
+
+    def timing(name):
+        return profile.span(name) if profile is not None else nullcontext()
+
+    @wraps(original_hash)
+    def verified_hash(path):
+        path = Path(path)
+        with digest_locks_guard:
+            digest_lock = digest_locks.setdefault(path, Lock())
+        with timing('evidence_digest_lock_wait'):
+            digest_lock.acquire()
+        try:
+            before = original_stamp(path)
+            saved = digests.get(path)
+            if saved is not None and saved[0] == before:
+                if profile is not None:
+                    profile.record('evidence_digest_reused', 0.0)
+                return saved[1]
+            with timing('evidence_digest_full'):
+                value = original_hash(path)
+            if original_stamp(path) != before:
+                raise runtime.ConfigError('历史来源在摘要读取期间变化；禁止复用来源核验')
+            digests[path] = before, value
+            return value
+        finally:
+            digest_lock.release()
+
+    @wraps(original_stamp)
+    def boundary_stamp(path):
+        stamps = getattr(scan, 'stamps', None)
+        if stamps is None:
+            return original_stamp(path)
+        if path in stamps:
+            scan.reused += 1
+            return stamps[path]
+        value = original_stamp(path)
+        stamps[path] = value
+        return value
+
+    def fresh_scan(original):
+        @wraps(original)
+        def check(*args, **kwargs):
+            if getattr(scan, 'stamps', None) is not None:
+                return original(*args, **kwargs)
+            reused = getattr(scan, 'operation_stamps', None)
+            if reused is not None:
+                scan.stamps = reused
+                scan.reused = 0
+                try:
+                    if profile is not None:
+                        profile.record('source_watch_local_boundary_reused', 0.0)
+                    return original(*args, **kwargs)
+                finally:
+                    scan.stamps = None
+            scan.stamps = {}
+            scan.reused = 0
+            try:
+                with timing('source_watch_scan'):
+                    result = original(*args, **kwargs)
+                if getattr(scan, 'operation_guard', None) is not None:
+                    scan.operation_stamps = scan.stamps
+                return result
+            finally:
+                try:
+                    if profile is not None:
+                        profile.record('source_watch_unique_paths', 0.0, count=len(scan.stamps))
+                        profile.record('source_watch_duplicate_paths', 0.0, count=scan.reused)
+                finally:
+                    scan.stamps = None
+        return check
+
+    def effect_boundary():
+        guard = getattr(scan, 'operation_guard', None)
+        if guard is not None:
+            scan.operation_stamps = None
+            guard()
+
+    def operation(original, owner):
+        @wraps(original)
+        def call(component, *args, **kwargs):
+            if getattr(scan, 'operation_component', None) is component:
+                return original(component, *args, **kwargs)
+            previous_guard = getattr(scan, 'operation_guard', None)
+            previous_component = getattr(scan, 'operation_component', None)
+            if owner is request_owner:
+                scan.operation_guard = lambda: component._check_request_sources(kwargs.get('constraints'))
+            else:
+                scan.operation_guard = component._check_sources
+            scan.operation_component = component
+            scan.operation_stamps = None
+            try:
+                effect_boundary()
+                result = original(component, *args, **kwargs)
+                effect_boundary()
+                return result
+            finally:
+                scan.operation_guard = previous_guard
+                scan.operation_component = previous_component
+                scan.operation_stamps = None
+        return call
+
+    @contextmanager
+    def model_step(kind, request):
+        guarded = kind in {'llm', 'codex'}
+        if guarded:
+            effect_boundary()
+        try:
+            with original_step(kind, request) as value:
+                yield value
+        finally:
+            if guarded:
+                effect_boundary()
+
+    runtime.sha256_file = verified_hash
+    sources.stamp = boundary_stamp
+    try:
+        for owner, name, original in original_checks:
+            setattr(owner, name, fresh_scan(original))
+        for owner, name, original in original_operations:
+            setattr(owner, name, operation(original, owner))
+        if tracing is not None:
+            tracing.step = model_step
+        yield
+    finally:
+        runtime.sha256_file = original_hash
+        sources.stamp = original_stamp
+        for owner, name, original in original_checks:
+            setattr(owner, name, original)
+        for owner, name, original in original_operations:
+            setattr(owner, name, original)
+        if tracing is not None:
+            tracing.step = original_step
+
+
+def initialize_generation_workers():
+    """Finish archived compatibility imports before generation threads start."""
+    from src.infrastructure.config import ConfigError
+
+    dependencies = (
+        ('src.iteration.shares', 'require_runtime'),
+        ('src.generator.source_projection', 'validate_policy'),
+        ('src.generator.background', 'Background'),
+        ('src.generator.learned_selection', 'LearnedSelector'),
+        ('src.generator.selection', 'POLICY'),
+        ('src.generator.reranker', 'FewShotReranker'),
+    )
+    # Gen comparisons also construct a Judge on each worker. The ownership
+    # compatibility module replaces its sys.modules entry during import, so
+    # concurrent from-imports can observe the unfinished alias. Older archives
+    # without this Judge continue to use their original dependencies.
+    if importlib.util.find_spec('src.judge.ownership') is not None:
+        dependencies += (('src.judge.ownership', 'OwnershipJudge'),)
+    for module_name, attribute in dependencies:
+        module = importlib.import_module(module_name)
+        if not hasattr(module, attribute):
+            raise ConfigError(f'archived generation dependency is incomplete: {module_name}.{attribute}')
+
+
+@contextmanager
+def training_history_transport(operations, shared_history):
+    """Share the archived, approved pool across a training generation batch."""
+
+    original = operations.generate
+
+    @wraps(original)
+    def generate(directory, spec, *args, **kwargs):
+        initialize_generation_workers()
+        with shared_history.shared_history_index(spec['inputs']):
+            return original(directory, spec, *args, **kwargs)
+
+    try:
+        operations.generate = generate
+        yield
+    finally:
+        operations.generate = original
+
+
+@contextmanager
+def indexed_source_transport(fewshot, *, observations=None, source_chats=None):
+    """Build or reuse the established, bounded raw-message offset index.
+
+    This adapter uses the same source module/binding as disk_storage. The
+    archive's database still verifies the checksum and SQLite integrity, and
+    HistorySources.validate still checks every example against raw messages.
+    On a clean miss the original streaming builder validates raw messages and
+    publishes their offsets once, avoiding a second full in-memory copy.
+    """
+    from src.generator import disk_history, history_sources
+    original_init = history_sources.HistorySources.__init__
+    original_validate = history_sources.HistorySources.validate
+    original_database = disk_history.database
+    readers = []
+    modes = {}
+
+    def existing_database(source, binding, build):
+        if binding.get('kind') != 'messages':
+            return original_database(source, binding, build)
+        target, manifest = fewshot.recall_engines.index_target(Path(source), binding)
+        published = any(path.exists() or path.is_symlink() for path in (target, manifest))
+        built = False
+
+        def build_missing(connection):
+            nonlocal built
+            if published:
+                raise ValueError('source index disappeared between probe and open')
+            build(connection)
+            built = True
+
+        connection = original_database(source, binding, build_missing)
+        modes[Path(source)] = ('authenticated_source_offsets_built' if built
+                               else 'authenticated_source_offsets')
+        return connection
+
+    def initialize(subject, directory):
+        disk_history.load_sources(subject, directory, history_sources)
+        readers.append(subject._disk_reader)
+        if source_chats is not None:
+            subject._online_source_chats = source_chats(subject, original_database)
+        mode = modes.pop(subject.files[0])
+        if observations is not None:
+            observations.append(dict(mode=mode, hashes=dict(subject.hashes)))
+
+    def validate(subject, *args, **kwargs):
+        reader = getattr(subject, '_disk_reader', None)
+        if reader is None:
+            return original_validate(subject, *args, **kwargs)
+        # Keep the reader open for the complete original validation. Nested
+        # message accesses may reuse this read scope; no source check is skipped.
+        with reader.reading():
+            return original_validate(subject, *args, **kwargs)
+
+    history_sources._load.cache_clear()
+    history_sources.HistorySources.__init__ = initialize
+    history_sources.HistorySources.validate = validate
+    disk_history.database = existing_database
+    try:
+        yield
+    finally:
+        history_sources.HistorySources.__init__ = original_init
+        history_sources.HistorySources.validate = original_validate
+        disk_history.database = original_database
+        history_sources._load.cache_clear()
+        for reader in readers:
+            reader.close()
+
+
+@contextmanager
+def online_history_transport():
+    from src.data.online import source_chat_mapping
+    from src.generator import disk_history, disk_source_reads, fewshot
+
+    with disk_source_reads.source_reads(disk_history, retrievers=fewshot), \
+            indexed_source_transport(fewshot, source_chats=source_chat_mapping):
+        yield
 
 
 def install_modern_recall_transport(snapshot, directory, driver):
     from src.infrastructure.config import ConfigError
-    from src.generator import fewshot
+    from src.generator import disk_history, fewshot
     from src.generator.fewshot import shared_history
+    from src.generator.fewshot import learned_selection
     from src.infrastructure.storage import write_once_json
     if any(not Path(module.__file__).resolve().is_relative_to(snapshot.resolve())
-           for module in (fewshot, shared_history)):
+           for module in (disk_history, fewshot, shared_history, learned_selection)):
         raise ConfigError('modern recall transport requires authenticated archive modules')
     reuse = live_retrieval_cache()
+    source_reader = live_disk_source_reads()
+    index_builder = load_external_module('_digital_human_index_build_transport',
+                                        Path(__file__).with_name('index_build_transport.py'))
+    term_reader = load_external_module('_digital_human_candidate_term_transport',
+                                      Path(__file__).with_name('candidate_term_transport.py'))
+    input_seals = load_external_module('_digital_human_runtime_input_seals',
+                                      Path(__file__).with_name('materials') / 'seals.py')
+    training_selection = load_external_module('_digital_human_training_selection_transport',
+                                              Path(__file__).with_name('training_selection_transport.py'))
+    wiki_preparation = load_external_module('_digital_human_wiki_preparation_transport',
+                                            Path(__file__).with_name('wiki_preparation_transport.py'))
+    training_preparation = load_external_module('_digital_human_training_preparation_transport',
+                                                Path(__file__).with_name('training_preparation_transport.py'))
     authentication = load_external_module('_digital_human_recall_auth',
                                          Path(__file__).with_name('runtime_auth.py'))
+    selection_override, selection_evidence = learned_source_check_override(learned_selection)
     receipt = dict(schema=1, kind='modern_exact_recall_transport', runtime_ref=snapshot.name,
         bootstrap_sha256=authentication.file_digest(__file__),
         archive_driver_sha256=authentication.file_digest(driver.__file__),
         recall_reuse_sha256=authentication.file_digest(reuse.__file__),
         recall_reuse_mode=reuse.MODE, capacity=reuse.CAPACITY, max_bytes=reuse.MAX_BYTES,
+        history_source_reads=source_reader.MODE,
+        history_source_reads_sha256=authentication.file_digest(source_reader.__file__),
+        history_feature_cache=HISTORY_FEATURE_CACHE_MODE,
+        history_source_storage='authenticated_source_offsets_build_or_reuse_v2',
+        history_index_build=index_builder.MODE,
+        history_index_build_sha256=authentication.file_digest(index_builder.__file__),
+        candidate_term_reads=term_reader.MODE,
+        candidate_term_reads_sha256=authentication.file_digest(term_reader.__file__),
+        eligibility_policy='prepared_history_memory_filter_v1',
+        eligibility_sha256=authentication.file_digest(
+            Path(__file__).resolve().parents[1] / 'generator' / 'history_eligibility.py'),
+        approval_policy='full_once_per_frozen_pool_direct_source_checks_v1',
+        prepared_render_sha256=authentication.file_digest(
+            Path(__file__).resolve().parents[1] / 'generator' / 'fewshot' / 'rendering.py'),
+        training_history_policy='shared_approved_archive_pool_per_generation_batch_v1',
+        wiki_preparation=wiki_preparation.MODE,
+        wiki_preparation_sha256=authentication.file_digest(wiki_preparation.__file__),
+        worker_dependencies='generation_and_judge_dependencies_initialized_before_threads_v3',
         source_guards='pool_and_history_before_and_after_including_hits_v1',
+        learned_source_check_policy='cached_batch_and_actual_request_boundaries_v1',
+        learned_source_check_override=selection_override is not None,
+        evidence_watch_policy='full_provenance_at_entry_direct_inputs_at_effect_boundaries_v4',
+        runtime_input_seals_sha256=authentication.file_digest(input_seals.__file__),
+        **selection_evidence,
         model_timing='recorded_transport_attempts_v1', created_at=time.time(), pid=os.getpid())
     write_once_json(directory / 'recall_transport_overrides' / (uuid.uuid4().hex + '.json'), receipt)
 
     @contextmanager
     def instrument(profile, package):
-        with fewshot_profile_instrument(profile, package), \
-                reuse.exact_retrieval_calls(shared_history, profile=profile):
+        from src.infrastructure import tracing
+        from src.generator import history_sources
+        from src.generator.generator import ReplyGenerator
+        from src.judge.corrected import CorrectedJudge
+        from src.iteration import runtime
+        from src.iteration import training_operations
+        from src.iteration.materials import seals, validation
+        from src.data import judge_isolation
+        # Compatibility aliases replace sys.modules entries while importing.
+        # Resolve them on the parent thread for experiments as well as training.
+        initialize_generation_workers()
+        sources = sys.modules[history_sources.HistorySources.__module__]
+        checkpoint_transport = load_external_module('_digital_human_training_checkpoint',
+                                                   Path(__file__).with_name('training_checkpoint.py'))
+        feature_reuse = load_external_module('_digital_human_training_feature_reuse',
+                                             Path(__file__).with_name('training_feature_reuse.py'))
+        with ExitStack() as stack:
+            stack.enter_context(training_selection.install(snapshot, runtime, directory))
+            stack.enter_context(checkpoint_transport.install(snapshot, training_operations, directory))
+            stack.enter_context(checkpoint_transport.candidate_dependencies(snapshot, directory))
+            stack.enter_context(checkpoint_transport.supplement_fit(snapshot, directory))
+            stack.enter_context(training_preparation.install(snapshot, directory, profile=profile))
+            stack.enter_context(feature_reuse.install(snapshot, validation, directory))
+            stack.enter_context(training_input_transport(snapshot, runtime, validation, judge_isolation, directory))
+            stack.enter_context(learned_source_check_transport(learned_selection, selection_override))
+            stack.enter_context(runtime_inputs_transport(validation, input_seals.runtime_inputs,
+                                                         ReplyGenerator, CorrectedJudge))
+            stack.enter_context(evidence_watch_transport(runtime, sources, seals, profile=profile,
+                                request_owner=ReplyGenerator, judge_owner=CorrectedJudge, tracing=tracing))
+            stack.enter_context(source_reader.source_reads(disk_history, retrievers=package, profile=profile))
+            stack.enter_context(history_feature_cache(package.rank))
+            stack.enter_context(indexed_source_transport(package))
+            stack.enter_context(wiki_preparation.prepared_libraries(snapshot, profile=profile))
+            stack.enter_context(index_builder.index_builds(package.recall_engines, profile=profile))
+            stack.enter_context(indexed_eligibility_transport(package, profile=profile))
+            stack.enter_context(term_reader.candidate_terms(package, profile=profile))
+            stack.enter_context(prepared_approval_transport(package, profile=profile))
+            stack.enter_context(prepared_render_transport(package))
+            stack.enter_context(training_history_transport(training_operations, shared_history))
+            stack.enter_context(fewshot_profile_instrument(profile, package))
+            stack.enter_context(reuse.exact_retrieval_calls(shared_history, profile=profile))
             yield
 
     driver.fewshot_profile_instrument = instrument
@@ -754,20 +1739,544 @@ def generation_routes(snapshot, directory, driver):
         yield
 
 
+@contextmanager
+def preflight_transport(args, snapshot, directory, driver):
+    count = getattr(args, 'preflight_cases', None)
+    retry_failed_only = getattr(args, 'retry_failed_only', False)
+    retain_failed = getattr(args, 'retain_failed', False)
+    if count is None and not retry_failed_only and not retain_failed:
+        yield
+        return
+    from src.config import sha256_file
+    from src.iteration.storage import write_once_json
+    original = driver.case_time_slice
+
+    def bounded(seconds, **kwargs):
+        if retain_failed:
+            selection = {'retained_failed_results': directory / 'cases.jsonl'}
+        elif retry_failed_only:
+            selection = {'retry_failed_results': directory / 'cases.jsonl'}
+        else:
+            selection = {'preflight_cases': count}
+        return case_time_slice(seconds, **{**kwargs, **selection})
+
+    driver.case_time_slice = bounded
+    try:
+        if retain_failed:
+            receipt_directory = 'retained_failure_transports'
+            selection_policy = 'retain_latest_failed_records_v1'
+            selection_description = 'Retained failure transport: keep latest failed records; fill missing cases'
+        elif retry_failed_only:
+            receipt_directory = 'failed_retry_transports'
+            selection_policy = 'latest_failed_records_only_v1'
+            selection_description = 'Failed retry transport: only latest failed cases'
+        else:
+            receipt_directory = 'preflight_transports'
+            selection_policy = 'chat_strata_long_context_spread_v1'
+            selection_description = f'Preflight transport: at most {count} stratified cases'
+        write_once_json(directory / receipt_directory / (uuid.uuid4().hex + '.json'),
+            dict(schema=1, runtime_ref=snapshot.name, bootstrap_sha256=sha256_file(Path(__file__)),
+                 archive_driver_sha256=sha256_file(Path(driver.__file__)), preflight_cases=count,
+                 time_slice_seconds=args.time_slice_seconds, workers=args.workers,
+                 selection_policy=selection_policy,
+                 created_at=time.time(), pid=os.getpid()))
+        print(f'{selection_description}; '
+              f'work budget={args.time_slice_seconds:g}s; archived runtime retained', flush=True)
+        yield
+    finally:
+        driver.case_time_slice = original
+
+
+@contextmanager
+def trigger_transport(args, snapshot, directory):
+    if getattr(args, 'kind', None) != 'experiment':
+        yield
+        return
+    spec = json.loads((directory / 'spec.json').read_text())
+    if spec.get('kind') != 'gen_ab' or spec.get('smoke') or not spec.get('trigger_preflight', True):
+        yield
+        return
+    adapter = load_external_module('_digital_human_trigger_check',
+                                   Path(__file__).with_name('trigger_check.py'))
+    with adapter.archived(snapshot, directory):
+        yield
+
+
+@contextmanager
+def relation_response_transport(snapshot, directory):
+    """Apply the frozen relation validator before caching a model response."""
+    path = Path(snapshot) / 'src/generator/fewshot/relation_extraction.py'
+    if not path.is_file():
+        yield
+        return
+    from src.infrastructure import cache
+    from src.infrastructure.config import sha256_file
+    from src.infrastructure.storage import write_once_json
+    from src.generator.history import HistoryError
+    module = importlib.import_module('src.generator.fewshot.relation_extraction')
+    if Path(module.__file__).resolve() != path.resolve():
+        raise RuntimeError('Relation validator is outside the authenticated runtime')
+    original = module.extract
+    evidence_directory = Path(directory) / 'relation_response_failures'
+
+    def response_validator(validate_value, task, metadata):
+        failed_responses = set()
+
+        def validate(raw):
+            try:
+                return validate_value(json.loads(raw), task)
+            except (HistoryError, ValueError) as exc:
+                # Preflight runs outside the per-case trace. Retain the exact
+                # safe request and rejected response so failures can be
+                # diagnosed without changing or repeatedly rerunning inputs.
+                if raw not in failed_responses:
+                    write_once_json(evidence_directory / (uuid.uuid4().hex + '.json'),
+                        dict(schema=1, runtime_ref=Path(snapshot).name,
+                             **metadata,
+                             request=task, response=raw, error=str(exc),
+                             created_at=time.time(), pid=os.getpid()))
+                    failed_responses.add(raw)
+                # Only malformed model output participates in the existing
+                # bounded transport retry. Cache/source binding failures from
+                # original() retain their original fail-closed behavior.
+                raise ValueError(str(exc)) from exc
+        return validate
+
+    @wraps(original)
+    def extract(record, directory, client, *, example=False):
+        task = module.request(record, client.cache_identity(), example=example)
+        validate = response_validator(module.validate, task,
+            dict(case_id=str(record.get('case_id', '')), example=example))
+        with cache.validation(validate):
+            return original(record, directory, client, example=example)
+
+    def wrapped_assessor(applicability, original_assess):
+        @wraps(original_assess)
+        def assess(case, row, directory, client):
+            task = applicability.request(case, row, client.cache_identity())
+            validate = response_validator(applicability.validate, task,
+                dict(case_id=str(case.get('case_id', '')), example_id=str(row.get('id', '')),
+                     validator=applicability.VERSION))
+
+            class ValidatedClient:
+                def cache_identity(self):
+                    return client.cache_identity()
+
+                def run(self, prompt, schema):
+                    # The frozen assessor registers its own HistoryError-based
+                    # validator. Normalize only the model-response boundary;
+                    # source/cache validation outside run() stays fail-closed.
+                    if prompt == task['prompt'] and schema == task['schema']:
+                        with cache.validation(validate):
+                            return client.run(prompt, schema)
+                    return client.run(prompt, schema)
+
+            return original_assess(case, row, directory, ValidatedClient())
+        return assess
+
+    assessors = []
+    for name in ('relation_applicability', 'relation_witness'):
+        path_to_assessor = Path(snapshot) / f'src/generator/fewshot/{name}.py'
+        if not path_to_assessor.is_file():
+            continue
+        applicability = importlib.import_module(f'src.generator.fewshot.{name}')
+        if Path(applicability.__file__).resolve() != path_to_assessor.resolve():
+            raise RuntimeError('Relation applicability validator is outside the authenticated runtime')
+        assessors.append((applicability, applicability.assess,
+                          wrapped_assessor(applicability, applicability.assess), path_to_assessor))
+
+    write_once_json(Path(directory) / 'relation_response_transports' / (uuid.uuid4().hex + '.json'),
+        dict(schema=1, policy='frozen_relation_response_validation_v1',
+             runtime_ref=Path(snapshot).name, extractor_sha256=sha256_file(path),
+             applicability_sha256=next((sha256_file(p) for m, _, _, p in assessors
+                 if m.__name__.endswith('.relation_applicability')), None),
+             witness_sha256=next((sha256_file(p) for m, _, _, p in assessors
+                 if m.__name__.endswith('.relation_witness')), None),
+             implementation_sha256=sha256_file(Path(__file__)),
+             request_identity='unchanged', retry_policy='existing_codex_format_retry',
+             created_at=time.time(), pid=os.getpid()))
+    module.extract = extract
+    for assessor, _, wrapped, _ in assessors:
+        assessor.assess = wrapped
+    try:
+        yield
+    finally:
+        module.extract = original
+        for assessor, original_assess, _, _ in assessors:
+            assessor.assess = original_assess
+
+
+@contextmanager
+def history_queue_transport(args, snapshot, directory, driver):
+    """Apply only scheduling to archived workers; keep their request code intact."""
+    required = needs_history_memory(directory, args.kind)
+    if not required and args.kind == 'training':
+        from src.config import sha256_file
+        from src.iteration.storage import write_once_json
+        original = driver.needs_history_memory
+        write_once_json(directory / 'queue_transports' / (uuid.uuid4().hex + '.json'),
+            dict(schema=1, policy='saved_training_history_admission_v1', runtime_ref=snapshot.name,
+                 bootstrap_sha256=sha256_file(Path(__file__)),
+                 archive_driver_sha256=sha256_file(Path(driver.__file__)),
+                 history_memory_required=False, created_at=time.time(), pid=os.getpid()))
+        driver.needs_history_memory = needs_history_memory
+        try:
+            yield
+        finally:
+            driver.needs_history_memory = original
+        return
+    if not required or args.kind == 'features':
+        yield
+        return
+    from src.config import sha256_file
+    from src.iteration.storage import write_once_json
+    cooperative = getattr(args, 'cooperative_history', False)
+    original_lane = driver.history_memory_lane
+    original_slice = driver.case_time_slice
+    current_slice = case_time_slice
+
+    def bounded(seconds, **kwargs):
+        return current_slice(seconds, **kwargs, yield_when=history_queue_contended)
+
+    driver.history_memory_lane = history_memory_lane
+    if cooperative:
+        driver.case_time_slice = bounded
+    try:
+        write_once_json(directory / 'queue_transports' / (uuid.uuid4().hex + '.json'),
+            dict(schema=1, policy='contended_history_handoff_v1', runtime_ref=snapshot.name,
+                 bootstrap_sha256=sha256_file(Path(__file__)),
+                 archive_driver_sha256=sha256_file(Path(driver.__file__)),
+                 cooperative=cooperative, time_slice_seconds=args.time_slice_seconds,
+                 created_at=time.time(), pid=os.getpid()))
+        yield
+    finally:
+        driver.history_memory_lane = original_lane
+        driver.case_time_slice = original_slice
+
+
+_IDENTITY_XML_LEGACY_SHA256 = '4ba06c0b406075f90a79e824b94f9924f69fb0d802d3b77db5284b291abd77ff'
+
+
+@contextmanager
+def identity_xml_transport(snapshot, directory):
+    """Accept XML-equivalent source line endings in the affected archive only.
+
+    Successful prompts keep their bytes; the repair only admits examples that
+    previously failed before generation. Source rows and frozen files stay intact.
+    """
+    from src.config import sha256_file
+    from src.iteration.storage import write_once_json
+    path = Path(snapshot) / 'src/generator/context/identity.py'
+    if not path.is_file() or sha256_file(path) != _IDENTITY_XML_LEGACY_SHA256:
+        yield
+        return
+    module = importlib.import_module('src.generator.context.identity')
+    if Path(module.__file__).resolve() != path.resolve():
+        raise ValueError('Identity XML repair requires the authenticated archive module')
+    repair = load_external_module('_digital_human_identity_xml',
+        Path(__file__).parent.parent / 'generator/context/identity.py')
+    original = module.NamedIdentity.examples
+    write_once_json(Path(directory) / 'identity_xml_transports' / (uuid.uuid4().hex + '.json'),
+        dict(schema=1, policy='xml_source_line_endings_v1', runtime_ref=Path(snapshot).name,
+             archived_identity_sha256=_IDENTITY_XML_LEGACY_SHA256,
+             repair_sha256=sha256_file(Path(repair.__file__)),
+             bootstrap_sha256=sha256_file(Path(__file__)),
+             successful_prompt_bytes='unchanged', selected_examples='unchanged',
+             created_at=time.time(), pid=os.getpid()))
+    module.NamedIdentity.examples = repair.NamedIdentity.examples
+    try:
+        yield
+    finally:
+        module.NamedIdentity.examples = original
+
+
+_CITATION_SHARE_LEGACY_SHA256 = '2c4ec6bc6295b89752c771cc53936a88221a34f36f6a63238d6c09e6212edd18'
+
+
+@contextmanager
+def citation_share_transport(snapshot, directory):
+    """Register the frozen citation policy without changing any scoring assets."""
+    from src.config import sha256_file
+    from src.iteration.storage import write_once_json
+    path = Path(snapshot) / 'src/share/versions.py'
+    channel_path = Path(snapshot) / 'src/judge/features/citation_features.py'
+    if (not path.is_file() or not channel_path.is_file()
+            or sha256_file(path) != _CITATION_SHARE_LEGACY_SHA256):
+        yield
+        return
+    module = importlib.import_module('src.share.versions')
+    channel = importlib.import_module('src.judge.features.citation_features')
+    if (Path(module.__file__).resolve() != path.resolve()
+            or Path(channel.__file__).resolve() != channel_path.resolve()):
+        raise ValueError('Citation policy repair requires authenticated archive modules')
+    original = module.require_runtime
+
+    @wraps(original)
+    def require_runtime(config, *, consumer=None):
+        background = config.get('background')
+        if (consumer in (None, 'judge') and config.get('feature_channel') == channel.CHANNEL
+                and isinstance(background, dict) and background.get('policy') == 'judge_self_wiki_v1'):
+            channel.require_policy(config)
+            return original(channel.compatible_config(config), consumer=consumer)
+        return original(config, consumer=consumer)
+
+    write_once_json(Path(directory) / 'citation_share_transports' / (uuid.uuid4().hex + '.json'),
+        dict(schema=1, policy='citation_background_registration_v1', runtime_ref=Path(snapshot).name,
+             archived_share_sha256=_CITATION_SHARE_LEGACY_SHA256,
+             archived_channel_sha256=sha256_file(channel_path),
+             bootstrap_sha256=sha256_file(Path(__file__)),
+             scoring_assets='unchanged', source_and_share_checks='unchanged',
+             created_at=time.time(), pid=os.getpid()))
+    module.require_runtime = require_runtime
+    try:
+        yield
+    finally:
+        module.require_runtime = original
+
+
+@contextmanager
+def identity_channel_transport(snapshot, directory):
+    """Expose reviewed document transitions to authenticated archive callers.
+
+    Keep the archive's binding function and frozen identities. Only the closed
+    set of complete-document pairs is extended; prompts and scoring stay frozen.
+    """
+    relative = 'src/judge/scoring/identity_bindings.py'
+    archived = Path(snapshot) / relative
+    if not archived.is_file():
+        yield
+        return
+    from src.infrastructure.config import ConfigError, sha256_file
+    from src.infrastructure.storage import write_once_json
+    module = importlib.import_module('src.judge.scoring.identity_bindings')
+    manifest = json.loads((Path(snapshot) / 'manifest.json').read_text())['files']
+    if (Path(module.__file__).resolve() != archived.resolve()
+            or sha256_file(archived) != manifest.get(relative)):
+        raise ConfigError('Identity channel transport requires authenticated archive bindings')
+    reviewed = load_external_module('_digital_human_identity_bindings',
+        Path(__file__).parents[1] / 'judge/scoring/identity_bindings.py')
+    original = module.DOCUMENT_TRANSITIONS
+    additions = reviewed.DOCUMENT_TRANSITIONS - original
+    if not additions:
+        yield
+        return
+    write_once_json(Path(directory) / 'identity_channel_transports' / (uuid.uuid4().hex + '.json'),
+        dict(schema=1, policy='reviewed_complete_channel_documents_v1',
+             runtime_ref=Path(snapshot).name, archive_bindings_sha256=sha256_file(archived),
+             reviewed_bindings_sha256=sha256_file(Path(reviewed.__file__)),
+             bootstrap_sha256=sha256_file(Path(__file__)),
+             document_transitions=sorted(additions), frozen_identity='preserved',
+             binding_function='authenticated_archive', created_at=time.time(), pid=os.getpid()))
+    module.DOCUMENT_TRANSITIONS = original | additions
+    try:
+        yield
+    finally:
+        module.DOCUMENT_TRANSITIONS = original
+
+
+@contextmanager
+def citation_recipe_transport(snapshot, directory, *, include_candidate=True):
+    """Use recorded depth-derivation proof code with archived vector builders."""
+    archived = Path(snapshot) / 'src/iteration/citation_candidate.py'
+    current = Path(__file__).with_name('citation_candidate.py')
+    manifest_path = Path(snapshot) / 'manifest.json'
+    archive_key = 'src/iteration/citation_candidate.py'
+    if not archived.is_file() and not manifest_path.is_file():
+        yield
+        return
+    from src.infrastructure.config import sha256_file
+    from src.infrastructure.storage import write_once_json
+    package = importlib.import_module('src.iteration')
+    manifest = json.loads(manifest_path.read_text())['files']
+    archived_sha256 = sha256_file(archived) if archived.is_file() else None
+    if ((archived_sha256 is None and archive_key in manifest)
+            or (archived_sha256 is not None and archived_sha256 != manifest.get(archive_key))):
+        raise ValueError('recipe proof transport requires authenticated archive modules')
+    if include_candidate and archived_sha256 == sha256_file(current):
+        yield
+        return
+    if include_candidate and archived_sha256 is not None:
+        original = importlib.import_module('src.iteration.citation_candidate')
+        if Path(original.__file__).resolve() != archived.resolve():
+            raise ValueError('recipe proof transport requires authenticated archive modules')
+    missing = object()
+    originals = []
+    sources = {}
+    try:
+        names = ('citation_recipe', 'citation_candidate') if include_candidate else ('citation_recipe',)
+        for name in names:
+            qualified = 'src.iteration.' + name
+            path = Path(__file__).with_name(name + '.py')
+            originals.append((name, sys.modules.get(qualified, missing), getattr(package, name, missing)))
+            module = load_external_module(qualified, path)
+            sys.modules[qualified] = module
+            setattr(package, name, module)
+            sources[str(path.resolve())] = sha256_file(path)
+        write_once_json(Path(directory) / 'citation_recipe_transports' / (uuid.uuid4().hex + '.json'),
+            dict(schema=1, policy='certified_matrices_depth_derivation_v1',
+                 runtime_ref=Path(snapshot).name, archive_candidate_sha256=archived_sha256,
+                 implementation=sources, vector_builders='authenticated_archive',
+                 extraction_and_features='unchanged'))
+        yield
+    finally:
+        for name, module, attribute in reversed(originals):
+            qualified = 'src.iteration.' + name
+            if module is missing:
+                sys.modules.pop(qualified, None)
+            else:
+                sys.modules[qualified] = module
+            if attribute is missing and hasattr(package, name):
+                delattr(package, name)
+            elif attribute is not missing:
+                setattr(package, name, attribute)
+
+
+@contextmanager
+def learning_source_transport(snapshot, directory):
+    """Resolve composed learning sources with recorded code, keeping archive scoring."""
+    relative = 'src/iteration/material_compatibility.py'
+    archived = Path(snapshot) / relative
+    if not archived.is_file():
+        yield
+        return
+    from src.infrastructure.config import ConfigError, sha256_file
+    from src.infrastructure.storage import read_json, write_once_json
+    from src.judge.features.ownership_parts_features import KIND
+    module = importlib.import_module('src.iteration.material_compatibility')
+    manifest = read_json(Path(snapshot) / 'manifest.json')['files']
+    if (Path(module.__file__).resolve() != archived.resolve()
+            or sha256_file(archived) != manifest.get(relative)):
+        raise ConfigError('Learning source transport requires authenticated archive modules')
+    current = Path(__file__).with_name('material_compatibility.py')
+    if sha256_file(archived) == sha256_file(current):
+        yield
+        return
+    reviewed = load_external_module('src.iteration._learning_source_compatibility', current)
+    original = module.judge_sources
+
+    @wraps(original)
+    def judge_sources(candidate, bindings, *, detailed=False):
+        origin = Path(candidate) / 'source_judge.json'
+        if origin.is_file() and read_json(origin).get('origin') == KIND:
+            return reviewed.judge_sources(candidate, bindings, detailed=detailed)
+        return original(candidate, bindings, detailed=detailed)
+
+    write_once_json(Path(directory) / 'learning_source_transports' / (uuid.uuid4().hex + '.json'),
+        dict(schema=1, policy='bound_ownership_parts_sources_v1', runtime_ref=Path(snapshot).name,
+             archived_sources_sha256=sha256_file(archived),
+             reviewed_sources_sha256=sha256_file(current),
+             bootstrap_sha256=sha256_file(Path(__file__)),
+             scoring_assets='unchanged', source_bindings='preserved'))
+    module.judge_sources = judge_sources
+    try:
+        yield
+    finally:
+        module.judge_sources = original
+
+
+def wiki_evidence_transport(snapshot, directory):
+    if not (Path(snapshot) / 'src/judge/features/wiki_conflict_features.py').is_file():
+        return nullcontext()
+    repair = load_external_module('_digital_human_wiki_evidence_transport',
+                                   Path(__file__).with_name('wiki_evidence_transport.py'))
+    return repair.install(snapshot, directory)
+
+
+@contextmanager
+def blind_order_transport(snapshot, directory):
+    """Reuse exact Gen/Judge blind inputs without changing assigned draws or request keys."""
+    from src.infrastructure import cache
+    from src.infrastructure.config import ConfigError, sha256_file
+    from src.infrastructure.storage import read_json, write_once_json
+
+    if read_json(Path(directory) / 'spec.json').get('kind') != 'judge_eval':
+        yield
+        return
+    if Path(cache.__file__).resolve() != (Path(snapshot) / 'src/infrastructure/cache.py').resolve():
+        raise ConfigError('Blind-order reuse requires the authenticated archive cache')
+    if not hasattr(cache.Store, 'compatible_blind_order'):
+        raise ConfigError('Archive cache does not support exact blind-order aliases')
+    reuse = load_external_module('_digital_human_blind_input_reuse',
+                                 Path(__file__).resolve().parents[1] / 'infrastructure/cache.py')
+    original_input = cache.blind_input
+    original_alias = cache.Store.save_blind_alias
+    write_once_json(Path(directory) / 'blind_order_transports' / (uuid.uuid4().hex + '.json'),
+        dict(schema=1, policy='exact_reply_copy_blind_alias_v1', runtime_ref=Path(snapshot).name,
+             archive_cache_sha256=sha256_file(Path(cache.__file__)),
+             reuse_sha256=sha256_file(Path(reuse.__file__)),
+             bootstrap_sha256=sha256_file(Path(__file__)),
+             request_identity='unchanged', assigned_draws='preserved',
+             created_at=time.time(), pid=os.getpid()))
+    cache.blind_input = reuse.blind_input
+    cache.Store.save_blind_alias = reuse.Store.save_blind_alias
+    try:
+        yield
+    finally:
+        cache.blind_input = original_input
+        cache.Store.save_blind_alias = original_alias
+
+
 def dispatch_worker(args, snapshot, directory, generation):
+    if getattr(args, 'cache_only', False):
+        if (args.kind != 'experiment' or args.time_slice_seconds is not None
+                or args.preflight_cases is not None or getattr(args, 'retry_failed_only', False)
+                or getattr(args, 'retain_failed', False)
+                or getattr(args, 'unattempted_first', False)):
+            raise ValueError('cache-only requires an exclusive experiment resume')
+        adapter = load_external_module('_digital_human_cache_only',
+                                       Path(__file__).with_name('cache_only.py'))
+        args.cache_only = False
+        try:
+            with adapter.comparison(directory):
+                return dispatch_worker(args, snapshot, directory, generation)
+        except importlib.import_module('src.iteration.control').StopRequested as exc:
+            if exc.reason != 'cache_only_incomplete':
+                raise
+            raise SystemExit(75) from exc
+        finally:
+            args.cache_only = True
+    materials = (promotion_materials(snapshot, generation=generation)
+                 if getattr(args, 'kind', None) == 'promotion' else nullcontext())
     if generation == 'fewshot':
         driver = load_external_module('_digital_human_authenticated_transport',
                                      snapshot / 'src/iteration/pack_transport.py')
         if args.timeout_seconds == 0:
             driver.timeout_floor = worker_timeout_floor
-        install_judge_transport(snapshot, directory, driver)
-        if needs_history_memory(directory, getattr(args, 'kind', None)):
+        stopping = getattr(args, 'stop_on_service_failure', False)
+        adapter = (install_judge_transport(snapshot, directory, driver, stop_on_service_failure=True)
+                   if stopping else install_judge_transport(snapshot, directory, driver))
+        # Saved-reply training needs checkpoint/feature-reuse adapters even
+        # though it does not need a resident history-recall slot.
+        if (getattr(args, 'kind', None) == 'training'
+                or needs_history_memory(directory, getattr(args, 'kind', None))):
             install_modern_recall_transport(snapshot, directory, driver)
-        with generation_routes(snapshot, directory, driver):
+        elif args.kind == 'experiment':
+            install_modern_judge_input_transport(snapshot, directory, driver)
+        with materials, training_connection_transport(getattr(args, 'kind', None), adapter), \
+                service_pause_transport(adapter, directory, kind=args.kind) if stopping else nullcontext(), \
+                history_queue_transport(args, snapshot, directory, driver), \
+                preflight_transport(args, snapshot, directory, driver), \
+                generation_routes(snapshot, directory, driver), \
+                relation_response_transport(snapshot, directory), \
+                identity_xml_transport(snapshot, directory), \
+                citation_share_transport(snapshot, directory), \
+                identity_channel_transport(snapshot, directory), \
+                citation_recipe_transport(snapshot, directory), \
+                learning_source_transport(snapshot, directory), \
+                wiki_evidence_transport(snapshot, directory), \
+                blind_order_transport(snapshot, directory) if args.kind == 'experiment' else nullcontext(), \
+                trigger_transport(args, snapshot, directory):
             return driver._run_modern(args, snapshot, directory)
     if os.environ.get('DH_LLM_DIRECT_HOSTS'):
         raise ValueError('generation direct routes require the authenticated modern worker')
-    return _run_legacy(args, snapshot, directory)
+    if getattr(args, 'stop_on_service_failure', False):
+        raise ValueError('service pauses require an authenticated modern experiment or pack')
+    if getattr(args, 'retry_failed_only', False):
+        raise ValueError('failed-only retries require the authenticated modern worker')
+    if getattr(args, 'retain_failed', False):
+        raise ValueError('retaining failed records requires the authenticated modern worker')
+    with materials, history_queue_transport(args, snapshot, directory, sys.modules[__name__]):
+        return _run_legacy(args, snapshot, directory)
 
 
 def main():
@@ -786,18 +2295,65 @@ def main():
     parser.add_argument('--kind', choices=['pack', 'experiment', 'training', 'promotion', 'features'], default='pack')
     parser.add_argument('--feature-output', type=Path)
     parser.add_argument('--workers', type=int, required=True)
+    parser.add_argument('--max-model-requests', type=int,
+                        help='Worker-local real-attempt allowance, including retries; cache hits are free')
+    parser.add_argument('--wall-clock-seconds', type=float,
+                        help='Worker-local deadline including preparation; admitted requests drain safely')
     parser.add_argument('--timeout-seconds', type=timeout_value, default=0,
                         help='Optional wait floor; omitted preserves frozen client timeouts')
     parser.add_argument('--time-slice-seconds', type=time_slice_value)
+    parser.add_argument('--cooperative-history', action='store_true',
+                        help='Yield a time slice only when another history job is waiting')
+    parser.add_argument('--preflight-cases', type=int,
+                        help='Bound a representative group/private/long-context experiment preflight')
     parser.add_argument('--unattempted-first', action='store_true',
                         help='Run untouched experiment cases before failed retries within a time slice')
+    parser.add_argument('--retry-failed-only', action='store_true',
+                        help='Retry only latest failed experiment records; leave untouched cases pending')
+    parser.add_argument('--retain-failed', action='store_true',
+                        help='Keep latest failed experiment records and complete only missing cases')
+    parser.add_argument('--resume', action='store_true',
+                        help='Explicitly clear cancellation after verifying the frozen experiment')
+    parser.add_argument('--stop-on-service-failure', action='store_true',
+                        help='Drain admitted cases and yield on a structured Judge service failure')
+    parser.add_argument('--cache-only', action='store_true',
+                        help='Resume all pending Judge cases without allowing any model request')
+    parser.add_argument('--training-preflight-only', action='store_true',
+                        help='Audit representative training cases without fitting or development generation')
     args = parser.parse_args()
+    if args.resume and args.kind != 'experiment':
+        parser.error('--resume requires an experiment worker')
+    if args.stop_on_service_failure and args.kind not in {'experiment', 'pack'}:
+        parser.error('--stop-on-service-failure requires an experiment or pack worker')
+    if args.max_model_requests is not None and args.max_model_requests < 0:
+        parser.error('--max-model-requests must be non-negative')
+    if args.wall_clock_seconds is not None and (not math.isfinite(args.wall_clock_seconds)
+                                               or args.wall_clock_seconds <= 0):
+        parser.error('--wall-clock-seconds must be positive and finite')
+    if args.cooperative_history and (args.kind != 'experiment' or args.time_slice_seconds is None
+            or args.cache_only or args.preflight_cases is not None or args.retry_failed_only
+            or args.unattempted_first or args.retain_failed):
+        parser.error('--cooperative-history requires an exclusive experiment time slice')
+    if args.training_preflight_only and (args.kind != 'training' or args.cache_only
+            or args.time_slice_seconds is not None or args.preflight_cases is not None
+            or args.unattempted_first or args.retry_failed_only or args.retain_failed):
+        parser.error('--training-preflight-only requires an exclusive training worker')
+    if args.retry_failed_only and (args.kind != 'experiment' or args.time_slice_seconds is None
+                                   or args.preflight_cases is not None or args.unattempted_first
+                                   or args.retain_failed):
+        parser.error('--retry-failed-only requires an exclusive experiment time slice')
+    if args.retain_failed and (args.kind != 'experiment' or args.time_slice_seconds is None
+                              or args.preflight_cases is not None or args.unattempted_first
+                              or args.cache_only):
+        parser.error('--retain-failed requires an exclusive experiment time slice')
     if args.unattempted_first and (args.kind != 'experiment' or args.time_slice_seconds is None):
         parser.error('--unattempted-first requires an experiment time slice')
     if (args.kind == 'features') != (args.feature_output is not None):
         parser.error('features operation requires --feature-output, exclusively')
     if args.time_slice_seconds is not None and args.kind != 'experiment':
         parser.error('time slices require an experiment worker')
+    if args.preflight_cases is not None and (args.time_slice_seconds is None or args.preflight_cases < 4):
+        parser.error('--preflight-cases requires an experiment time slice and at least four cases')
     snapshot = Path(args.snapshot).resolve()
     with authenticated_snapshot_imports(snapshot):
         from src.config import valid_name
@@ -806,11 +2362,27 @@ def main():
         from src.iteration import jobs
         directory = jobs.directory({'kind': 'experiment' if args.kind in {'promotion', 'features'} else args.kind,
                                     'id': valid_name(args.job)})
-        verified = runtime.verify(directory / 'runtime.json')
-        if verified.resolve() != snapshot:
-            raise RuntimeError('timeout worker must use the recorded frozen runtime')
-        runtime.require_current(directory)
-        dispatch_worker(args, snapshot, directory, snapshot_generation(verified, runtime))
+        budget = load_external_module('_digital_human_worker_budget',
+                                      Path(__file__).with_name('worker_budget.py'))
+        from src.iteration import control
+        try:
+            with budget.limited(directory, max_requests=args.max_model_requests,
+                                seconds=args.wall_clock_seconds):
+                verified = runtime.verify(directory / 'runtime.json')
+                if verified.resolve() != snapshot:
+                    raise RuntimeError('timeout worker must use the recorded frozen runtime')
+                runtime.require_current(directory)
+                if args.resume:
+                    control.resume(directory)
+                dispatch_worker(args, snapshot, directory, snapshot_generation(verified, runtime))
+        except control.StopRequested as error:
+            if error.reason in {'service_rate_limited', 'service_unavailable', 'service_blocked'}:
+                print(f'Judge service paused: {error.reason}; saved results retained', flush=True)
+                raise SystemExit(75) from error
+            if error.reason not in {'worker_request_budget_exhausted', 'worker_wall_clock_exhausted'}:
+                raise
+            print(f'Worker allowance reached: {error.reason}; saved results retained', flush=True)
+            raise SystemExit(75) from error
 
 
 def _run_legacy(args, snapshot, directory):
@@ -829,12 +2401,12 @@ def _run_legacy(args, snapshot, directory):
     feature_validation = feature_module is not None
     retrieval_cache = live_retrieval_cache() if needs_history and args.kind not in {'features', 'promotion'} else None
     source_reader = live_disk_source_reads() if needs_history and args.kind not in {'features', 'promotion'} else None
-    material_reuse = live_material_reuse() if args.kind not in {'features', 'promotion'} else None
+    material_reuse = live_material_reuse() if args.kind != 'features' else None
     receipt = {'schema': 1, 'kind': 'transport_timeout_floor',
                'operation': args.kind,
                'timeout_seconds': args.timeout_seconds, 'workers': args.workers,
                'historical_code_path_compatibility': 'verified_runtime_and_gbdt_archives_v2',
-               'history_feature_cache': 'exact_text_and_flags_copy_v1',
+               'history_feature_cache': HISTORY_FEATURE_CACHE_MODE,
                'history_feature_cache_capacity': 256,
                'history_term_storage': 'intern_equal_terms_v1',
                'history_feature_storage': 'shared_equal_results_v1',
@@ -859,6 +2431,7 @@ def _run_legacy(args, snapshot, directory):
                'history_memory_capacity': history_memory_capacity(),
                'history_memory_required': needs_history,
                'time_slice_seconds': args.time_slice_seconds,
+               'preflight_cases': args.preflight_cases,
                'pending_case_order': 'unattempted_before_retries_v1' if args.unattempted_first else 'original',
                'time_slice_clock': 'first_operation_full_warmup_v2',
                'runtime': read_json(directory / 'runtime.json'),
@@ -878,11 +2451,14 @@ def _run_legacy(args, snapshot, directory):
           'original requests and saved rows retained', flush=True)
     sys.argv = [str(snapshot / 'scripts/iterate_branches.py'), '--instance', args.instance,
                 'worker', '--kind', args.kind, '--job', args.job, '--workers', str(args.workers)]
+    if args.training_preflight_only:
+        sys.argv.append('--training-preflight-only')
     from src.iteration import control
     try:
         profile = profile_module.TransportProfile(directory / 'transport_profiles' / (uuid.uuid4().hex + '.json'),
             dict(job=args.job, kind=args.kind, workers=args.workers,
-                 timeout_seconds=args.timeout_seconds, time_slice_seconds=args.time_slice_seconds))
+                 timeout_seconds=args.timeout_seconds, time_slice_seconds=args.time_slice_seconds,
+                 preflight_cases=args.preflight_cases))
         from src.generator.fewshot import shared_history
         retrieval_reuse = retrieval_cache.exact_retrieval_calls(shared_history, profile=profile) if retrieval_cache else nullcontext()
         source_read_reuse = source_reader.source_reads(disk_history, retrievers=few_shot,
@@ -898,6 +2474,7 @@ def _run_legacy(args, snapshot, directory):
                 feature_response_reuse, material_validation_reuse, \
                 profile.instrument(history_required=needs_history, disk_history=disk_history), \
                 case_time_slice(args.time_slice_seconds, profile=profile,
+                                preflight_cases=args.preflight_cases,
                                 unattempted_results=directory / 'cases.jsonl' if args.unattempted_first else None):
             runpy.run_path(sys.argv[0], run_name='__main__')
     except control.StopRequested as exc:
@@ -931,12 +2508,13 @@ def _run_modern(args, snapshot, directory):
                'fewshot_package_sha256': sha256_file(Path(fewshot.__file__)),
                'material_validation': validation.MODE,
                'material_validation_sha256': sha256_file(Path(validation.__file__)),
-               'history_feature_cache': 'exact_text_and_flags_copy_v1',
+               'history_feature_cache': HISTORY_FEATURE_CACHE_MODE,
                'history_feature_cache_target': 'fewshot.rank',
                'history_memory_lane': 'bounded_archive_slots_legacy_lock_v2',
                'history_memory_capacity': history_memory_capacity(),
                'history_memory_required': needs_history,
                'time_slice_seconds': args.time_slice_seconds,
+               'preflight_cases': args.preflight_cases,
                'pending_case_order': 'unattempted_before_retries_v1' if args.unattempted_first else 'original',
                'time_slice_clock': 'first_operation_full_warmup_v2',
                'runtime': read_json(directory / 'runtime.json'),
@@ -956,10 +2534,13 @@ def _run_modern(args, snapshot, directory):
           'original requests and saved rows retained', flush=True)
     sys.argv = [str(snapshot / 'scripts/iterate_branches.py'), '--instance', args.instance,
                 'worker', '--kind', args.kind, '--job', args.job, '--workers', str(args.workers)]
+    if args.training_preflight_only:
+        sys.argv.append('--training-preflight-only')
     try:
         profile = transport_profile.TransportProfile(directory / 'transport_profiles' / (uuid.uuid4().hex + '.json'),
             dict(job=args.job, kind=args.kind, workers=args.workers,
-                 timeout_seconds=args.timeout_seconds, time_slice_seconds=args.time_slice_seconds))
+                 timeout_seconds=args.timeout_seconds, time_slice_seconds=args.time_slice_seconds,
+                 preflight_cases=args.preflight_cases))
         material_validation_reuse = validation.verified_materials(profile=profile)
         feature_response_reuse = feature_response_cache_validation(feature_module) if feature_validation else nullcontext()
         with profile, profile.admission(history_memory_lane(directory, required=needs_history), 'history_lane_wait'), \
@@ -968,6 +2549,7 @@ def _run_modern(args, snapshot, directory):
                 history_feature_cache(fewshot.rank), feature_response_reuse, material_validation_reuse, \
                 fewshot_profile_instrument(profile, fewshot), \
                 case_time_slice(args.time_slice_seconds, profile=profile,
+                                preflight_cases=args.preflight_cases,
                                 unattempted_results=directory / 'cases.jsonl' if args.unattempted_first else None):
             runpy.run_path(sys.argv[0], run_name='__main__')
     except control.StopRequested as exc:

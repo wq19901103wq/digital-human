@@ -29,8 +29,40 @@ isolated_legacy_provenance = _legacy_fixture
 pytestmark = pytest.mark.usefixtures('isolated_legacy_provenance')
 
 
+def test_freeze_gen_preserves_base_assets_and_pointers(tree, monkeypatch, capsys):
+    from scripts import iterate_branches
+    base = versions.load_pointers()['production_gen']
+    directory = versions.generator_dir(base)
+    original = (directory / 'config.json').read_bytes()
+    pointers = versions.POINTERS_PATH.read_bytes()
+    monkeypatch.setattr(sys, 'argv', ['iterate_branches.py', 'freeze-gen', '--base', base,
+        '--overrides', '{"retriever":{"same_sender_recall":"same_chat_latest_sender_v1"}}'])
+    iterate_branches.main()
+    result = json.loads(capsys.readouterr().out)
+    candidate = versions.load_generator(result['generator'])
+    assert result['base'] == base and candidate['id'] != base
+    assert candidate['config']['retriever'] == dict(enabled=False,
+        same_sender_recall='same_chat_latest_sender_v1')
+    assert candidate['config']['llm'] == versions.load_generator(base)['config']['llm']
+    assert (candidate['dir'] / 'persona.md').read_bytes() == (directory / 'persona.md').read_bytes()
+    assert (candidate['dir'] / 'scenarios/friend.md').read_bytes() == (directory / 'scenarios/friend.md').read_bytes()
+    assert (directory / 'config.json').read_bytes() == original
+    assert versions.POINTERS_PATH.read_bytes() == pointers
+
+
+@pytest.mark.parametrize('overrides', ['[]', '{"data_version":"wrong"}'])
+def test_freeze_gen_rejects_nonbehavior_overrides(monkeypatch, overrides):
+    from scripts import iterate_branches
+    monkeypatch.setattr(sys, 'argv', ['iterate_branches.py', 'freeze-gen', '--base', 'unused',
+                                    '--overrides', overrides])
+    with pytest.raises(SystemExit):
+        iterate_branches.main()
+
+
 @pytest.mark.parametrize('configured', [None, '3'])
-@pytest.mark.parametrize('entrypoint', ['iterate_branches.py', 'evaluate_judge.py'])
+@pytest.mark.parametrize('entrypoint', [
+    'iterate_branches.py', 'evaluate_judge.py', 'run.py', 'migrate_baseline.py',
+])
 def test_iteration_entrypoint_bounds_openmp_before_imports(monkeypatch, configured, entrypoint):
     if configured is None:
         monkeypatch.delenv('OMP_NUM_THREADS', raising=False)
@@ -109,6 +141,63 @@ def test_worker_forwards_case_concurrency_to_both_runners(monkeypatch, kind):
     monkeypatch.setattr(runner, name, lambda path, **kwargs: calls.append((path, kwargs)))
     iterate_branches.work(SimpleNamespace(kind='experiment', job='worker-test', workers=4))
     assert calls == [(directory, {'workers': 4})]
+
+
+def test_worker_preflight_forwards_bounds_and_explicit_resume(monkeypatch):
+    from scripts import iterate_branches
+    from src.iteration import control, jobs, pack_transport
+    directory = Path('/unused/experiments/worker-test')
+    calls = []
+    monkeypatch.setattr(sys, 'argv', ['iterate_branches.py', 'worker', '--kind', 'experiment',
+        '--job', 'worker-test', '--workers', '4', '--timeout-seconds', '360',
+        '--time-slice-seconds', '600', '--preflight-cases', '24', '--resume'])
+    monkeypatch.setattr(jobs, 'directory', lambda job: directory)
+    monkeypatch.setattr(control, 'resume', lambda path: calls.append(('resume', path)))
+    monkeypatch.setattr(pack_transport, 'launch', lambda path, **kwargs: calls.append(('launch', path, kwargs)) or 75)
+    with pytest.raises(SystemExit) as stopped:
+        iterate_branches.main()
+    assert stopped.value.code == 75
+    assert calls[0] == ('resume', directory)
+    assert calls[1] == ('launch', directory, dict(instance=versions.PRIVATE.name, job='worker-test',
+        workers=4, seconds=360, kind='experiment', time_slice_seconds=600, preflight_cases=24))
+
+
+def test_worker_routes_service_wait_without_clearing_cancellation_early(monkeypatch):
+    from scripts import iterate_branches
+    from src.iteration import control, jobs, scheduler
+    calls = []
+    monkeypatch.setattr(sys, 'argv', ['iterate_branches.py', 'worker', '--kind', 'experiment',
+        '--job', 'worker-test', '--workers', '1', '--timeout-seconds', '180',
+        '--service-retry-seconds', '900', '--resume'])
+    monkeypatch.setattr(jobs, 'directory', lambda job: Path('/unused'))
+    monkeypatch.setattr(control, 'resume', lambda path: pytest.fail('recovery owns explicit resume'))
+    monkeypatch.setattr(scheduler, 'wait_for_service', lambda job, **kwargs: calls.append((job, kwargs)) or 75)
+    with pytest.raises(SystemExit) as stopped:
+        iterate_branches.main()
+    assert stopped.value.code == 75
+    assert calls == [('worker-test', dict(workers=1, seconds=180, retry_seconds=900, resume=True))]
+
+
+@pytest.mark.parametrize('options', [
+    ['--kind', 'pack', '--resume'],
+    ['--kind', 'pack', '--timeout-seconds', '360', '--time-slice-seconds', '600'],
+    ['--kind', 'experiment', '--time-slice-seconds', '600', '--resume'],
+    ['--kind', 'experiment', '--timeout-seconds', '360', '--preflight-cases', '24', '--resume'],
+    ['--kind', 'experiment', '--timeout-seconds', '360', '--time-slice-seconds', 'nan', '--resume'],
+    ['--kind', 'experiment', '--timeout-seconds', '360', '--time-slice-seconds', '600', '--preflight-cases', '3', '--resume'],
+    ['--kind', 'experiment', '--timeout-seconds', 'inf', '--resume'],
+    ['--kind', 'pack', '--timeout-seconds', '180', '--service-retry-seconds', '900', '--resume'],
+    ['--kind', 'experiment', '--timeout-seconds', '180', '--service-retry-seconds', 'nan', '--resume'],
+    ['--kind', 'experiment', '--timeout-seconds', '180', '--service-retry-seconds', '0', '--resume'],
+])
+def test_worker_rejects_invalid_preflight_before_resuming(monkeypatch, options):
+    from scripts import iterate_branches
+    from src.iteration import control
+    monkeypatch.setattr(sys, 'argv', ['iterate_branches.py', 'worker', '--job', 'worker-test', *options])
+    monkeypatch.setattr(control, 'resume', lambda path: pytest.fail('invalid arguments must not resume a job'))
+    with pytest.raises(SystemExit) as stopped:
+        iterate_branches.main()
+    assert stopped.value.code == 2
 
 
 def test_parallel_branches_reuse_the_same_fixed_batch(tree, monkeypatch):
@@ -433,7 +522,56 @@ def test_scheduler_ignores_cache_directories(tree):
     assert scheduler.Scheduler().tick() == []
 
 
-def test_scheduler_scoped_rotation_preserves_unselected_and_cancelled_jobs(tree, monkeypatch):
+@pytest.mark.parametrize('scoped', [False, True])
+@pytest.mark.parametrize('fails', [False, True])
+def test_scheduler_reuses_material_validation_during_preparation(tree, monkeypatch, scoped, fails):
+    from contextlib import contextmanager
+    from src.iteration.materials import validation
+
+    events = []
+    active = []
+    advanced = []
+
+    @contextmanager
+    def reuse_materials():
+        events.append('enter')
+        active.append(True)
+        try:
+            yield
+        finally:
+            active.pop()
+            events.append('exit')
+
+    def advance(name=None):
+        assert active == [True]
+        advanced.append(name)
+        if fails:
+            raise ConfigError('preparation failed')
+        return []
+
+    def pending():
+        assert active == [True]
+        return []
+
+    names = ['first', 'second'] if scoped else None
+    for name in names or []:
+        write_json(tree / 'branches' / name / 'state.json', {})
+    monkeypatch.setattr(validation, 'verified_materials', reuse_materials)
+    monkeypatch.setattr(branches, 'advance', advance)
+    monkeypatch.setattr(scheduler.training, 'pending', pending)
+    sched = scheduler.Scheduler(branch_names=names)
+    if fails:
+        with pytest.raises(ConfigError, match='preparation failed'):
+            sched.tick()
+    else:
+        assert sched.tick() == []
+    assert advanced == ((names[:1] if fails else names) if scoped else [None])
+    assert events == ['enter', 'exit']
+    assert active == []
+
+
+@pytest.mark.parametrize('quantum', [None, 900])
+def test_scheduler_scoped_rotation_preserves_unselected_and_cancelled_jobs(tree, monkeypatch, quantum):
     from src.iteration import control
     for name in ('first', 'second', 'outside'):
         submit_gen(name, {'llm': {'model': name}})
@@ -458,7 +596,7 @@ def test_scheduler_scoped_rotation_preserves_unselected_and_cancelled_jobs(tree,
     clock = [100.0]
     monkeypatch.setattr(scheduler.time, 'time', lambda: clock[0])
     sched = scheduler.Scheduler(max_experiments=1, max_attempts=1, retry_delay=0,
-        branch_names=['first', 'second'], timeout_seconds=360, time_slice_seconds=900)
+        branch_names=['first', 'second'], timeout_seconds=360, time_slice_seconds=quantum)
     first = sched.tick()[0]
     assert first['id'].startswith('branch-first-')
     clock[0] += 60
@@ -479,7 +617,8 @@ def test_scheduler_scoped_rotation_preserves_unselected_and_cancelled_jobs(tree,
     assert sched.tick() == [first]
     assert control.read(scheduler.jobs.directory(second) / 'control.json')['cancelled']
     assert scheduler.jobs.metadata_path(outside).read_bytes() == before
-    assert all(command[command.index('--time-slice-seconds') + 1] == '900.0' for command in commands)
+    assert all(float(command[command.index('--time-slice-seconds') + 1]) == 900 for command in commands)
+    assert all(('--cooperative-history' in command) == (quantum is None) for command in commands)
 
 
 def test_scheduler_rotation_requires_existing_branches_and_transport(tree):

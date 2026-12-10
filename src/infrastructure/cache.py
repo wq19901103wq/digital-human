@@ -41,6 +41,11 @@ _CODE_DIGEST_ALIASES = {
         "8b5b7a9e76d683b87d13f6d3e2c0ee79eb601643690c0c63195b1ab5df1e9071",
     "06fb0d4a72259580aff98f1c08329899ef6a584f682ca23b83b88f203b79316f":
         "8b5b7a9e76d683b87d13f6d3e2c0ee79eb601643690c0c63195b1ab5df1e9071",
+    # Reviewed XML text repair: unchanged client/ranker identity and blind draws.
+    # Changed roster results carry a pre-lookup roster_xml_text marker; paired
+    # features bind rendering/serializer, and request keys include full prompts.
+    "2fdfdb7cb99c85f3b5735d8ec2013e7e8850c2a408ddfca4cc4693200a00ff1c":
+        "8b5b7a9e76d683b87d13f6d3e2c0ee79eb601643690c0c63195b1ab5df1e9071",
 }
 
 

@@ -17,6 +17,101 @@ from test_leakage_guards import env as env
 from quota_worker import consume as _consume
 
 
+@pytest.fixture
+def bookkeeping_study(env):
+    directory = versions.PRIVATE / 'judge_training' / 'bookkeeping'
+    directory.mkdir(parents=True)
+    for path in runtime.training_material_paths(directory):
+        path.write_text('frozen material')
+    (directory / 'isolation.json').write_text('{}')
+    paths = runtime.training_material_paths(directory)
+    for name in ('.run.lock', 'memory_lane.json', '.state.lock', '.profile.json.lock'):
+        path = directory / name
+        path.write_text('initial bookkeeping')
+        paths.append(path)
+    inputs = {str(path): runtime.sha256_file(path) for path in paths}
+    spec = dict(id=directory.name, kind='history_gbdt_training', inputs=inputs,
+                isolation_policy='source_question_answer_disjoint_v1')
+    write_json(directory / 'spec.json', spec)
+    return directory, inputs
+
+
+def test_training_inputs_project_only_own_bookkeeping(bookkeeping_study):
+    directory, inputs = bookkeeping_study
+    original = (directory / 'spec.json').read_bytes()
+    (directory / 'memory_lane.json').write_text('released slot')
+    (directory / '.run.lock').unlink()
+    projected = runtime.material_inputs(inputs)
+    assert set(projected) == {str(path) for path in runtime.training_material_paths(directory)}
+    assert runtime.verify_inputs(inputs) == list(runtime.training_material_paths(directory))
+    assert (directory / 'spec.json').read_bytes() == original
+
+
+@pytest.mark.parametrize('name', ['profile.json', 'sources.json', 'isolation.json'])
+def test_training_projection_keeps_real_material_hashes(bookkeeping_study, name):
+    directory, inputs = bookkeeping_study
+    (directory / name).write_text('changed learning material')
+    with pytest.raises(ConfigError, match='frozen input changed'):
+        runtime.verify_inputs(inputs)
+
+
+@pytest.mark.parametrize('damage', ['missing_material', 'unbound_material', 'changed_spec',
+                                  'wrong_kind', 'late_symlink', 'spec_symlink', 'two_owners'])
+def test_training_projection_rejects_ambiguous_or_incomplete_owners(bookkeeping_study, damage):
+    directory, inputs = bookkeeping_study
+    spec_path = directory / 'spec.json'
+    spec = json.loads(spec_path.read_text())
+    if damage == 'missing_material':
+        (directory / 'profile.json').unlink()
+    elif damage == 'unbound_material':
+        inputs.pop(str(directory / 'profile.json'))
+        spec['inputs'] = inputs
+        write_json(spec_path, spec)
+    elif damage == 'changed_spec':
+        spec['inputs'] = {}
+        write_json(spec_path, spec)
+    elif damage == 'wrong_kind':
+        spec['kind'] = 'judge_eval'
+        write_json(spec_path, spec)
+    elif damage == 'late_symlink':
+        target = directory / 'memory_lane.json'
+        target.unlink()
+        target.symlink_to(directory / 'profile.json')
+    elif damage == 'spec_symlink':
+        target = directory / 'saved-spec.json'
+        spec_path.rename(target)
+        spec_path.symlink_to(target)
+    else:
+        other = directory.with_name('other')
+        other.mkdir()
+        for path in runtime.training_material_paths(directory) + [directory / 'memory_lane.json']:
+            target = other / path.name
+            target.write_bytes(path.read_bytes())
+            inputs[str(target)] = runtime.sha256_file(target)
+        spec['inputs'] = inputs
+        write_json(spec_path, spec)
+        write_json(other / 'spec.json', {**spec, 'id': other.name})
+    (directory / '.run.lock').write_text('changed bookkeeping')
+    with pytest.raises(ConfigError):
+        runtime.verify_inputs(inputs)
+
+
+@pytest.mark.parametrize('location', ['foreign', 'unknown'])
+def test_training_projection_does_not_exempt_foreign_or_unknown_inputs(bookkeeping_study, location):
+    directory, inputs = bookkeeping_study
+    path = (directory.with_name('foreign') / 'memory_lane.json' if location == 'foreign'
+            else directory / '.unknown.json.lock')
+    path.parent.mkdir(exist_ok=True)
+    path.write_text('initial')
+    inputs[str(path)] = runtime.sha256_file(path)
+    spec = json.loads((directory / 'spec.json').read_text())
+    write_json(directory / 'spec.json', {**spec, 'inputs': inputs})
+    assert str(path) in runtime.material_inputs(inputs)
+    path.write_text('changed')
+    with pytest.raises(ConfigError, match='frozen input changed'):
+        runtime.verify_inputs(inputs)
+
+
 def test_runtime_snapshot_survives_source_changes_and_rejects_tampering(env, tmp_path):
     source = tmp_path / 'framework'
     (source / 'src').mkdir(parents=True)
@@ -155,7 +250,8 @@ def test_snapshot_entrypoints_authenticate_before_source_execution(env, tmp_path
 
 
 @pytest.mark.parametrize('loader', ['import', 'spec'])
-def test_snapshot_source_imports_never_execute_historical_bytecode(env, tmp_path, monkeypatch, loader):
+@pytest.mark.parametrize('scoped', [False, True])
+def test_snapshot_source_imports_never_execute_historical_bytecode(env, tmp_path, monkeypatch, loader, scoped):
     from src.iteration.runtime_auth import authenticate, source_only_imports
     source = tmp_path / 'framework'
     (source / 'src').mkdir(parents=True)
@@ -172,7 +268,7 @@ def test_snapshot_source_imports_never_execute_historical_bytecode(env, tmp_path
     monkeypatch.syspath_prepend(str(path.parent))
     previous = sys.pycache_prefix, sys.dont_write_bytecode
     try:
-        with source_only_imports():
+        with source_only_imports(saved if scoped else None):
             assert sys.dont_write_bytecode
             if loader == 'import':
                 module = importlib.import_module('source_only_fixture')
@@ -185,6 +281,32 @@ def test_snapshot_source_imports_never_execute_historical_bytecode(env, tmp_path
         assert runtime.Path(bytecode).read_bytes() == cached_bytes
     finally:
         sys.modules.pop('source_only_fixture', None)
+
+
+@pytest.mark.parametrize('failure', [False, True])
+def test_scoped_source_imports_reuse_dependency_bytecode_and_restore_loader(tmp_path, failure):
+    from importlib.machinery import SourceFileLoader
+    from src.iteration.runtime_auth import source_only_imports
+    archive = tmp_path / 'archive'
+    archive.mkdir()
+    dependency = tmp_path / 'dependency.py'
+    dependency.write_text('value = 1\n')
+    bytecode = poison_source_cache(dependency)
+    cached_bytes = runtime.Path(bytecode).read_bytes()
+    previous = sys.pycache_prefix, sys.dont_write_bytecode, SourceFileLoader.get_code
+    try:
+        with source_only_imports(archive):
+            assert sys.pycache_prefix == previous[0] and sys.dont_write_bytecode
+            spec = importlib.util.spec_from_file_location('cached_dependency_fixture', dependency)
+            module = importlib.util.module_from_spec(spec)
+            spec.loader.exec_module(module)
+            assert module.value == 9
+            if failure:
+                raise RuntimeError('scope interrupted')
+    except RuntimeError:
+        assert failure
+    assert (sys.pycache_prefix, sys.dont_write_bytecode, SourceFileLoader.get_code) == previous
+    assert runtime.Path(bytecode).read_bytes() == cached_bytes
 
 
 def test_external_runtime_driver_executes_source_not_matching_bytecode(tmp_path):
@@ -268,6 +390,124 @@ def test_threshold_cli_uses_verified_frozen_executor(env, monkeypatch):
     assert command[-2:] == ['--evidence-runtime', str(saved)]
     assert command[command.index('--threshold-reason') + 1] == '用户修改为5'
     assert options == {'check': True}
+
+
+def test_judge_selection_cli_uses_verified_frozen_executor(env, monkeypatch):
+    from scripts import promote as cli
+    directory = env.root / 'experiments/completed'
+    directory.mkdir(parents=True)
+    (directory / 'spec.json').write_text('{}')
+    (directory / 'runtime.json').write_text('{}')
+    saved = env.root / 'runtimes/original'
+    monkeypatch.setattr(runtime, 'verify', lambda path: saved)
+    calls = []
+    monkeypatch.setattr(cli.subprocess, 'run', lambda command, **kwargs: calls.append((command, kwargs)))
+    cli.main(['judge', '--exp', 'completed', '--select-from', 'j-0001',
+              '--selection-reason', '用户选择已验收候选'])
+    assert len(calls) == 1
+    command, options = calls[0]
+    assert command[-2:] == ['--evidence-runtime', str(saved)]
+    assert command[command.index('--select-from') + 1] == 'j-0001'
+    assert command[command.index('--selection-reason') + 1] == '用户选择已验收候选'
+    assert '--threshold-reason' not in command
+    assert options == {'check': True}
+
+
+@pytest.mark.parametrize('rejected', [False, True])
+def test_frozen_promotion_cli_reuses_materials_after_snapshot_authentication(tmp_path, monkeypatch, rejected):
+    from contextlib import contextmanager, nullcontext
+    from scripts import promote as cli
+    events = []
+
+    @contextmanager
+    def scope(name, snapshot):
+        assert snapshot == tmp_path
+        events.append(name + '_enter')
+        try:
+            yield
+        finally:
+            events.append(name + '_exit')
+
+    def load(source, namespace):
+        namespace.update(authenticated_snapshot_imports=lambda path: scope('archive', path),
+                         promotion_materials=lambda path: scope('reuse', path))
+
+    monkeypatch.setattr(cli, 'exec', load, raising=False)
+    outcome = pytest.raises(ConfigError, match='adoption rejected') if rejected else nullcontext()
+    with outcome:
+        with cli.snapshot_imports(tmp_path):
+            events.append('promotion')
+            if rejected:
+                raise ConfigError('adoption rejected')
+    assert events == ['archive_enter', 'reuse_enter', 'promotion', 'reuse_exit', 'archive_exit']
+
+
+@pytest.mark.parametrize('configured', [False, True])
+def test_frozen_promotion_cli_sets_live_connection_environment(tmp_path, monkeypatch, configured):
+    from contextlib import nullcontext
+    from scripts import promote as cli
+    expected_env = str(tmp_path / 'connection.env') if configured else str(cli.ROOT / '.env')
+    expected_threads = '2' if configured else '1'
+    for name in ('DH_ENV_FILE', 'OMP_NUM_THREADS'):
+        monkeypatch.delenv(name, raising=False)
+    if configured:
+        monkeypatch.setenv('DH_ENV_FILE', expected_env)
+        monkeypatch.setenv('OMP_NUM_THREADS', expected_threads)
+    saved = tmp_path / 'original-runtime'
+    calls = []
+
+    def snapshot(path):
+        calls.append((path, os.environ.get('DH_ENV_FILE'), os.environ.get('OMP_NUM_THREADS')))
+        return nullcontext()
+
+    monkeypatch.setattr(cli, 'snapshot_imports', snapshot)
+    monkeypatch.setattr(cli, 'execute', lambda args: None)
+    cli.main(['judge', '--exp', 'completed', '--select-from', 'j-0001',
+              '--selection-reason', '用户选择已验收候选', '--evidence-runtime', str(saved)])
+    assert calls == [(saved, expected_env, expected_threads)]
+
+
+def test_judge_selection_cli_requires_frozen_runtime(env, monkeypatch):
+    from scripts import promote as cli
+    from src.iteration import promote
+    directory = env.root / 'experiments/completed'
+    directory.mkdir(parents=True)
+    (directory / 'spec.json').write_text('{}')
+    before = versions.POINTERS_PATH.read_bytes()
+    monkeypatch.setattr(promote, 'promote_judge', lambda *args, **kwargs: pytest.fail('must not promote'))
+    with pytest.raises(ConfigError, match='原冻结运行记录'):
+        cli.main(['judge', '--exp', 'completed', '--select-from', 'j-0001',
+                  '--selection-reason', '用户选择已验收候选'])
+    assert versions.POINTERS_PATH.read_bytes() == before
+    assert not (directory / 'judge_selection.json').exists()
+
+
+@pytest.mark.parametrize('options', [
+    ['--select-from', 'j-0001'], ['--selection-reason', '用户选择'],
+    ['--select-from', 'j-0001', '--selection-reason', ' '],
+    ['--select-from', 'j-0001', '--selection-reason', '用户选择', '--current-gates'],
+    ['--select-from', 'j-0001', '--selection-reason', '用户选择', '--threshold-reason', '修改门槛'],
+])
+def test_judge_selection_cli_rejects_incomplete_or_mixed_actions(monkeypatch, options):
+    from scripts import promote as cli
+    monkeypatch.setattr(cli, 'execute', lambda args: pytest.fail('must not execute'))
+    with pytest.raises(SystemExit):
+        cli.main(['judge', '--exp', 'completed', *options])
+
+
+def test_judge_selection_cli_rejects_wrong_frozen_executor(env, monkeypatch):
+    from contextlib import nullcontext
+    from scripts import promote as cli
+    directory = env.root / 'experiments/completed'
+    directory.mkdir(parents=True)
+    (directory / 'spec.json').write_text('{}')
+    (directory / 'runtime.json').write_text('{}')
+    monkeypatch.setattr(runtime, 'verify', lambda path: env.root / 'runtimes/original')
+    monkeypatch.setattr(cli, 'snapshot_imports', lambda path: nullcontext())
+    monkeypatch.setattr(cli, 'review_policy', lambda **kwargs: pytest.fail('must not load current promotion'))
+    with pytest.raises(ConfigError, match='原冻结执行器'):
+        cli.main(['judge', '--exp', 'completed', '--select-from', 'j-0001', '--selection-reason', '用户选择',
+                  '--evidence-runtime', str(env.root / 'wrong')])
 
 
 def test_threshold_cli_rejects_wrong_executor_and_changed_snapshot(env, monkeypatch):

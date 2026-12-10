@@ -1,0 +1,117 @@
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
+import json
+from threading import Barrier
+
+import pytest
+
+from src import llm
+from src.infrastructure import cache
+from src.iteration import control, worker_budget
+
+
+@pytest.fixture
+def requests(monkeypatch):
+    calls = []
+
+    @contextmanager
+    def request():
+        control.check()
+        calls.append(True)
+        yield
+        control.check()
+
+    monkeypatch.setattr(control, 'check', lambda: None)
+    monkeypatch.setattr(control, 'request', request)
+    monkeypatch.setattr(llm, 'request', request)
+    return calls
+
+
+def saved_budget(directory):
+    return json.loads(next((directory / 'worker_budgets').glob('*.json')).read_text())
+
+
+def test_parallel_attempts_and_retries_share_allowance_without_holding_model_lock(tmp_path, requests):
+    simultaneous = Barrier(4, timeout=5)
+
+    def attempt(index):
+        try:
+            with control.request():
+                if index < 4:
+                    simultaneous.wait()
+                return True
+        except control.StopRequested as error:
+            assert error.reason == 'worker_request_budget_exhausted'
+            return False
+
+    with worker_budget.limited(tmp_path, max_requests=16):
+        with ThreadPoolExecutor(max_workers=4) as pool:
+            assert sum(pool.map(attempt, range(40))) == 16
+    assert len(requests) == 16
+    assert saved_budget(tmp_path)['admitted_requests'] == 16
+
+
+def test_failed_attempts_are_not_refunded_and_alias_is_restored(tmp_path, requests):
+    original_request, original_alias, original_check = control.request, llm.request, control.check
+    with pytest.raises(control.StopRequested, match='worker_request_budget_exhausted'):
+        with worker_budget.limited(tmp_path, max_requests=1):
+            with pytest.raises(RuntimeError, match='format failure'):
+                with llm.request():
+                    raise RuntimeError('format failure')
+            with control.request():
+                pytest.fail('a retry must consume another allowance')
+    assert (control.request, llm.request, control.check) == (original_request, original_alias, original_check)
+    assert saved_budget(tmp_path)['status'] == 'worker_request_budget_exhausted'
+
+
+def test_preparation_uses_wall_clock_but_admitted_request_drains(tmp_path, requests, monkeypatch):
+    clock = [0.0]
+    monkeypatch.setattr(worker_budget.time, 'monotonic', lambda: clock[0])
+    with worker_budget.limited(tmp_path, max_requests=2, seconds=60):
+        clock[0] = 59
+        with control.request():
+            clock[0] = 61
+            control.check()
+        with pytest.raises(control.StopRequested, match='worker_wall_clock_exhausted'):
+            control.check()
+        with pytest.raises(control.StopRequested, match='worker_wall_clock_exhausted'):
+            with control.request():
+                pytest.fail('the deadline must prevent new admission')
+    assert len(requests) == 1
+
+
+def test_preparation_cannot_reset_deadline(tmp_path, requests, monkeypatch):
+    clock = [0.0]
+    monkeypatch.setattr(worker_budget.time, 'monotonic', lambda: clock[0])
+    with pytest.raises(control.StopRequested, match='worker_wall_clock_exhausted'):
+        with worker_budget.limited(tmp_path, seconds=60):
+            clock[0] = 60
+            control.check()
+    assert not requests
+
+
+def test_cache_hits_do_not_consume_allowance(tmp_path, requests):
+    context = dict(case_id='case', trace_ref='trace', versions=dict(data_ref='d-0001', dataset='development'))
+    with cache.scope(tmp_path, context, dict(branch='candidate', round=0), 0):
+        cache.memo('llm_request', dict(prompt='fixed'), lambda: 'saved')
+        with worker_budget.limited(tmp_path, max_requests=0):
+            assert cache.memo('llm_request', dict(prompt='fixed'), lambda: pytest.fail('cache miss')) == 'saved'
+    assert saved_budget(tmp_path)['admitted_requests'] == 0
+    assert not requests
+
+
+@pytest.mark.parametrize('options', [dict(max_requests=-1), dict(max_requests=True), dict(seconds=0),
+                                    dict(seconds=float('inf')), dict(seconds=float('nan'))])
+def test_invalid_allowances_fail_before_request(tmp_path, requests, options):
+    with pytest.raises(ValueError):
+        with worker_budget.limited(tmp_path, **options):
+            pytest.fail('invalid allowance accepted')
+    assert not requests
+
+
+def test_default_is_a_noop(tmp_path, requests):
+    original_request, original_check = control.request, control.check
+    with worker_budget.limited(tmp_path):
+        assert control.request is original_request
+        assert control.check is original_check
+    assert not (tmp_path / 'worker_budgets').exists()

@@ -390,6 +390,8 @@ def plan_replay(instance_dir: Path, spec: dict, case_ids: list[str]) -> dict:
     新花费只发生在补验轮）。开发和固定验收均可复用，冒烟不规划。
     """
     empty = {'replay': {}, 'run': list(case_ids)}
+    if spec.get('smoke'):
+        return empty
     full = _target_fingerprints_full(instance_dir, spec)
     if full is None:
         return empty
@@ -427,7 +429,7 @@ def plan_replay(instance_dir: Path, spec: dict, case_ids: list[str]) -> dict:
         src_full = _target_fingerprints_full(instance_dir, src_spec)
         source_specs[source_exp] = src_spec
         role_ok[source_exp] = bool(
-            src_full and target_sides and
+            not src_spec.get('smoke') and src_full and target_sides and
             src_full[3].get('baseline') == target_sides.get('baseline') and
             src_full[3].get('candidate') == target_sides.get('candidate'))
     eligible: dict[str, tuple[str, int]] = {}

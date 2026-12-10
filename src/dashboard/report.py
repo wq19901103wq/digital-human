@@ -171,11 +171,11 @@ def _next_step(run: dict) -> str:
         return ('下一步：用开发验证题单比较选定策略。' if spec.get('purpose') == 'gen_optimization'
                 else '下一步：核验模型学习来源，当前诊断结果不能晋升。')
     if spec.get('against_production'):
-        return '下一步：核验生产基线直接比较是否满足固定验收准入；本轮不重复晋级开发版。'
-    if spec.get('branch_round') and state.get('verdict') in ('adopt', 'merge_to_iteration_baseline'):
-        return '分支调度器将核对当前全量后推进；基线已变化时须重新评测。'
+        return '生产基线对照已保存，结果用于固定验收准入。'
+    if spec.get('branch_round'):
+        return '本次对照已保存，见结果概览和逐题差异。'
     if state.get('verdict') in ('adopt', 'merge_to_iteration_baseline'):
-        return '下一步：核对评测结果与版本差异，再执行对应的版本晋升。'
+        return '本次对照已保存，版本采用由独立入口处理。'
     return '下一步：查看逐题差异，在开发侧调整候选后再评测。'
 
 
@@ -196,7 +196,10 @@ def _feature_judge_pipeline(config: dict, features) -> str:
     steps = [f'''<b>大模型抽特征</b><span>{_e(client.get('model', '模型未记录'))} · {_e(client.get('reasoning_effort', '未记录'))}</span><p>对盲测 A/B 回复抽取结构化特征，不输出初始配对判定。</p>''',
              f'''<b>小模型预测</b><span>{scorer} · {_e(features)} 维</span><p>使用冻结权重计算 A 是真人的概率。</p>''']
     if policy == 'gbdt_only' and 'ownership_correction' in config:
-        steps.append(f'<b>归属特征与规则改判</b><span>{_e(config["ownership_correction"])}</span><p>额外调用大模型抽取上下文发言归属。规则触发后直接把小模型概率覆盖为 0 或 1。</p>')
+        verified = config['ownership_correction'] == 'context_owner_shift_verified_v2'
+        description = ('先抽取归属提议，触发时再调用大模型核验上下文归属与回复归属。' if verified
+                       else '额外调用大模型抽取上下文发言归属。')
+        steps.append(f'<b>归属特征与规则改判</b><span>{_e(config["ownership_correction"])}</span><p>{description}规则触发后直接把小模型概率覆盖为 0 或 1。</p>')
     if policy == 'gbdt_only' and 'contribution_correction' in config:
         steps.append(f'''<b>回复贡献特征与规则改判</b><span>{_e(config['contribution_correction'])}</span><p>额外调用大模型抽取回复贡献特征，规则触发后直接把概率覆盖为 0 或 1。</p>''')
     extra = len(steps) > 2
@@ -254,8 +257,7 @@ def _baseline_pointers(instance_dir: Path) -> dict:
 
 
 def _branch_baselines(instance_dir: Path) -> str:
-    """各分支保留的开发版（分支基线）：生产指针之外、晋升之前的候选位置。
-    stage_limit 挡住的分支明确标出解除命令，不再静默停车。"""
+    """各分支保留的开发版及当前续跑设置。"""
     rows = []
     for path in sorted((instance_dir / 'branches').glob('*/state.json')):
         state = _json(path)
@@ -263,19 +265,19 @@ def _branch_baselines(instance_dir: Path) -> str:
         candidate = accepted.get('candidate_ref')
         if not candidate:
             continue
-        if state.get('stage_limit') == 'development':
-            note = (f'<span class="help">🔒 仅开发比较，固定准入/验收暂停 · 解除: '
-                    f'iterate_branches limit --stage fixed_test {path.parent.name} 后重新提交</span>')
+        if state.get('stage_limit', 'development') == 'development':
+            stage = '开发对照'
         else:
-            note = '<span class="help">推进中（达标后自动进入固定准入）</span>'
+            stage = '已启用固定阶段'
+        adoption = '已启用自动采用' if state.get('auto_adopt') else '交付对照结果'
         folder = 'judges' if str(candidate).startswith('j-') else 'generators'
         rows.append(f'<tr><td>{_e(path.parent.name)}</td>'
-                    f'<td>{_version_link(instance_dir, folder, candidate)}</td><td>{note}</td></tr>')
+                    f'<td>{_version_link(instance_dir, folder, candidate)}</td><td>{stage} · {adoption}</td></tr>')
     if not rows:
         return ''
-    return ('<h3>分支基线 · 各分支保留的开发版</h3><p class="help">分支基线在每次开发达标时前进；'
-            '生产基线只在推全时前进。分支基线 ≠ 已晋升，推全后两者合并。</p>'
-            '<div class="table-wrap"><table><thead><tr><th>分支</th><th>分支基线</th><th>推进状态</th></tr></thead>'
+    return ('<h3>分支基线 · 各分支保留的开发版</h3><p class="help">已采用为分支开发版的候选显示在此。'
+            '生产基线在推全时更新。</p>'
+            '<div class="table-wrap"><table><thead><tr><th>分支</th><th>分支基线</th><th>当前设置</th></tr></thead>'
             '<tbody>' + ''.join(rows) + '</tbody></table></div>')
 
 
@@ -721,7 +723,7 @@ def _branch_development(run: dict) -> str | None:
     ptr = _json(run['instance_dir'] / 'pointers.json')
     current_basis = {key: ptr.get(key) for key in ('data', 'production_gen', 'production_judge')}
     if (accepted.get('candidate_ref') == spec.get('candidate_ref')
-            and accepted.get('experiment_id') and accepted.get('basis') == current_basis):
+            and accepted.get('experiment_id') == spec['id'] and accepted.get('basis') == current_basis):
         return branch
     return None
 
@@ -775,6 +777,8 @@ def _promoted(run: dict, ptr: dict) -> bool:
         return False
     if ptr.get('branch_promotions', {}).get(spec.get('id')) == ref:
         return True
+    if spec.get('branch_round'):
+        return False
     return any(ptr.get(key) == ref for key in
                ('production_gen', 'iteration_gen', 'production_judge', 'iteration_judge'))
 
@@ -1170,9 +1174,14 @@ def _adoption_note(run: dict) -> str:
         if spec.get('dataset') == 'development':
             branch = _branch_development(run)
             if branch:
-                return f'候选已保留为分支 {branch} 的当前开发版；相对生产版达到固定准入门槛后再进入固定验收。'
-            return '开发达标后由调度器保留分支开发版；相对生产版达到固定准入门槛后再进入固定验收。'
-        return '本轮尚未推全，以调度器核对后的采用记录为准。'
+                return f'候选已保留为分支 {branch} 的当前开发版。'
+        branch, _, round_id = str(spec['branch_round']).partition('/')
+        if branch not in ('', '.', '..') and round_id not in ('', '.', '..') and '/' not in round_id:
+            directory = run['instance_dir'] / 'branches' / branch
+            record = _json(directory / 'rounds' / f'{round_id}.json')
+            if record.get('phase') in {'development_complete', 'fixed_complete'}:
+                return '分支已保存对照结果，后续阶段按本轮授权启用。'
+        return '采用状态以分支开发版与推全记录为准。'
     key = ('production_' if spec.get('dataset') == 'fixed_test' else 'iteration_') + ('judge' if spec.get('kind') == 'judge_eval' else 'gen')
     if ptr.get(key) and ptr[key] == spec.get('candidate_ref'):
         return '当前对应指针已指向本次候选。'

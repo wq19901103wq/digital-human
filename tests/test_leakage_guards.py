@@ -77,6 +77,27 @@ def model(env):
         prompt_root=env.gdir, pool_path=env.source.directory / 'fewshot_pool.jsonl')
 
 
+def test_question_answer_permit_only_relaxes_static_time_gate(env):
+    from src.data import judge_isolation
+    from src.generator.history import HistoryError
+    from src.iteration.materials.seals import InputSeal
+    from src.data.history.sources import stamp
+    generator = model(env)
+    case = env.source.roles['development'][0]
+    expected = generator.build_prompt(case)
+    generator._information_end = case['input_cutoff']['timestamp'] + 1
+    with pytest.raises(HistoryError, match='静态学习材料晚于'):
+        generator.build_prompt(case)
+    path = env.gdir / 'learning.json'
+    seal = InputSeal({path: stamp(path)})
+    permit = judge_isolation.GenerationPermit(judge_isolation._ISSUER, 'study', 'proof',
+        env.source.directory.resolve(), env.gdir.resolve(), cache.digest(case), seal)
+    constraints = GenerationConstraints(frozenset(), seal.check, permit)
+    assert generator.build_prompt(case, constraints=constraints) == expected
+    with pytest.raises(ConfigError, match='未知生成隔离许可'):
+        generator.build_prompt(case, constraints=GenerationConstraints(frozenset(), seal.check, object()))
+
+
 @pytest.mark.parametrize('recipe', ['conversation', 'conversation_partner', 'conversation_rhythm'])
 def test_reviewed_conversation_recipe_preserves_config_and_guards(env, recipe):
     from src.iteration import branches, training

@@ -1,7 +1,9 @@
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import ExitStack
 import json
 import sqlite3
 from threading import Barrier, Event
+from types import SimpleNamespace
 
 import pytest
 
@@ -11,7 +13,7 @@ from test_fewshot_selection import generator
 from test_leakage_guards import env as env
 from src.infrastructure.config import ConfigError
 from src.infrastructure.config import sha256_file
-from src.generator import disk_history, disk_source_reads, few_shot
+from src.generator import disk_history, disk_source_reads, few_shot, fewshot
 from src.data.history import sources as history_sources
 from src.iteration import pack_transport, transport_profile
 
@@ -252,21 +254,73 @@ def test_prompt_and_request_identity_unchanged(env):
         assert env.calls == []
 
 
-def test_initialized_retrieval_protects_lifecycle_once_without_per_field_locks(tmp_path):
+@pytest.mark.parametrize('modern', [False, True])
+def test_initialized_retrieval_protects_lifecycle_once_without_per_field_locks(tmp_path, modern):
     source = historical(tmp_path / 'data')
     request = next(queries(source))
-    original = few_shot.PersonaFewShotRetriever.retrieve
-    with disk_history.disk_storage(few_shot):
-        candidate = retriever(source, FLAGS)
+    package = fewshot if modern else few_shot
+    owner = fewshot.RecallSession if modern else few_shot.PersonaFewShotRetriever
+    original = owner.retrieve
+    with ExitStack() as stack:
+        stack.enter_context(pack_transport.indexed_source_transport(fewshot) if modern
+                            else disk_history.disk_storage(few_shot))
+        candidate = (fewshot.open_session(source.directory / 'fewshot_pool.jsonl',
+                                         flags=dict.fromkeys(FLAGS, True))
+                     if modern else retriever(source, FLAGS))
+        if modern:
+            stack.callback(candidate.close)
         expected = candidate.retrieve(**request)
-        readers = (candidate._disk_reader, candidate._history_sources._disk_reader)
+        readers = (candidate._engine._reader if modern else candidate._disk_reader,
+                   candidate._history_sources._disk_reader)
         for reader in readers:
             reader.lock_timing = dict(count=0, total_seconds=0.0, max_seconds=0.0)
-        with disk_source_reads.source_reads(disk_history, retrievers=few_shot):
+        with disk_source_reads.source_reads(disk_history, retrievers=package):
             assert candidate.retrieve(**request) == expected
             assert all(reader.lock_timing['count'] <= 4 for reader in readers)
             assert all(reader.active_reads == 0 for reader in readers)
-    assert few_shot.PersonaFewShotRetriever.retrieve is original
+    assert owner.retrieve is original
+
+
+@pytest.mark.parametrize('fails', [False, True])
+def test_modern_retrieval_scope_keeps_close_waiting_between_reads(reader, fails):
+    entered, released, closing = Event(), Event(), Event()
+    class Session:
+        _engine = SimpleNamespace(_reader=reader)
+        _history_sources = SimpleNamespace(_disk_reader=reader)
+        _disk_reader = reader
+        def retrieve(self):
+            assert reader.active_reads == 1
+            assert reader.row(0, 10) == {'row': 1}
+            entered.set()
+            assert released.wait(timeout=5)
+            assert reader.row(10, 10) == {'row': 2}
+            if fails:
+                raise ValueError('retrieval failed')
+            return 'done'
+    def close():
+        with reader.guard():
+            reader.closing = True
+            closing.set()
+        reader.close()
+    original = Session.retrieve
+    with disk_source_reads.source_reads(disk_history, retrievers=SimpleNamespace(RecallSession=Session)):
+        with ThreadPoolExecutor(max_workers=2) as executor:
+            result = executor.submit(Session().retrieve)
+            assert entered.wait(timeout=5)
+            stopped = executor.submit(close)
+            assert closing.wait(timeout=5)
+            try:
+                assert not stopped.done()
+            finally:
+                released.set()
+            if fails:
+                with pytest.raises(ValueError, match='retrieval failed'):
+                    result.result(timeout=5)
+            else:
+                assert result.result(timeout=5) == 'done'
+            stopped.result(timeout=5)
+    assert reader.active_reads == 0 and reader.closed
+    assert Session.retrieve is original
 
 
 @pytest.mark.parametrize('changed', ['messages.jsonl', 'fewshot_pool.jsonl', 'purposes.json', 'report.json'])

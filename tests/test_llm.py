@@ -165,3 +165,63 @@ def test_project_env_loads_without_overriding_explicit_env(tmp_path, monkeypatch
     assert llm.os.environ.get("TEST_PROJECT_KEY") == "from-file"
     assert llm.os.environ["TEST_PROJECT_OVERRIDE"] == "explicit"
     monkeypatch.delenv("TEST_PROJECT_KEY")
+
+
+TOOLS = [dict(type='function', function=dict(name='web_search', description='Search',
+    parameters=dict(type='object', properties=dict(query=dict(type='string')), required=['query'])))]
+
+
+def test_openai_native_tool_only_and_reasoning_roundtrip(settings, monkeypatch):
+    seen = []
+    call = SimpleNamespace(id='lookup-1', type='function',
+        function=SimpleNamespace(name='web_search', arguments='{"query":"Python"}'))
+    responses = [SimpleNamespace(content=None, tool_calls=[call], reasoning_content='reasoning'),
+                 SimpleNamespace(content='{"replies":["ok"]}', tool_calls=None)]
+    def create(**kwargs):
+        seen.append(kwargs)
+        return SimpleNamespace(choices=[SimpleNamespace(finish_reason='stop', message=responses.pop(0))])
+    monkeypatch.setitem(sys.modules, 'openai', SimpleNamespace(OpenAI=lambda **kw:
+        SimpleNamespace(chat=SimpleNamespace(completions=SimpleNamespace(create=create)))))
+    client = llm.ChatClient(settings, dict(model='test', protocol='openai'))
+    assistant = client.chat([], json_mode=True, tools=TOOLS)
+    assert assistant['tool_calls'][0]['id'] == 'lookup-1'
+    assert assistant['reasoning_content'] == 'reasoning'
+    result = dict(role='tool', tool_call_id='lookup-1', content='found')
+    final = client.chat([assistant, result], tools=TOOLS, tool_choice='none')
+    assert final['content'] == '{"replies":["ok"]}'
+    assert seen[0]['tools'] == TOOLS and 'response_format' not in seen[0]
+    assert seen[1]['messages'] == [assistant, result] and seen[1]['tool_choice'] == 'none'
+
+
+def test_anthropic_native_preserves_thinking_and_matches_tool_result_ids(settings, monkeypatch):
+    seen = []
+    blocks = [dict(type='thinking', thinking='reasoning', signature='signed'),
+              dict(type='tool_use', id='lookup-1', name='web_search', input=dict(query='Python')),
+              dict(type='tool_use', id='lookup-2', name='web_search', input=dict(query='release'))]
+    responses = [dict(content=blocks, stop_reason='tool_use'),
+                 dict(content=[dict(type='text', text='{"replies":["ok"]}')], stop_reason='end_turn')]
+    def urlopen(request, timeout):
+        seen.append(json.loads(request.data))
+        return reply(responses.pop(0))
+    monkeypatch.setattr(llm.urllib.request, 'urlopen', urlopen)
+    client = llm.ChatClient(settings, dict(model='test'))
+    assistant = client.chat([], tools=TOOLS)
+    assert len(assistant['tool_calls']) == 2
+    final = client.chat([assistant, dict(role='tool', tool_call_id='lookup-1', content='found'),
+        dict(role='tool', tool_call_id='lookup-2', content='found2')], tools=TOOLS, tool_choice='none')
+    assert final['content'] == '{"replies":["ok"]}'
+    assert seen[0]['tools'][0]['input_schema'] == TOOLS[0]['function']['parameters']
+    assert seen[1]['messages'][0]['content'] == blocks
+    assert seen[1]['messages'][1]['content'] == [
+        dict(type='tool_result', tool_use_id='lookup-1', content='found'),
+        dict(type='tool_result', tool_use_id='lookup-2', content='found2')]
+    assert seen[1]['tool_choice'] == dict(type='none')
+
+
+@pytest.mark.parametrize('reason', ['max_tokens', 'refusal'])
+def test_native_tools_do_not_bypass_provider_failure(settings, monkeypatch, reason):
+    monkeypatch.setattr(llm.urllib.request, 'urlopen', lambda *a, **kw: reply(dict(
+        content=[dict(type='tool_use', id='lookup-1', name='web_search', input=dict(query='Python'))],
+        stop_reason=reason)))
+    with pytest.raises(llm.LLMError):
+        llm.ChatClient(settings, dict(model='test')).chat([], tools=TOOLS)

@@ -47,6 +47,29 @@ def record(case_id='private', baseline=True, candidate=False, *, judge=False):
     return row
 
 
+def test_codex_format_retry_loss_counts_network_attempt_once():
+    recorded = metrics.RecordedCalls.__new__(metrics.RecordedCalls)
+    events = [call(FEATURE, 2000, backend='codex'),
+        dict(kind='codex_response_validation', data=dict(valid=False)),
+        call(FEATURE, 3000, backend='codex'),
+        dict(kind='codex_response_validation', data=dict(valid=True))]
+    calls = recorded._calls('current', TRACE, 0, operation('judge', 'candidate', events), 'one', FEATURE)
+    assert len(calls) == 2
+    assert sum(call['elapsed_ms'] for call in calls.values()) == 5000
+    assert sum(call['elapsed_ms'] for call in calls.values() if call['failed']) == 2000
+
+
+def test_codex_validation_does_not_misattribute_another_request():
+    recorded = metrics.RecordedCalls.__new__(metrics.RecordedCalls)
+    events = [cache('cache_lookup', key='first'), call(FEATURE, 2000, backend='codex'),
+        dict(kind='codex_response_validation', data=dict(valid=True)),
+        cache('cache_lookup', key='second'), call(FEATURE, 3000, backend='codex'),
+        dict(kind='codex_response_validation', data=dict(valid=False))]
+    calls = recorded._calls('current', TRACE, 0, operation('judge', 'candidate', events),
+                            'one', FEATURE, request_key='first')
+    assert len(calls) == 1 and not next(iter(calls.values()))['failed']
+
+
 @pytest.fixture
 def saved(tmp_path, monkeypatch):
     directory = tmp_path / 'experiments/current'

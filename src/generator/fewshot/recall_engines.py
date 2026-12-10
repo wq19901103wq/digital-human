@@ -222,7 +222,8 @@ def _build_examples(connection, pool) -> None:
              json.dumps(values['_latest_profiles_by_id'], ensure_ascii=False, sort_keys=True),
              values['_latest_turn_forms_by_id'],
              json.dumps(values['_group_participant_profiles_by_id'], ensure_ascii=False),
-             len(' '.join(row['context']))))
+             (pool._recall_lengths_by_id[identity] if pool.recall_context
+              else len(' '.join(row['context'])))))
         connection.executemany('INSERT OR IGNORE INTO example_messages VALUES(?,?)',
             ((message, position) for message in row['context_message_ids'] + row['reply_message_ids']))
         connection.execute('DELETE FROM terms WHERE id=?', (identity,))
@@ -252,7 +253,8 @@ def index_binding(pool) -> dict:
         ''.join(disk_history.checksum(path) for path in sorted(package_dir.glob('*.py'))).encode()
     ).hexdigest()
     return dict(kind='examples', hashes=dict(pool.history_sources.hashes), flags=dict(pool.flags),
-                source_code=source_code)
+                source_code=source_code, **(dict(recall_context=pool.recall_context)
+                                            if pool.recall_context is not None else {}))
 
 
 def index_target(source: Path, binding: dict) -> tuple[Path, Path]:

@@ -30,7 +30,7 @@ def acceptance_binding(directory):
     files += [datasets.case_path(directory, role) for role in purpose['roles']]
     root = Path(__file__).parents[1]
     code = [root / n for n in ('data/data_quality.py', 'data/import_coverage.py',
-        'data/ingest.py', 'data/conversations.py', 'data/history/sources.py',
+        'data/ingest.py', 'data/conversations.py', 'data/history/sources.py', 'data/acceptance_repair.py',
         'generator/history.py', 'iteration/datasets.py', 'infrastructure/config.py')]
     code.append(root.parent / 'scripts' / 'check.py')
     before = [stamp(p) for p in files + code]
@@ -105,6 +105,8 @@ def audit(directory, *, segmentation=None):
 
     with (directory / 'fewshot_pool.jsonl').open() as stream:
         result['groups']['fewshot_pool'] = inspect((json.loads(line) for line in stream if line.strip()), example=True)
+    from .judge_isolation import configuration
+    isolation = configuration(source.purpose)
     role_ids = {}
     for role in source.purpose['roles']:
         rows = source.role(role)
@@ -115,16 +117,30 @@ def audit(directory, *, segmentation=None):
         role_ids[role] = {mid for row in rows for mid in row['context_message_ids'] + row['reply_message_ids']}
     # Learning roles may overlap each other; judge/gen development is explicitly
     # shared. Neither is allowed to contain fixed answers or future fragments.
-    learning = set().union(*(role_ids.get(r, set()) for r in ('gen_learning', 'gen_optimization', 'judge_training')))
-    dev = role_ids.get('development', set()) | role_ids.get('judge_development', set())
+    learning_roles = ('gen_learning', 'gen_optimization') if isolation else ('gen_learning', 'gen_optimization', 'judge_training')
+    learning = set().union(*(role_ids.get(role, set()) for role in learning_roles))
+    dev = role_ids.get('development', set()) | (set() if isolation else role_ids.get('judge_development', set()))
     fixed = role_ids.get('fixed_test', set())
     result['isolation'] = dict(learning_development_overlap=len(learning & dev),
         learning_fixed_overlap=len(learning & fixed), development_fixed_overlap=len(dev & fixed))
     source.check()
     result['passed'] = not any(g['affected'] for g in result['groups'].values()) and not any(result['isolation'].values())
+    if isolation:
+        from .judge_rebuild import verify_population
+        from src.iteration import versions
+        from src.iteration.material_compatibility import training_isolation
+        verify_population(directory)
+        result['judge_isolation'] = training_isolation(directory, versions.generator_dir(isolation['generator_ref']))
+        result['passed'] = result['passed'] and result['judge_isolation']['passed']
     if source.protocol.get('message_ingestion'):
         from .import_coverage import audit as audit_imports
         result['import_coverage'] = audit_imports(directory)
         result['passed'] = result['passed'] and result['import_coverage']['passed']
+    repair = source.purpose.get('acceptance_repair')
+    if repair:
+        from src.iteration.datasets import fixed_refresh_compatible
+        result['acceptance_repair'] = dict(passed=fixed_refresh_compatible(
+            repair['parent_ref'], directory.name, required=True),
+            human_accounts=repair['human_accounts'], replaced=len(repair['removed_case_ids']))
     result['scope'] = '原始来源、消息身份、时间连续性、用途时间及片段隔离；时间接近不保证语义上一定在回复'
     return result

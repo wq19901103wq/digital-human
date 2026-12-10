@@ -7,23 +7,13 @@ features / crosses / boosting（现用示例评分）；training（离线学习�
 """
 from .prepare import PreparedPool
 from .query import QueryContext
-from .rank import (_PROFILE_SITUATIONS, _SKILL_SITUATIONS, _chat_id, _group_participant_profile,
-                   _has_context_bound_reply, _has_information_gap, _has_portable_sparse_reply,
-                   _has_strong_concrete_payload, _is_brief_exclamation, _is_clarification_reply,
-                   _is_information_gap_reply, _is_sparse_turn, _latest_turn_form, _needs_clarification,
-                   _precise_situation, _profile_compatibility, _row_situation_profile,
-                   _row_situation_tags, _situation_profile, _situation_tags, _terms)
+from .rank import _chat_id, _terms
 from .recall_engines import InMemoryRecallEngine, RecallEngine, SqliteIndexedRecallEngine
 from .session import RecallSession, open_session
 
 __all__ = ['PreparedPool', 'QueryContext', 'RecallEngine', 'RecallSession',
            'InMemoryRecallEngine', 'SqliteIndexedRecallEngine', 'open_session',
-           '_PROFILE_SITUATIONS', '_SKILL_SITUATIONS', '_chat_id', '_group_participant_profile',
-           '_has_context_bound_reply', '_has_information_gap', '_has_portable_sparse_reply',
-           '_has_strong_concrete_payload', '_is_brief_exclamation', '_is_clarification_reply',
-           '_is_information_gap_reply', '_is_sparse_turn', '_latest_turn_form', '_needs_clarification',
-           '_precise_situation', '_profile_compatibility', '_row_situation_profile',
-           '_row_situation_tags', '_situation_profile', '_situation_tags', '_terms']
+           '_chat_id', '_terms']
 
 
 def __getattr__(name):

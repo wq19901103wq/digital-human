@@ -74,11 +74,17 @@ Data 不决定生成提示如何排序，也不决定模型是否晋级。冻结
 - `memory/` 负责只读查询已有知识和历史记录。`wiki_lookup.WikiLookup`
   按账号、来源、时间、答案与留出范围筛选可用知识，并检查查询前后的来源
   与 Share 内容是否变化；`search_memory` 负责按需检索原始历史。
+- `library.py` 负责把已完成且归属明确的 Wiki 交付页冻结为单个库，并在启用
+  入口核对实际交付来源；`memory/wiki_library.py` 消费核验结果，只读查询库。
+  逐题不再遍历交付目录，按实际读取的库文件和历史输入检查变化。
 - `knowledge_view.py` 提供共用数据表示和卡片序列化，不决定查询准入，
   不维护知识，也不组织生成回复的提示词。
 
-Gen 的 `context/background.py` 只规划查询、调用 Memory、组织回复材料，
-不再自行加载 Wiki 或重复实现知识准入。Memory 不反向依赖 Wiki 的维护管线。
+Gen 的 `context/` 组织本人身份、查询和回复材料，不重复实现知识准入。
+旧 `background.py` 保留查询规划；`wiki_tools.py` 允许直接回复，模型需要资料时
+才调用 `search_wiki`。入口通过 Share 层核验交付，Memory 不反向依赖 Wiki 的维护管线。
+可选的公开知识策略由 `generator/context/web_tools.py` 提供按需搜索与网页阅读，
+与 Wiki 共用两次调用预算；实时网页仅用于在线输入，不进入历史评测。
 
 Share 不等于 Few-shot：前者提供人物事实、称呼、关系和背景知识，后者提供
 “面对类似上下文如何回复”的历史示例。Gen 与 Judge 各自通过冻结配置绑定
@@ -158,7 +164,7 @@ embedding_runtime 留在原位置：这些入口或模型文件存在冻结字�
 | 分支、任务与调度 | branches、branch_packs、jobs、scheduler、control、task_state、parallel、progress、journal |
 | 数据与材料保护 | datasets、data_guard、materials、material_compatibility |
 | 归档与传输 | runtime、runtime_auth、pack_transport、generation_transport、retrieval_profile、retrieval_compare |
-| 训练与来源证据 | training、training_operations、training_evidence、learned_gen、gbdt_evidence、fusion、embedding_adoption、embedding_tuning |
+| 训练与来源证据 | training、training_operations、training_evidence、learned_gen、gbdt_evidence、identity_training、identity_training_evidence、fusion、embedding_adoption、embedding_tuning |
 | 已有测量与复用 | measurements、draw_replay、generation_reuse、comparisons、reply_model_report |
 | 只读在线评分排障 | inference_check（已有权重加载和合成预测，不训练、不产生实验结论） |
 
@@ -172,6 +178,26 @@ material_reuse、transport_profile 保留归档或冻结代码所需的适配入
 pack_transport 按已认证 manifest 分流旧/新检索代际，混用或缺失拒绝；
 当前召回缓存动态加载指向真正的 `fewshot/recall_cache.py`。
 完成的历史运行仍按其认证归档核验，源码迁移不意味着重跑模型或重签证据。
+
+#### 校验归属与执行频率
+
+| 阶段 | 负责范围 | 执行频率 |
+|---|---|---|
+| Data 构建与历史加载 | 原始记录、角色清单、时序与回复边界、来源一致性、批准状态 | 构建或加载时；PreparedPool 逐行核验和特征准备一次 |
+| 模型与实验初始化 | 完整材料目录、学习证据链、冻结输入摘要、运行时归档、Share 绑定、训练证明 | 创建、续跑、加载或条件变化时；有效收据可复用 |
+| 运行中 | 已捕获的直接数据/模型文件与显式冻结输入是否变化、取消状态 | 请求、缓存返回和结果写入边界；固定文件 stamp，不遍历目录或历史证据链 |
+| 当前题目 | 时间与角色隔离、排除 ID、请求/缓存身份、模型输出结构 | 仅当前题目或实际使用的缓存/抽取记录 |
+| 完成与晋级 | 结果格式、完成统计、冻结协议、净胜门槛、训练隔离与材料来源、版本指针 | 完成、验收与晋级入口 |
+| 开发与发布 | 相关回归、规则与文档、公开边界 | 代码改动后最小范围；公开历史检查仅推送前 |
+
+`MaterialSeal` / `RunSeal` 保留完整入口检查；运行阶段通过
+`seals.runtime_inputs()` 使用 `InputSeal`。转换复用验证前捕获的文件 stamps，
+不重新签名，不把已经验证的整条学习证据链挂到每题。Gen、Judge、训练抽取、
+保存抽取重放和 embedding 调参均在初始化后切换；归档 modern 执行器由
+`pack_transport` 适配，不修改冻结模型字节，也不改变旧 legacy 代际协议。
+回归按文件访问计数约束：增加历史证据数量不能增加逐题检查工作量，直接输入
+被改写、删除或替换为符号链接仍须拒绝。`datasets` / `data_guard` 暂保留实验
+冻结清单与旧断点兼容桥接；Data 的来源事实规则不在编排层另写一套。
 
 ### Dashboard：展示，不产生实验真相
 
@@ -218,3 +244,32 @@ storage 提供原子读写与哈希；json_schema 提供严格对象 schema。
 现有评分资产的加载与合成预测，不替代来源证明、真实模型请求或实验验收。
 文档、规则符号与公开文件清单随目录同步；公开边界最终由 gitignore 与
 `scripts/check_public.py` 强制，历史归档字节仍由各自认证流程核验。
+
+## 共用微信历史接入
+
+微信原始采集、保存和查询由独立的 `wechat-reader` 仓库维护；
+实时微信记录由个人助理仓库的 `personal-context` 适配器只读访问同一 SQLite，
+不进入冻结 Data / Share，也不把 RPA 行号当作历史消息证明。
+共用包使用 `personal_context` 命名空间，不与 DH 的 `src` 冲突。
+
+```sh
+.venv/bin/python -m pip install -e /path/to/personal-context
+.venv/bin/python scripts/wechat_history.py chats --limit 20
+.venv/bin/python scripts/wechat_history.py dh-input --chat 'CHAT_ID' --limit 50
+.venv/bin/python scripts/draft_stdio.py --instance INSTANCE --history-chat 'CHAT_ID' --history-limit 50
+```
+
+`--history-db` 默认使用 `WECHAT_HISTORY_DB` 或 `~/wechat-mac-rpa/data/db/chat_history.db`；
+`--history-account`、`--history-source` 配置来源绑定。
+`draft_stdio.py` 的历史模式将最近记录转换为一次原生 `observed` 请求；原有 stdio 模式继续可用。
+草稿命令会按实例配置请求模型；查看转换结果使用 `wechat_history.py dh-input`。
+重新建立虚拟环境时需重新安装共用包。个人助理与读取库按公开仓库维护，
+安装通过公开 HTTPS 地址自动取得个人助理所固定的 `wechat-reader` 提交，无需 GitHub 认证。
+聊天记录、数据库、凭据和个人知识材料继续保存在本地被 Git 忽略的位置。
+离线联合开发可先将独立读取库检出到该提交，再执行
+`.venv/bin/python -m pip install --no-deps -e /path/to/wechat-reader -e /path/to/personal-context`。
+这只是可选实时接入，不改变 DH 的 Data / Share、训练材料或生产指针，也不在 DH 中增加采集代码。
+
+线上生成在进入 `OnlineInputs.generation` 时核对一次输入指纹和来源。
+同次生成中的知识和示例读取只核对作用域及签发归属；资料按固定版本使用，
+更换资料时重新加载会话，不在每次召回时重复读取同一组文件状态。

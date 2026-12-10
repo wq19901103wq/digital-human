@@ -17,10 +17,15 @@ import time
 from pathlib import Path
 from typing import Any
 
-from src.infrastructure.config import ConfigError, dataset_plan, load_settings
+from src.infrastructure.config import ConfigError
+from src.infrastructure.config import dataset_plan
+from src.infrastructure.config import load_settings
+from src.infrastructure.config import sha256_file
 from ..generator.generator import ReplyGenerator
 from . import acceptance, data_guard, datasets, gates, protocol, versions, record_contract
-from src.infrastructure.storage import read_json as _read_json, write_json, write_once_json
+from src.infrastructure.storage import read_json as _read_json
+from src.infrastructure.storage import write_json
+from src.infrastructure.storage import write_once_json
 
 _write_json = write_json  # 兼容旧脚本（历史调用名）
 
@@ -170,23 +175,9 @@ def _verify_pool_minimum(data_dir: Path) -> None:
 
 def _verify_trigger(baseline_gen: ReplyGenerator, cand_gen: ReplyGenerator,
                     diff: list[str], cases: list[dict[str, Any]]) -> None:
-    """分层取样（每类最多 3 题），至少 1 题输入有差异；纯模型改动跳过。"""
-    non_llm = [d for d in diff if not d.startswith("llm.")]
-    if not non_llm:
-        return
-    sample: list[dict[str, Any]] = []
-    for chat_type in ("group", "private"):
-        sample.extend([c for c in cases if c.get("chat_type") == chat_type][:3])
-    sample = sample[:6] or cases[:3]
-    differing = sum(
-        1 for case in sample
-        if json.dumps(baseline_gen.build_prompt(case), sort_keys=True, ensure_ascii=False)
-        != json.dumps(cand_gen.build_prompt(case), sort_keys=True, ensure_ascii=False)
-    )
-    if differing == 0:
-        raise ConfigError(
-            f"触发预检失败：{len(sample)} 条分层样本输入全部相同，feature 未触发。先修实验。"
-        )
+    """分层样本未触发时继续查找冻结题目，至少 1 题输入必须确实改变。"""
+    from .trigger_check import verify
+    verify(baseline_gen, cand_gen, diff, cases)
 
 
 # ---------- 从实验目录查询历史比较 ----------
@@ -300,6 +291,8 @@ def create_gen_experiment(
     data_ref: str | None = None,
     purpose: str | None = None,
     against_production: bool = False,
+    baseline_ref: str | None = None,
+    candidate_ref: str | None = None,
 ) -> Path:
     """创建生成器 A/B 实验：预检、准入、候选版本一次完成。"""
     if exp_id is not None:
@@ -311,6 +304,14 @@ def create_gen_experiment(
     if limit is not None and dataset == "fixed_test":
         raise ConfigError("固定集禁止冒烟：接线验证只在 development 上做（SOP §8.2）")
     overrides = overrides or {}
+    frozen_control = baseline_ref is not None or candidate_ref is not None
+    if frozen_control:
+        if (not baseline_ref or not candidate_ref or dataset != 'development' or
+                against_production or overrides or purpose not in (None, 'development')):
+            raise ConfigError('冻结 Gen 对照必须同时指定双方版本，仅用于开发比较，禁止 override/生产准入/更换用途')
+        for ref in (baseline_ref, candidate_ref):
+            if not isinstance(ref, str) or Path(ref).name != ref or ref in ('.', '..'):
+                raise ConfigError('非法冻结 Gen 版本引用')
     if against_production and (dataset != 'development' or overrides or limit is not None or
                                purpose not in (None, 'development')):
         raise ConfigError('生产对比只使用完整开发集和已锁定开发版，禁止 override/冒烟/更换用途')
@@ -323,13 +324,23 @@ def create_gen_experiment(
         pointers = {**pointers, 'data': data_ref}
     data_dir = versions.data_version_dir(pointers["data"])
     judge = versions.current_judge("production")
-    production = versions.load_generator(pointers["production_gen"])
-    iteration = versions.load_generator(pointers["iteration_gen"])
-    asset_dir = data_dir if (data_dir / 'persona.md').exists() else iteration['dir']
-    gates.require_learning_materials(pointers['data'], [production['dir'], iteration['dir'],
-                                                       asset_dir, judge['dir']])
+    if frozen_control:
+        baseline = versions.load_generator(baseline_ref)
+        candidate = versions.load_generator(candidate_ref)
+        asset_dir = candidate['dir']
+        gates.require_learning_materials(pointers['data'], [baseline['dir'], asset_dir, judge['dir']])
+    else:
+        production = versions.load_generator(pointers["production_gen"])
+        iteration = versions.load_generator(pointers["iteration_gen"])
+        asset_dir = data_dir if (data_dir / 'persona.md').exists() else iteration['dir']
+        gates.require_learning_materials(pointers['data'], [production['dir'], iteration['dir'],
+                                                           asset_dir, judge['dir']])
 
-    if dataset == "development" and not against_production:
+    if frozen_control:
+        cand_cfg = candidate['config']
+        role = 'frozen-control vs candidate (development only)'
+        candidate_source = candidate_ref
+    elif dataset == "development" and not against_production:
         baseline = iteration
         cand_cfg = _merge(iteration["config"], overrides)
         role = "iteration vs iteration+change"
@@ -385,7 +396,7 @@ def create_gen_experiment(
     if exp_dir.exists():
         raise ConfigError(f"实验已存在: {exp_dir}；恢复运行直接用 run 命令 --exp {exp_id}")
 
-    if dataset == "development" and not against_production:
+    if dataset == "development" and not against_production and not frozen_control:
         # 候选 = 普通生成器版本（创建即得版本号；晋升只切指针，无拷贝、无第二身份）
         cand_ref = versions.create_generator_version(cand_cfg, pointers["data"], source_dir=asset_dir)
         cand_fp = _candidate_fingerprint(cand_cfg, versions.generator_dir(cand_ref))
@@ -425,12 +436,16 @@ def create_gen_experiment(
         "config_diff": diff,
         "smoke": limit is not None,
         "smoke_limit": limit,
+        "trigger_preflight": False,
         "protocol": frozen_protocol,
         "against_production": against_production,
         "created": time.strftime("%Y-%m-%d %H:%M:%S"),
     }
     if receipt:
         spec['acceptance'] = receipt
+    if frozen_control:
+        spec['development_control_ref'] = baseline_ref
+        spec['adoption_allowed'] = False
     spec['evaluation_materials'] = gates.materials(spec)
     gates.bind_learning(spec)
     if entry:
@@ -445,6 +460,77 @@ def create_gen_experiment(
 
 
 @versions.transaction
+def create_identity_corrected_experiment(source_exp: str, exp_id: str, self_name: str) -> Path:
+    """Correct both Gen identities while retaining a development comparison.
+
+    The old experiment, including unfinished observations, remains immutable.
+    This comparison is deliberately ineligible for automatic promotion.
+    """
+    from . import runtime
+    from ..generator.context.identity import NamedIdentity, POLICY
+
+    identity = NamedIdentity(self_name)
+    source_dir = load_experiment(source_exp)
+    source = spec_of(source_dir)
+    target = record_contract.directory(exp_id)
+    if (source['kind'] != KIND_GEN_AB or source['dataset'] != 'development'
+            or source.get('purpose', 'development') != 'development' or source.get('smoke')
+            or source.get('saved_draw_replay')):
+        raise ConfigError('Identity correction requires an original full development Gen comparison')
+    binding = dict(source_exp=source_exp, source_spec_sha256=sha256_file(source_dir / 'spec.json'),
+                   context_identity=POLICY, self_name=identity.name)
+    if (target / 'spec.json').exists():
+        if spec_of(target).get('identity_correction') != binding:
+            raise ConfigError('Identity correction resume inputs changed')
+        return target
+
+    # Compare stable materials, including the pinned Judge, before deriving new
+    # versions. The source need not have finished: no old result is relabelled.
+    frozen = source['evaluation_materials']
+    current = gates.materials(source)
+    if {k: v for k, v in frozen.items() if k != 'implementation'} != {
+            k: v for k, v in current.items() if k != 'implementation'}:
+        raise ConfigError('Identity correction source model or scoring materials changed')
+    if any(current['implementation'].get(k) != v for k, v in frozen['implementation'].items()
+           if k != 'generator/generator.py'):
+        raise ConfigError('Identity correction cannot change ranking or scoring implementation')
+    runtime.verify_historical_implementation(source_dir, frozen['implementation'])
+    cases = gates.development_rows(source, historical_directory=source_dir)
+    original = [versions.load_generator(source[key]) for key in ('baseline_ref', 'candidate_ref')]
+    configs = [{**model['config'], 'context_identity': POLICY, 'self_name': identity.name}
+               for model in original]
+    if any(model['config'].get('context_projection') for model in original):
+        raise ConfigError('Identity correction cannot replace a source projection policy')
+    diff = protocol.config_diff(*configs)
+    if diff != protocol.config_diff(*(model['config'] for model in original)):
+        raise ConfigError('Shared identity correction must preserve the original comparison difference')
+    data = versions.data_version_dir(source['data_ref'])
+    gates.require_learning_materials(source['data_ref'],
+        [*(model['dir'] for model in original), versions.judge_dir(source['judge_ref'])['dir']])
+    refs = [versions.create_generator_version(config, source['data_ref'], source_dir=model['dir'])
+            for model, config in zip(original, configs)]
+    spec = {key: source[key] for key in ('kind', 'dataset', 'single_change', 'judge_ref',
+                                        'data_ref', 'protocol')}
+    spec.update(id=exp_id, purpose='development', role='identity-corrected baseline vs candidate',
+        baseline_ref=refs[0], candidate_ref=refs[1], candidate_source_ref=source['candidate_ref'],
+        candidate_fingerprint=_candidate_fingerprint(configs[1], versions.generator_dir(refs[1])),
+        config_diff=diff, identity_correction=binding, adoption_allowed=False,
+        smoke=False, smoke_limit=None, trigger_preflight=False, against_production=False,
+        created=time.strftime('%Y-%m-%d %H:%M:%S'),
+        data_snapshot=data_guard.generation_snapshot(cases, data, configs),
+        source_audit=datasets.static_sources(data,
+            [*(versions.generator_dir(ref) for ref in refs),
+             versions.judge_dir(source['judge_ref'])['dir']], 'development'))
+    spec['evaluation_materials'] = gates.materials(spec)
+    gates.bind_learning(spec)
+    spec['fingerprint'] = _fingerprint({key: spec[key] for key in
+        ('kind', 'dataset', 'baseline_ref', 'candidate_ref', 'judge_ref', 'data_ref',
+         'identity_correction')}, diff)
+    write_spec(target, spec)
+    return target
+
+
+@versions.transaction
 def create_judge_eval_experiment(
     dataset: str,
     pack_id: str,
@@ -455,6 +541,8 @@ def create_judge_eval_experiment(
     against_production: bool = False,
     saved_draw_manifest: str | None = None,
     supplement_missing: bool = False,
+    shared_judge_overrides: dict[str, Any] | None = None,
+    baseline_ref: str | None = None,
 ) -> Path:
     """Judge 实验，与生成器完全同构（SOP §4）：
     - development：基线=iteration_judge，候选=新 Judge 版本（overrides 非空），校准包
@@ -468,18 +556,24 @@ def create_judge_eval_experiment(
     if supplement_missing and (dataset != 'development' or not saved_draw_manifest):
         raise ConfigError('Missing-round supplementation requires saved development draws')
     judge_overrides = judge_overrides or {}
+    shared_judge_overrides = shared_judge_overrides or {}
+    if baseline_ref is not None:
+        if dataset != 'development' or against_production or shared_judge_overrides:
+            raise ConfigError('指定 Judge 对照只允许独立开发比较，不能用于固定验收、生产对比或共同改动')
+        from src.infrastructure.config import valid_name
+        valid_name(baseline_ref)
+    if shared_judge_overrides and (dataset != 'development' or against_production or candidate_ref):
+        raise ConfigError('共同 Judge 改动只允许新建开发对照，不能用于固定验收、生产对比或冻结候选')
     pointers = versions.load_pointers()
-    if against_production and (dataset != 'development' or judge_overrides or candidate_ref):
-        raise ConfigError('生产对比只允许开发集与已锁定开发 Judge，禁止 override/指定其他候选')
+    if against_production and (dataset != 'development' or judge_overrides):
+        raise ConfigError('生产对比只允许开发集与冻结 Judge，禁止 override')
     frozen_protocol = _protocol_snapshot(load_settings())
     entry = None
     if dataset == 'fixed_test':
-        if candidate_ref:
-            raise ConfigError('固定验收必须使用已锁定的开发 Judge')
         if judge_overrides:
             raise ConfigError('固定轮候选 = 开发 Judge 基线锁定快照，禁止 override（SOP §4）')
         entry = gates.require_fixed_entry(KIND_JUDGE_EVAL, pointers['data'], pointers['production_judge'],
-                                         pointers['iteration_judge'], frozen_protocol)
+                                         candidate_ref or pointers['iteration_judge'], frozen_protocol)
     pack_dir = versions.PRIVATE / "judge_eval" / pack_id
     if not (pack_dir / "pack.json").exists():
         raise ConfigError(f"评估包不存在: {pack_dir}")
@@ -491,8 +585,14 @@ def create_judge_eval_experiment(
     datasets.assert_pack(data_dir, pack, 'judge_development' if dataset == 'development' else 'fixed_test')
     from .materials import validation
     validation.verify_pack(pack, dataset)
-    gates.require_learning_materials(pointers['data'], [versions.judge_dir(ref)['dir'] for ref in
-        {pointers['production_judge'], pointers['iteration_judge'], candidate_ref or pointers['iteration_judge']}])
+    baseline = (versions.judge_dir(baseline_ref) if baseline_ref is not None else
+                versions.current_judge('production' if dataset == 'fixed_test' or against_production else 'iteration'))
+    if against_production:
+        candidate_ref = candidate_ref or pointers['iteration_judge']
+    material_refs = {baseline['id'], candidate_ref or
+                     (pointers['iteration_judge'] if dataset == 'fixed_test' else baseline['id'])}
+    gates.require_learning_materials(pointers['data'],
+                                    [versions.judge_dir(ref)['dir'] for ref in sorted(material_refs)])
     if pack.get("c0_gen_version") != pointers["production_gen"]:
         raise ConfigError(
             f"评估包由 {pack.get('c0_gen_version')} 生成，当前生产 {pointers['production_gen']}；"
@@ -501,28 +601,44 @@ def create_judge_eval_experiment(
         raise ConfigError("Judge 固定轮必须使用 validation 包（fixed 抽样）；校准包只属于开发轮（SOP §4）")
 
     if dataset == "development":
-        baseline = versions.current_judge("production" if against_production else "iteration")
-        if against_production:
-            candidate_ref = pointers['iteration_judge']
+        control_source_ref = baseline['id']
+        if shared_judge_overrides:
+            control_config = _merge(baseline['config'], shared_judge_overrides)
+            control_diff = protocol.config_diff(baseline['config'], control_config)
+            if not control_diff:
+                raise ConfigError('共同 Judge 改动与当前基线相同')
+            baseline = {**baseline, 'config': control_config}
         cand_cfg = _merge(baseline["config"], judge_overrides)
         if candidate_ref:
             if judge_overrides:
                 raise ConfigError('已冻结的 Judge 候选不能再叠加 override')
             cand_cfg = versions.judge_dir(candidate_ref)['config']
         # 提示词迭代：全局模板若已更新，候选的 prompt_sha256 取当前模板（版本创建时快照新模板）
-        from src.infrastructure.config import ROOT as _ROOT, sha256_file as _sha
+        from src.infrastructure.config import ROOT as _ROOT
+        from src.infrastructure.config import sha256_file as _sha
         from ..judge import normalize_mode
         imported = normalize_mode(cand_cfg.get("mode", "pairwise_llm")) != "pairwise_llm"
-        if not imported and not candidate_ref:
+        if not imported and not candidate_ref and not shared_judge_overrides and baseline_ref is None:
             cand_cfg["prompt_sha256"] = _sha(_ROOT / "prompts" / "judge_pairwise.template.md")
         diff = protocol.config_diff(baseline["config"], cand_cfg)
         if not diff:
             raise ConfigError("候选 Judge 与基线配置相同：没有可校准的改动")
+        if shared_judge_overrides:
+            if _merge(cand_cfg, shared_judge_overrides) != cand_cfg:
+                raise ConfigError('候选不能覆盖两侧共同 Judge 改动')
+            control_ref = versions.create_judge_version(baseline['config'],
+                meta={'origin': 'development_control', 'source_ref': control_source_ref,
+                      'changed': control_diff}, source_dir=baseline['dir'])
+            baseline = versions.judge_dir(control_ref)
         cand_ref = candidate_ref or versions.create_judge_version(
             cand_cfg, meta={"origin": "calibration", "changed": diff},
-            source_dir=baseline["dir"] if imported else None,
+            source_dir=baseline["dir"] if imported or shared_judge_overrides or baseline_ref is not None else None,
         )
-        role = "production_judge vs iteration_judge(locked)" if against_production else "iteration_judge vs iteration_judge+change"
+        role = "production_judge vs candidate(locked)" if against_production else "iteration_judge vs iteration_judge+change"
+        if shared_judge_overrides:
+            role = 'shared-control vs shared-control+change (development only)'
+        if baseline_ref is not None:
+            role = 'frozen-control vs candidate (development only)'
         if against_production:
             reused = gates.reusable_comparison(KIND_JUDGE_EVAL, pointers['data'], baseline['id'],
                 cand_ref, frozen_protocol, development_pack=pack_id)
@@ -530,18 +646,15 @@ def create_judge_eval_experiment(
                 return reused
         cand_fp = None
     else:
-        if candidate_ref:
-            raise ConfigError('固定验收必须使用已锁定的开发 Judge')
         if judge_overrides:
             raise ConfigError("固定轮候选 = 开发 Judge 基线锁定快照，禁止 override（SOP §4）")
-        baseline = versions.current_judge("production")
-        cand_ref = pointers["iteration_judge"]
-        diff = protocol.config_diff(baseline["config"], versions.current_judge("iteration")["config"])
+        cand_ref = candidate_ref or pointers["iteration_judge"]
+        candidate = versions.judge_dir(cand_ref)
+        diff = protocol.config_diff(baseline["config"], candidate["config"])
         if not diff:
             raise ConfigError("开发 Judge 与生产 Judge 相同：没有可验证的改动")
-        role = "production_judge vs iteration_judge(locked)"
-        cand_fp = _candidate_fingerprint(versions.current_judge("iteration")["config"],
-                                       versions.current_judge("iteration")["dir"])
+        role = "production_judge vs candidate(locked)" if candidate_ref else "production_judge vs iteration_judge(locked)"
+        cand_fp = _candidate_fingerprint(candidate["config"], candidate["dir"])
 
     replay_binding = None
     if saved_draw_manifest is not None:
@@ -586,6 +699,13 @@ def create_judge_eval_experiment(
         "against_production": against_production,
         "created": time.strftime("%Y-%m-%d %H:%M:%S"),
     }
+    if shared_judge_overrides:
+        spec['shared_judge_control'] = {'source_ref': control_source_ref,
+                                        'overrides': shared_judge_overrides}
+        spec['adoption_allowed'] = False
+    if baseline_ref is not None:
+        spec['development_control_ref'] = baseline_ref
+        spec['adoption_allowed'] = False
     if replay_binding:
         spec['saved_draw_replay'] = replay_binding
         if supplement_missing:

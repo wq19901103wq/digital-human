@@ -62,7 +62,8 @@ def fixed_refresh_compatible(parent_ref: str, child_ref: str, *, required=False)
         return True
     parent, child = (versions.data_version_dir(ref) for ref in (parent_ref, child_ref))
     old, new = manifest(parent), manifest(child)
-    proof = new.get('acceptance_refresh', {})
+    repair = 'acceptance_repair' in new
+    proof = new.get('acceptance_repair' if repair else 'acceptance_refresh', {})
     if proof.get('parent_ref') != parent_ref:
         if required:
             raise ConfigError('数据变更不是原开发集的固定批次更新')
@@ -73,8 +74,8 @@ def fixed_refresh_compatible(parent_ref: str, child_ref: str, *, required=False)
     require(proof.get('schema') == 1 and new.get('data_ref') == child_ref)
     require(sha256_file(parent / 'manifest.json') == proof['parent_manifest_sha256'] and
             sha256_file(parent / 'purposes.json') == proof['parent_purposes_sha256'])
-    require({k: v for k, v in old.items() if k not in {'data_ref', 'roles', 'acceptance_refresh'}} ==
-            {k: v for k, v in new.items() if k not in {'data_ref', 'roles', 'acceptance_refresh'}})
+    require({k: v for k, v in old.items() if k not in {'data_ref', 'roles', 'acceptance_refresh', 'acceptance_repair'}} ==
+            {k: v for k, v in new.items() if k not in {'data_ref', 'roles', 'acceptance_refresh', 'acceptance_repair'}})
     require({k: v for k, v in old['roles'].items() if k != 'fixed_test'} ==
             {k: v for k, v in new['roles'].items() if k != 'fixed_test'})
     require(set(proof['preserved_files']) == preserved_files(old))
@@ -89,6 +90,10 @@ def fixed_refresh_compatible(parent_ref: str, child_ref: str, *, required=False)
             meta.pop(key, None)
         meta.get('testsets', {}).pop('fixed_test', None)
     require(old_meta == new_meta)
+    if repair:
+        from src.data.acceptance_repair import verify
+        verify(parent_ref, child_ref)
+        return True
     require(parent_ref in proof['excluded_batches'])
     excluded = set()
     for ref, digest in proof['excluded_batches'].items():
@@ -134,13 +139,15 @@ def static_sources(directory: Path, assets: list[Path], role: str) -> dict:
     if not info:
         return {}
     cutoff = info['protocol']['development_start']
+    from src.data.judge_isolation import configuration
+    question_answer = configuration(info) is not None
     findings = []
     for asset in assets:
         path = asset / 'learning.json'
         record = json.loads(path.read_text()) if path.exists() else {}
         verified = (record.get('verified') is True and
                     isinstance(record.get('information_end'), (int, float)) and
-                    record['information_end'] < cutoff and bool(record.get('evidence_files')))
+                    (question_answer or record['information_end'] < cutoff) and bool(record.get('evidence_files')))
         error = None
         if verified:
             from .runtime import verify_inputs

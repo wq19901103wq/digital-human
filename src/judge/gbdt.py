@@ -92,6 +92,8 @@ class GBDTJudge(LRJudge):
     decision_policy = 'gbdt_only'
 
     def __init__(self, config, version_dir, *args, **kwargs):
+        if config.get('feature_channel'):
+            raise ConfigError('普通GBDT禁止使用新联合通道或旧特征重放')
         filename = config.get('scorer_file')
         if (config.get('decision_policy') != self.decision_policy or not isinstance(filename, str)
                 or Path(filename).name != filename or filename in ('', '.', '..')

@@ -151,11 +151,67 @@ def evidence_path(name, expected):
     archived = snapshot_code_evidence(sys.modules[__name__], name, expected)
     if archived is not None:
         return archived
-    raise ConfigError(f'frozen input changed or missing: {p.name}')
+    raise ConfigError(f'frozen input changed or missing: {p.name}; path={p}; expected={expected}')
+
+
+def training_material_paths(directory):
+    directory = Path(directory)
+    names = ('proposal.json', 'sources.json', 'reference.json', 'profile.json',
+             'model_template.json', 'prompt.md', 'source_audit.json')
+    paths = [directory / name for name in names]
+    if (directory / 'isolation.json').exists():
+        paths.append(directory / 'isolation.json')
+    return paths
+
+
+def material_inputs(inputs):
+    """Project accidentally frozen training bookkeeping, without rewriting its spec."""
+    from src.data.history.sources import stamp
+    root = (versions.PRIVATE / 'judge_training').resolve()
+    lock_names = {'.' + path.name + '.lock' for path in training_material_paths(root)}
+    lock_names.add('.isolation.json.lock')
+    operational = lock_names | {'memory_lane.json', '.run.lock', '.state.lock'}
+    candidates = set()
+    for name in inputs:
+        path = Path(name)
+        if path.name not in operational or path.parent.parent != root:
+            continue
+        if path.is_symlink():
+            raise ConfigError('training bookkeeping must not be a symlink')
+        directory = path.parent
+        if directory.is_symlink() or directory.resolve() != directory:
+            raise ConfigError('training input projection requires a canonical study directory')
+        candidates.add(directory)
+    owners = []
+    for directory in sorted(candidates):
+        spec_path = directory / 'spec.json'
+        if not spec_path.is_file():
+            continue
+        if spec_path.is_symlink():
+            raise ConfigError('training input projection requires its unchanged frozen specification')
+        before = stamp(spec_path)
+        spec = json.loads(spec_path.read_text())
+        if (spec.get('id') != directory.name
+                or spec.get('kind') not in ('history_lr_training', 'history_gbdt_training')
+                or spec.get('inputs') != inputs):
+            continue
+        required = training_material_paths(directory)
+        if spec.get('isolation_policy'):
+            required.append(directory / 'isolation.json')
+        if any(str(material) not in inputs or not material.is_file() or material.is_symlink()
+               for material in required):
+            raise ConfigError('training input projection requires all frozen learning materials')
+        if stamp(spec_path) != before:
+            raise ConfigError('training specification changed while projecting bookkeeping')
+        owners.append(directory)
+    if len(owners) > 1:
+        raise ConfigError('training input projection requires a unique owning study')
+    excluded = {str(directory / entry) for directory in owners for entry in operational}
+    return {name: expected for name, expected in inputs.items() if name not in excluded}
 
 
 def verify_inputs(inputs):
-    return [evidence_path(name, expected) for name, expected in inputs.items()]
+    return [evidence_path(name, expected) for name, expected in material_inputs(inputs).items()]
 
 
 def require_current(directory):

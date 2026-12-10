@@ -178,12 +178,15 @@
       "enforcement": "code",
       "code": [
         "src/iteration/materials/validation.py::_reconstructed_judge",
-        "src/iteration/gbdt_evidence.py::verify"
+        "src/iteration/gbdt_evidence.py::verify",
+        "src/iteration/gbdt_training.py::verify_fit"
       ],
       "tests": [
         "tests/test_gbdt_evidence.py::test_clean_gbdt_reconstructs_source_without_requests",
         "tests/test_gbdt_evidence.py::test_forged_learning_or_feature_source_rejected",
-        "tests/test_gbdt_evidence.py::test_forged_fit_even_with_resigned_hashes_rejected"
+        "tests/test_gbdt_evidence.py::test_forged_fit_even_with_resigned_hashes_rejected",
+        "tests/test_gbdt_evidence.py::test_direct_gbdt_held_preflight_resume_certifies_without_adoption",
+        "tests/test_gbdt_evidence.py::test_direct_gbdt_rejects_policy_recipe_or_environment_change"
       ]
     },
     {

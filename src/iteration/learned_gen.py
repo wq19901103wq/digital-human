@@ -20,17 +20,13 @@ from src.generator.fewshot.learned_selection import LearnedSelector
 from src.generator.fewshot.learned_selection import POLICY
 from src.generator.fewshot.learned_selection import recall
 from ..generator.fewshot import supplemental as extraction
-from . import branches, control, datasets, experiment, pack_transport, runtime, versions
+from . import branches, control, datasets, experiment, jobs, pack_transport, runtime, versions
 from .parallel import worker_limit
 from src.infrastructure.storage import file_lock
 from src.infrastructure.storage import locked
 from src.infrastructure.storage import read_json
 from src.infrastructure.storage import write_json
 from src.infrastructure.storage import write_once_json
-
-TERMINAL = {'rejected', 'superseded', 'promoted', 'integrated', 'conflict', 'blocked',
-            'development_accepted'}
-
 
 def status(output):
     output = Path(output)
@@ -45,12 +41,14 @@ def status(output):
 
 
 def prepare(output, *, base, name, data, model=None, source_branch=None,
-            candidate=None, stage='development'):
+            candidate=None, stage=None, smoke=None, auto_adopt=None):
     """Idempotent version creation and branch submission, including crash recovery."""
     branches._name(name)
     output = Path(output)
+    state_path = versions.PRIVATE / 'branches' / name / 'state.json'
+    manifest_path = output / 'manifest.json'
+    saved_manifest = read_json(manifest_path, default={})
     current = branches.basis()
-    require(stage in {'development', 'fixed_test'}, 'Invalid evaluation stage')
     require(current['data'] == data, 'Evaluation data changed')
     if candidate is not None:
         require(model is None and source_branch is None,
@@ -59,61 +57,69 @@ def prepare(output, *, base, name, data, model=None, source_branch=None,
         require(cfg.get('retriever', {}).get('learned') == POLICY,
                 'Candidate is not a frozen learned selector')
         manifest = dict(schema=2, candidate=candidate, base=base, data=data,
-                        name=name, policy=POLICY, stage=stage)
-        state_path = versions.PRIVATE / 'branches' / name / 'state.json'
-        saved_manifest = read_json(output / 'manifest.json', default={})
+                        name=name, policy=POLICY)
         if saved_manifest.get('schema') == 1:
             # Model-based runs already froze their candidate in this branch.
             # Resume that version after its source was adopted; do not deploy
             # the old model again or rewrite its original manifest.
             require(state_path.exists() and all(saved_manifest.get(key) == manifest[key]
-                    for key in ('base', 'data', 'name', 'policy')) and
-                    saved_manifest.get('stage', 'development') == stage,
+                    for key in ('base', 'data', 'name', 'policy')),
                     'Existing model evaluation differs from frozen-candidate resume')
         else:
-            write_once_json(output / 'manifest.json', manifest)
+            if 'stage' in saved_manifest:
+                manifest['stage'] = saved_manifest['stage']
+            write_once_json(manifest_path, manifest)
         if state_path.exists():
             state = read_json(state_path)
             proposal = read_json(state_path.parent / 'revisions' / (state['revision'] + '.json'))
         else:
             require(current['production_gen'] == base, 'Production baseline changed')
             proposal = branches.submit(name, 'gen', 'Frozen learned selector against production on current data',
-                                       candidate_ref=candidate)
+                                       candidate_ref=candidate, stage=stage,
+                                       smoke=bool(smoke), auto_adopt=bool(auto_adopt))
+            state = read_json(state_path)
         same_data = proposal['basis']['data'] == data
-        if not same_data and stage == 'fixed_test':
+        if not same_data and (stage or state.get('stage_limit')) == 'fixed_test':
             same_data = datasets.fixed_refresh_compatible(proposal['basis']['data'], data)
         require(proposal['candidate_ref'] == candidate and proposal['development_ref'] == base and same_data,
                 'Existing branch differs from requested learned-selector comparison')
-        branches.set_stage_limit(name, stage)
+        if stage is not None or smoke is not None or auto_adopt is not None:
+            branches.set_stage_limit(name, stage, smoke=smoke, auto_adopt=auto_adopt)
         return candidate
     require(model is not None, 'Evaluation requires a completed model or frozen candidate')
+    manifest = dict(schema=1, model=str(Path(model).resolve()), base=base, data=data,
+                    source_branch=source_branch, name=name, policy=POLICY)
+    if 'stage' in saved_manifest:
+        manifest['stage'] = saved_manifest['stage']
+    if state_path.exists():
+        state = read_json(state_path)
+        proposal = read_json(state_path.parent / 'revisions' / (state['revision'] + '.json'))
+        candidate = proposal['candidate_ref']
+        proof = read_json(versions.load_generator(candidate)['dir'] / 'ranker/provenance.json', default={})
+        require(proposal['development_ref'] == base and proposal['basis']['data'] == data and
+                (proposal.get('development_source') or {}).get('branch') == source_branch and
+                proof.get('model_directory') == manifest['model'],
+                'Existing branch differs from requested learned-selector comparison')
+        write_once_json(manifest_path, manifest)
+        if stage is not None or smoke is not None or auto_adopt is not None:
+            branches.set_stage_limit(name, stage, smoke=smoke, auto_adopt=auto_adopt)
+        return candidate
     if source_branch is None:
         require(current['production_gen'] == base, 'Production baseline changed')
     else:
         source = read_json(versions.PRIVATE / 'branches' / source_branch / 'state.json')
         require(source.get('development', {}).get('basis') == current and
                 source['development']['candidate_ref'] == base, 'Source branch baseline changed')
-    manifest = dict(schema=1, model=str(Path(model).resolve()), base=base, data=data,
-                    source_branch=source_branch, name=name, policy=POLICY)
-    if stage != 'development':
-        manifest['stage'] = stage
-    write_once_json(output / 'manifest.json', manifest)
+    write_once_json(manifest_path, manifest)
     base_info = versions.load_generator(base)
     assets = learned_sources.deploy(model, base_info['dir'], data, output / 'assets')
     cfg = deepcopy(base_info['config'])
     cfg['retriever'] = {'enabled': True, 'learned': POLICY}
     candidate = versions.create_generator_version(cfg, data, source_dir=assets)
-    state_path = versions.PRIVATE / 'branches' / name / 'state.json'
-    if state_path.exists():
-        state = read_json(state_path)
-        proposal = read_json(state_path.parent / 'revisions' / (state['revision'] + '.json'))
-        require(proposal['candidate_ref'] == candidate and proposal['development_ref'] == base,
-                'Existing branch differs from requested learned-selector comparison')
-    else:
-        proposal = branches.submit(name, 'gen', 'Learned few-shot ranking with cached independent features',
-                                   candidate_ref=candidate, from_branch=source_branch)
-        require(proposal['development_ref'] == base, 'Source branch baseline changed')
-    branches.set_stage_limit(name, stage)
+    proposal = branches.submit(name, 'gen', 'Learned few-shot ranking with cached independent features',
+                               candidate_ref=candidate, from_branch=source_branch, stage=stage,
+                               smoke=bool(smoke), auto_adopt=bool(auto_adopt))
+    require(proposal['development_ref'] == base, 'Source branch baseline changed')
     return candidate
 
 
@@ -142,7 +148,8 @@ def recall_binding(spec, cases, switches, selector, data_dir):
     # Precomputation recalls all rows_for(spec), including during smoke. Stage
     # bookkeeping and its limited record contract do not change those inputs.
     recall_spec = {key: value for key, value in spec.items() if key not in {
-        'id', 'created', 'smoke', 'smoke_limit', 'branch_stage', 'record_contract', 'fingerprint'}}
+        'id', 'created', 'smoke', 'smoke_limit', 'branch_stage', 'record_contract',
+        'trigger_preflight', 'fingerprint'}}
     if 'data_snapshot' in recall_spec:
         recall_spec['data_snapshot'] = {key: value for key, value in
             recall_spec['data_snapshot'].items() if key not in {'case_count', 'cases_sha256'}}
@@ -165,6 +172,11 @@ def precompute(directory, candidate, output, workers):
     switches = versions.load_generator(candidate)['config'].get('retriever', {})
     selector = LearnedSelector(versions.generator_dir(candidate) / 'ranker',
                               versions.PRIVATE / '.cache/fewshot_ranker_features')
+    if getattr(selector, 'uses_local_features', False):
+        write_json(output / 'features/feature_progress.json',
+                   dict(phase='complete', completed=0, total=0, model_requests=0,
+                        feature_transform=selector.model['feature_transform']))
+        return
     cases = datasets.rows_for(spec)
     binding, source_paths, source_stamps = recall_binding(spec, cases, switches, selector, data_dir)
     checkpoint = output / 'features/recall_tasks.json'
@@ -198,6 +210,7 @@ def precompute(directory, candidate, output, workers):
                 for index in range(completed, len(cases)):
                     control.check()
                     prepared, _ = selector.tasks(cases[index], recall(retriever, cases[index],
+                        same_sender_recall=switches.get('same_sender_recall'),
                         source_overlap_policy=switches.get('source_overlap_policy')))
                     tasks.update(prepared)
                     if time.time() - reported >= 15 or index + 1 == len(cases):
@@ -217,7 +230,8 @@ def precompute(directory, candidate, output, workers):
 
 
 def run(output, *, base, name, data, model=None, source_branch=None, candidate=None,
-        stage='development', workers=16, feature_workers=None, timeout=360):
+        stage=None, workers=16, feature_workers=None, timeout=360,
+        features_on_demand=False, smoke=None, auto_adopt=None):
     output = Path(output).resolve()
     with file_lock(output / '.run.lock', blocking=False), control.job(output):
         state = read_json(output / 'state.json', default={})
@@ -229,30 +243,89 @@ def run(output, *, base, name, data, model=None, source_branch=None, candidate=N
             update(status='preparing')
             with history_phase(output):
                 candidate = prepare(output, model=model, base=base, source_branch=source_branch,
-                                    name=name, data=data, candidate=candidate, stage=stage)
+                                    name=name, data=data, candidate=candidate, stage=stage,
+                                    smoke=smoke, auto_adopt=auto_adopt)
             update(candidate=candidate, baseline=base, branch=name)
             attempts = {}
             while True:
                 control.check()
+                waiting = set()
                 with history_phase(output):
-                    jobs = branches.advance(name)
+                    pending = branches.advance(name, waiting=waiting)
                 branch = read_json(versions.PRIVATE / 'branches' / name / 'state.json')
-                record = branches.round_of(f"{name}/{branch['rounds'][-1]}")
-                if record['phase'] in TERMINAL:
-                    update(status=record['phase'], round=record)
+                record = branches.round_of(f"{name}/{branch['rounds'][-1]}") if branch['rounds'] else None
+                if branch.get('paused'):
+                    update(status='paused', round=record)
                     return status(output)
-                require(jobs, 'Branch has no runnable job; inspect its pause/stage state')
-                for job in jobs:
+                if record and record['phase'] in branches.TERMINAL:
+                    changes = dict(status=record['phase'], round=record)
+                    if record['phase'] in {'development_complete', 'fixed_complete'}:
+                        dataset = 'development' if record['phase'] == 'development_complete' else 'fixed_test'
+                        changes['experiment'] = (branches._development_id(record) if dataset == 'development'
+                                                 else branches._trial_id(record, dataset))
+                    update(**changes)
+                    return status(output)
+                if waiting:
+                    update(status='waiting', round=record)
+                    time.sleep(5)
+                    continue
+                require(pending, 'Branch has no runnable job; inspect its pause/stage state')
+                for job in pending:
                     require(job['kind'] == 'experiment', 'Learned generator expects generator experiments')
+                    task = jobs.snapshot(job)
+                    if task['active']:
+                        update(status='waiting', experiment=job['id'], round=record)
+                        time.sleep(5)
+                        continue
+                    if task['finished']:
+                        continue
                     directory = experiment.load_experiment(job['id'])
-                    update(status='precomputing', experiment=job['id'], round=record)
-                    precompute(directory, candidate, output, workers if feature_workers is None else feature_workers)
+                    update(status='evaluating' if features_on_demand else 'precomputing',
+                           experiment=job['id'], round=record,
+                           features_on_demand=features_on_demand)
+                    if not features_on_demand:
+                        precompute(directory, experiment.spec_of(directory)['candidate_ref'], output,
+                                   workers if feature_workers is None else feature_workers)
                     update(status='evaluating')
-                    code = pack_transport.launch(directory, instance=versions.PRIVATE.name,
-                        job=job['id'], workers=workers, seconds=timeout, kind='experiment')
+                    code = pack_transport.launch_queued_experiment(directory, instance=versions.PRIVATE.name,
+                        job=job['id'], workers=workers, seconds=timeout)
                     if code:
                         attempts[job['id']] = attempts.get(job['id'], 0) + 1
                         require(attempts[job['id']] < 3, 'Experiment retries exhausted; successes preserved')
+        except Exception as exc:
+            update(status='needs_attention', error=f'{type(exc).__name__}: {exc}')
+            raise
+
+
+def run_identity_corrected(output, *, identity_source, self_name, name, workers=16, timeout=360):
+    """Resume one pinned comparison, without branch rebasing or promotion."""
+    output = Path(output).resolve()
+    with file_lock(output / '.run.lock', blocking=False), control.job(output):
+        state = read_json(output / 'state.json', default={})
+        def update(**changes):
+            state.update(changes, updated_at=time.time(), pid=os.getpid())
+            write_json(output / 'state.json', state)
+        try:
+            state.pop('error', None)
+            update(status='preparing')
+            with history_phase(output):
+                directory = experiment.create_identity_corrected_experiment(identity_source, name, self_name)
+            spec = experiment.spec_of(directory)
+            update(experiment=directory.name, baseline=spec['baseline_ref'],
+                   candidate=spec['candidate_ref'], identity_source=identity_source)
+            # The normal runner skips successful records and retries only failures.
+            for attempt in range(3):
+                control.check()
+                if experiment.state_of(directory).get('status') == 'finished':
+                    update(status='finished')
+                    return status(output)
+                update(status='evaluating', attempt=attempt + 1)
+                pack_transport.launch_queued_experiment(directory, instance=versions.PRIVATE.name,
+                    job=directory.name, workers=workers, seconds=timeout)
+            require(experiment.state_of(directory).get('status') == 'finished',
+                    'Experiment retries exhausted; successes preserved')
+            update(status='finished')
+            return status(output)
         except Exception as exc:
             update(status='needs_attention', error=f'{type(exc).__name__}: {exc}')
             raise

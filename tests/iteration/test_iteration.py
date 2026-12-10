@@ -112,6 +112,52 @@ def test_create_dev_experiment(priv, monkeypatch):
     assert spec["smoke"] is True
 
 
+def test_gen_frozen_development_control_preserves_versions_assets_and_pointers(priv):
+    from src.iteration import gates
+    cfg = versions.load_generator('g-0001')['config']
+    control = versions.create_generator_version({**cfg, 'self_name': 'Self'}, 'd-0001')
+    candidate = versions.create_generator_version({**cfg, 'self_name': 'Self',
+        'shots_char_budget': 200}, 'd-0001', source_dir=versions.generator_dir(control))
+    before = versions.POINTERS_PATH.read_bytes()
+    versions_before = sorted((priv / 'generators').iterdir())
+    (priv / 'data/d-0001/persona.md').write_text('unrelated workspace edit')
+    directory = experiment.create_gen_experiment('development', 'frozen candidate change',
+        baseline_ref=control, candidate_ref=candidate, limit=2)
+    spec = experiment.spec_of(directory)
+    assert spec['baseline_ref'] == spec['development_control_ref'] == control
+    assert spec['candidate_ref'] == spec['candidate_source_ref'] == candidate
+    assert spec['config_diff'] == ['shots_char_budget: 100 -> 200']
+    assert spec['candidate_fingerprint'] == experiment._candidate_fingerprint(
+        versions.load_generator(candidate)['config'], versions.generator_dir(candidate))
+    assert spec['adoption_allowed'] is False
+    assert versions.POINTERS_PATH.read_bytes() == before
+    assert sorted((priv / 'generators').iterdir()) == versions_before
+    with pytest.raises(ConfigError, match='专项比较'):
+        gates.require_promotable(spec)
+
+
+@pytest.mark.parametrize('options', [
+    {'dataset': 'fixed_test'}, {'against_production': True},
+    {'overrides': {'self_name': 'Other'}}, {'purpose': 'gen_optimization'},
+    {'baseline_ref': None}, {'candidate_ref': None}, {'baseline_ref': '../outside'},
+])
+def test_gen_frozen_control_rejects_invalid_modes_before_creating(priv, options):
+    before = sorted((priv / 'generators').iterdir())
+    with pytest.raises(ConfigError, match='冻结 Gen'):
+        experiment.create_gen_experiment(single_change='frozen comparison',
+            **{'dataset': 'development', 'baseline_ref': 'g-0001',
+               'candidate_ref': 'g-0001', **options})
+    assert sorted((priv / 'generators').iterdir()) == before
+    assert not (priv / 'experiments').exists()
+
+
+def test_gen_frozen_control_does_not_use_workspace_asset_changes(priv):
+    (priv / 'data/d-0001/persona.md').write_text('workspace-only change')
+    with pytest.raises(ConfigError, match='没有可迭代的改动'):
+        experiment.create_gen_experiment('development', 'unchanged frozen pair',
+            baseline_ref='g-0001', candidate_ref='g-0001')
+
+
 def test_empty_diff_rule(priv):
     """SOP §2.3 统一规则：冒烟可无改动（接线验证），完整实验必须拒绝空 diff。"""
     experiment.create_gen_experiment("development", "冒烟接线", {}, limit=5)  # 冒烟允许
@@ -349,6 +395,250 @@ def test_promote_judge_dev_then_formal(priv):
     assert pointers["production_judge"] == spec["candidate_ref"]
 
 
+def _independent_fixed_judge(priv, monkeypatch):
+    _use_small_settings(monkeypatch)
+    candidate = versions.create_judge_version({'mode': 'pairwise_llm', 'llm': {'model': 'm9'}}, {})
+    for label in ('calibration', 'validation'):
+        prefix = 'd' if label == 'calibration' else 'f'
+        _write(priv / f'judge_eval/pack-{label}-selected/pack.json', {
+            'c0_gen_version': 'g-0001', 'rows': [
+                {**_case(f'{prefix}{index}', 'group' if index % 2 else 'private'), 'ai_replies': ['AI']}
+                for index in range(6)]})
+    development = experiment.create_judge_eval_experiment('development', 'pack-calibration-selected', {},
+        'direct production comparison', candidate_ref=candidate, against_production=True)
+    _finish_exp(development, 'merge_to_iteration_baseline')
+    fixed = experiment.create_judge_eval_experiment('fixed_test', 'pack-validation-selected', {},
+        'independent fixed candidate', candidate_ref=candidate)
+    _finish_exp(fixed, 'adopt')
+    return fixed, candidate
+
+
+def test_explicit_judge_selection_preserves_evidence_and_other_pointers(priv, monkeypatch):
+    fixed, candidate = _independent_fixed_judge(priv, monkeypatch)
+    before = versions.load_pointers()
+    original = {name: (fixed / name).read_bytes() for name in ('spec.json', 'state.json', 'cases.jsonl')}
+    old_judge = (priv / 'judges/j-0001/config.json').read_bytes()
+    with pytest.raises(ConfigError, match='开发 Judge 已前进'):
+        promote.promote_judge(fixed.name)
+    result = promote.promote_judge(fixed.name, select_from='j-0001', selection_reason='用户选择已验收候选')
+    assert result == {**before, 'production_judge': candidate, 'iteration_judge': candidate}
+    receipt = json.loads((fixed / 'judge_selection.json').read_text())
+    assert receipt['pointers_before'] == before
+    assert receipt['pointers_after'] == result
+    assert original == {name: (fixed / name).read_bytes() for name in original}
+    assert (priv / 'judges/j-0001/config.json').read_bytes() == old_judge
+    assert promote.promote_judge(fixed.name, select_from='j-0001',
+                                 selection_reason='用户选择已验收候选') == result
+    with pytest.raises(ConfigError, match='禁止覆盖'):
+        promote.promote_judge(fixed.name, select_from='j-0001', selection_reason='不同决定')
+    assert versions.load_pointers() == result
+
+
+@pytest.mark.parametrize('problem', ['data', 'gen', 'production', 'iteration', 'entry', 'records',
+                                    'verdict', 'empty_reason', 'missing_from', 'threshold'])
+def test_explicit_judge_selection_cannot_bypass_guards(priv, monkeypatch, problem):
+    fixed, candidate = _independent_fixed_judge(priv, monkeypatch)
+    options = dict(select_from='j-0001', selection_reason='用户选择已验收候选')
+    if problem in ('data', 'gen', 'production', 'iteration'):
+        key = {'data': 'data', 'gen': 'production_gen', 'production': 'production_judge',
+               'iteration': 'iteration_judge'}[problem]
+        versions.save_pointers({**versions.load_pointers(), key: 'changed'})
+    elif problem == 'entry':
+        spec = experiment.spec_of(fixed)
+        spec['fixed_entry']['net_win_confirmed'] += 1
+        _write(fixed / 'spec.json', spec)
+    elif problem == 'records':
+        _write(fixed / 'cases.jsonl', '')
+    elif problem == 'verdict':
+        _write(fixed / 'state.json', {**experiment.state_of(fixed), 'verdict': 'reject'})
+    elif problem == 'empty_reason':
+        options['selection_reason'] = ' '
+    elif problem == 'missing_from':
+        options['select_from'] = None
+    else:
+        options['threshold_reason'] = '同时修改门槛'
+    before = versions.POINTERS_PATH.read_bytes()
+    with pytest.raises(ConfigError):
+        promote.promote_judge(fixed.name, **options)
+    assert versions.POINTERS_PATH.read_bytes() == before
+    assert not (fixed / 'judge_selection.json').exists()
+
+
+def test_explicit_judge_selection_recovers_after_receipt_write(priv, monkeypatch):
+    fixed, candidate = _independent_fixed_judge(priv, monkeypatch)
+    before = versions.load_pointers()
+    original = versions.save_pointers
+
+    def interrupted(pointers):
+        raise ConfigError('interrupted pointer write')
+
+    monkeypatch.setattr(versions, 'save_pointers', interrupted)
+    with pytest.raises(ConfigError, match='interrupted pointer write'):
+        promote.promote_judge(fixed.name, select_from='j-0001', selection_reason='用户选择已验收候选')
+    assert versions.load_pointers() == before
+    assert (fixed / 'judge_selection.json').exists()
+    monkeypatch.setattr(versions, 'save_pointers', original)
+    result = promote.promote_judge(fixed.name, select_from='j-0001', selection_reason='用户选择已验收候选')
+    assert result == {**before, 'production_judge': candidate, 'iteration_judge': candidate}
+
+
+@pytest.mark.parametrize('dataset, options, expected', [
+    ('development', {'candidate_ref': 'j-0004'}, {'j-0002', 'j-0004'}),
+    ('development', {'against_production': True, 'candidate_ref': 'j-0004'}, {'j-0001', 'j-0004'}),
+    ('development', {'against_production': True}, {'j-0001', 'j-0002'}),
+    ('development', {'baseline_ref': 'j-0003', 'candidate_ref': 'j-0004'}, {'j-0003', 'j-0004'}),
+    ('development', {'baseline_ref': 'j-0003', 'judge_overrides': {'llm': {'model': 'new'}}}, {'j-0003'}),
+    ('development', {'judge_overrides': {'llm': {'model': 'new'}}}, {'j-0002'}),
+    ('development', {'judge_overrides': {'llm': {'model': 'new'}},
+                     'shared_judge_overrides': {'llm': {'reasoning_effort': 'low'}}}, {'j-0002'}),
+    ('fixed_test', {'candidate_ref': 'j-0004'}, {'j-0001', 'j-0004'}),
+    ('fixed_test', {}, {'j-0001', 'j-0002'}),
+])
+def test_judge_creation_checks_only_selected_materials(priv, monkeypatch, dataset, options, expected):
+    from src.iteration import gates
+    for number in range(2, 5):
+        versions.create_judge_version({'mode': 'pairwise_llm', 'llm': {'model': f'm{number}'}}, {})
+    versions.save_pointers({**versions.load_pointers(), 'iteration_judge': 'j-0002'})
+    before = versions.POINTERS_PATH.read_bytes()
+    _write(priv / 'judge_eval/pack-validation-selected/pack.json', {
+        'c0_gen_version': 'g-0001', 'rows': [
+            {**_case(f'c{index}'), 'ai_replies': ['AI']} for index in range(6)]})
+    calls = []
+    original = gates.require_learning_materials
+
+    def check(data_ref, directories, role='development'):
+        calls.append((data_ref, {directory.name for directory in directories}, role))
+        return original(data_ref, directories, role)
+
+    monkeypatch.setattr(gates, 'require_learning_materials', check)
+    monkeypatch.setattr(gates, 'require_fixed_entry', lambda *args: None)
+    directory = experiment.create_judge_eval_experiment(dataset, 'pack-validation-selected',
+        change='selected materials only', **{'judge_overrides': {}, **options})
+    spec = experiment.spec_of(directory)
+    assert calls == [('d-0001', expected, 'development')]
+    if options.get('shared_judge_overrides'):
+        assert spec['shared_judge_control']['source_ref'] in expected
+    else:
+        assert spec['baseline_ref'] in expected
+    if 'candidate_ref' in options:
+        assert spec['candidate_ref'] == options['candidate_ref']
+    assert versions.POINTERS_PATH.read_bytes() == before
+
+
+@pytest.mark.parametrize('rejected', ['j-0001', 'j-0002'])
+def test_judge_selected_material_failure_stops_creation(priv, monkeypatch, rejected):
+    from src.iteration import gates
+    candidate = versions.create_judge_version({'mode': 'pairwise_llm', 'llm': {'model': 'candidate'}}, {})
+    _write(priv / 'judge_eval/pack-selected/pack.json', {
+        'c0_gen_version': 'g-0001', 'rows': [{**_case('c1'), 'ai_replies': ['AI']}]})
+    before = versions.POINTERS_PATH.read_bytes()
+    judges_before = sorted((priv / 'judges').iterdir())
+
+    def reject(data_ref, directories):
+        assert rejected in {directory.name for directory in directories}
+        raise ConfigError('selected material is invalid')
+
+    monkeypatch.setattr(gates, 'require_learning_materials', reject)
+    with pytest.raises(ConfigError, match='selected material is invalid'):
+        experiment.create_judge_eval_experiment('development', 'pack-selected', {},
+            'invalid selected material', against_production=True, candidate_ref=candidate)
+    assert sorted((priv / 'judges').iterdir()) == judges_before
+    assert not (priv / 'experiments').exists()
+    assert versions.POINTERS_PATH.read_bytes() == before
+
+
+def test_judge_shared_control_isolates_candidate_change_without_promoting(priv):
+    from src.infrastructure.config import ROOT
+    from src.iteration import gates
+    prompt = (ROOT / 'prompts/judge_pairwise.template.md').read_bytes()
+    _write(priv / 'judges/j-0001/prompt.md', prompt)
+    _write(priv / 'judge_eval/pack-control/pack.json', {
+        'c0_gen_version': 'g-0001', 'rows': [
+            {**_case(f'c{index}'), 'ai_replies': ['AI']} for index in range(6)]})
+    before = versions.POINTERS_PATH.read_bytes()
+    source_config = (priv / 'judges/j-0001/config.json').read_bytes()
+    directory = experiment.create_judge_eval_experiment('development', 'pack-control',
+        {'llm': {'model': 'm2'}}, 'isolated model change',
+        shared_judge_overrides={'llm': {'reasoning_effort': 'low'}})
+    spec = experiment.spec_of(directory)
+    baseline = versions.judge_dir(spec['baseline_ref'])
+    candidate = versions.judge_dir(spec['candidate_ref'])
+    assert baseline['id'] != 'j-0001'
+    assert baseline['config']['llm'] == {'model': 'm1', 'reasoning_effort': 'low'}
+    assert candidate['config']['llm'] == {'model': 'm2', 'reasoning_effort': 'low'}
+    assert spec['config_diff'] == ["llm.model: 'm1' -> 'm2'"]
+    assert spec['shared_judge_control'] == {'source_ref': 'j-0001',
+        'overrides': {'llm': {'reasoning_effort': 'low'}}}
+    assert spec['adoption_allowed'] is False
+    assert (baseline['dir'] / 'prompt.md').read_bytes() == prompt
+    assert (candidate['dir'] / 'prompt.md').read_bytes() == prompt
+    assert (priv / 'judges/j-0001/config.json').read_bytes() == source_config
+    assert versions.POINTERS_PATH.read_bytes() == before
+    with pytest.raises(ConfigError, match='专项比较'):
+        gates.require_promotable(spec)
+
+
+@pytest.mark.parametrize('options', [
+    {'dataset': 'fixed_test'}, {'against_production': True}, {'candidate_ref': 'j-0001'},
+])
+def test_judge_shared_control_rejects_incompatible_modes_before_creating(priv, options):
+    before = sorted((priv / 'judges').iterdir())
+    with pytest.raises(ConfigError, match='共同 Judge 改动'):
+        experiment.create_judge_eval_experiment(pack_id='unused', judge_overrides={'llm': {'model': 'm2'}},
+            change='control', shared_judge_overrides={'llm': {'reasoning_effort': 'low'}},
+            **{'dataset': 'development', **options})
+    assert sorted((priv / 'judges').iterdir()) == before
+
+
+@pytest.mark.parametrize('shared, candidate, message', [
+    ({'llm': {'model': 'm1'}}, {'llm': {'model': 'm2'}}, '与当前基线相同'),
+    ({'llm': {'reasoning_effort': 'low'}}, {}, '没有可校准的改动'),
+    ({'llm': {'reasoning_effort': 'low'}}, {'llm': {'reasoning_effort': 'high'}}, '不能覆盖'),
+])
+def test_judge_shared_control_rejects_invalid_changes_without_versions(priv, shared, candidate, message):
+    _write(priv / 'judge_eval/pack-control/pack.json', {
+        'c0_gen_version': 'g-0001', 'rows': [{**_case('c1'), 'ai_replies': ['AI']}]})
+    before = sorted((priv / 'judges').iterdir())
+    with pytest.raises(ConfigError, match=message):
+        experiment.create_judge_eval_experiment('development', 'pack-control', candidate,
+            'control', shared_judge_overrides=shared)
+    assert sorted((priv / 'judges').iterdir()) == before
+
+
+def test_judge_frozen_development_control_preserves_assets_and_pointers(priv):
+    from src.iteration import gates
+    prompt = b'frozen development prompt'
+    control = versions.create_judge_version({'mode': 'pairwise_llm', 'llm': {'model': 'm2'}},
+        meta={'origin': 'development'}, assets={'prompt.md': prompt})
+    _write(priv / 'judge_eval/pack-control/pack.json', {
+        'c0_gen_version': 'g-0001', 'rows': [{**_case('c1'), 'ai_replies': ['AI']}]})
+    before = versions.POINTERS_PATH.read_bytes()
+    directory = experiment.create_judge_eval_experiment('development', 'pack-control',
+        {'llm': {'model': 'm3'}}, 'frozen control', baseline_ref=control)
+    spec = experiment.spec_of(directory)
+    candidate = versions.judge_dir(spec['candidate_ref'])
+    assert spec['baseline_ref'] == spec['development_control_ref'] == control
+    assert spec['config_diff'] == ["llm.model: 'm2' -> 'm3'"]
+    assert (candidate['dir'] / 'prompt.md').read_bytes() == prompt
+    assert spec['adoption_allowed'] is False
+    assert versions.POINTERS_PATH.read_bytes() == before
+    with pytest.raises(ConfigError, match='专项比较'):
+        gates.require_promotable(spec)
+
+
+@pytest.mark.parametrize('options', [
+    {'dataset': 'fixed_test'}, {'against_production': True},
+    {'shared_judge_overrides': {'llm': {'reasoning_effort': 'low'}}},
+    {'baseline_ref': '../outside'},
+])
+def test_judge_frozen_control_rejects_invalid_modes_before_creating(priv, options):
+    before = sorted((priv / 'judges').iterdir())
+    with pytest.raises(ConfigError):
+        experiment.create_judge_eval_experiment(pack_id='unused', judge_overrides={'llm': {'model': 'm3'}},
+            change='control', **{'dataset': 'development', 'baseline_ref': 'j-0001', **options})
+    assert sorted((priv / 'judges').iterdir()) == before
+
+
 def test_judge_comparator_changes_only_after_development_promotion(priv):
     _write(priv / 'judge_eval/pack-stable/pack.json', {
         'c0_gen_version': 'g-0001', 'rows': [
@@ -579,10 +869,43 @@ def test_validation_pack_build_requires_entry_before_reading_answers(priv, monke
         evaluate_judge.cmd_build(Namespace(kind="validation", sample=1000, reuse_generations=False))
 
 
-@pytest.mark.parametrize('kwargs', [{'candidate_ref': 'j-0002'}, {'judge_overrides': {'llm': {'model': 'new'}}}])
-def test_fixed_judge_rejects_candidate_changes_before_pack_read(priv, kwargs):
+def test_fixed_judge_rejects_candidate_changes_before_pack_read(priv):
     arguments = dict(dataset='fixed_test', pack_id='pack-validation-does-not-exist',
-                     judge_overrides={}, change='invalid fixed request')
-    arguments.update(kwargs)
+                     judge_overrides={'llm': {'model': 'new'}}, change='invalid fixed request')
     with pytest.raises(ConfigError, match='锁定'):
         experiment.create_judge_eval_experiment(**arguments)
+
+
+def test_fixed_judge_explicit_candidate_requires_admission_before_pack_read(priv, monkeypatch):
+    from src.iteration import gates
+    calls = []
+
+    def reject(*arguments):
+        calls.append(arguments)
+        raise ConfigError('candidate not admitted')
+
+    monkeypatch.setattr(gates, 'require_fixed_entry', reject)
+    with pytest.raises(ConfigError, match='candidate not admitted'):
+        experiment.create_judge_eval_experiment('fixed_test', 'pack-validation-does-not-exist', {},
+            'explicit fixed candidate', candidate_ref='j-0002')
+    assert calls[0][:4] == ('judge_eval', 'd-0001', 'j-0001', 'j-0002')
+
+
+def test_fixed_judge_explicit_candidate_is_frozen_without_pointer_changes(priv, monkeypatch):
+    from src.iteration import gates
+    candidate = versions.create_judge_version({'mode': 'pairwise_llm', 'llm': {'model': 'candidate'}}, {})
+    before = versions.POINTERS_PATH.read_bytes()
+    admissions = []
+    monkeypatch.setattr(gates, 'require_fixed_entry', lambda *args: admissions.append(args))
+    _write(priv / 'judge_eval/pack-validation-explicit/pack.json', {
+        'c0_gen_version': 'g-0001', 'rows': [
+            {**_case(f'f{index}'), 'ai_replies': ['AI']} for index in range(6)]})
+    directory = experiment.create_judge_eval_experiment('fixed_test', 'pack-validation-explicit', {},
+        'explicit fixed candidate', candidate_ref=candidate)
+    spec = experiment.spec_of(directory)
+    info = versions.judge_dir(candidate)
+    assert spec['baseline_ref'] == 'j-0001'
+    assert spec['candidate_ref'] == candidate
+    assert spec['candidate_fingerprint'] == experiment._candidate_fingerprint(info['config'], info['dir'])
+    assert admissions[0][:4] == ('judge_eval', 'd-0001', 'j-0001', candidate)
+    assert versions.POINTERS_PATH.read_bytes() == before

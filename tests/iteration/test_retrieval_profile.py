@@ -45,6 +45,208 @@ def test_compare_rejects_changed_features_and_restores():
     assert retriever.retrieve == saved
 
 
+def test_candidate_profile_rejects_changed_output():
+    from contextlib import nullcontext
+    adapter = SimpleNamespace(candidate_terms=lambda *args, **kwargs: nullcontext())
+    with pytest.raises(ValueError, match='changed selected rows'):
+        retrieval_profile.compare_candidate_terms({'before': 1, 'after': 2}, None, adapter,
+            lambda subject, case: subject, [dict(case_id='case')], repeats=1)
+
+
+def test_candidate_batch_counts_both_sides_and_charges_preparation():
+    from contextlib import nullcontext
+    adapter = SimpleNamespace(candidate_terms=lambda *args, **kwargs: nullcontext())
+    calls = []
+    def drive(subject, case):
+        calls.append((subject, case['case_id']))
+        return case
+    cases = [dict(case_id='first'), dict(case_id='second')]
+    result = retrieval_profile.compare_candidate_term_batch(
+        {'before': 1, 'after': 2}, None, adapter, drive, cases, repeats=2, workers=2)
+    assert len(calls) == 16
+    assert result['recall_routes_per_case'] == 4
+    assert result['samples'][0]['order'] == ('before', 'after')
+    assert result['samples'][1]['order'] == ('after', 'before')
+    result['samples'][0]['seconds'] = dict(before=10, after=7)
+    cost = retrieval_profile.candidate_batch_cost(result, 6, dict(resident_terms=1))
+    assert cost['first_batch_total_seconds'] == dict(before=15, after=13)
+    assert cost['first_batch_saved_seconds'] == 2
+    assert cost['projection']['saved_seconds'] == 1499
+
+
+def test_candidate_batch_reuses_saved_arm_and_charges_full_preparation(tmp_path):
+    from contextlib import nullcontext
+    calls = []
+    adapter = SimpleNamespace(candidate_terms=lambda *a, **k: nullcontext())
+    cases = [dict(case_id='first'), dict(case_id='second')]
+    reference = dict(equivalent=True, model_calls=0, runtime_ref='frozen', cases=2,
+        workers=2, repeats=1, recall_routes_per_case=4, preparation_seconds=6,
+        outputs=[dict(case_id=case['case_id'], routes=case) for case in cases],
+        samples=[dict(seconds=dict(after=10), metrics=dict(after={'saved': {}}))])
+
+    def drive(subject, case):
+        calls.append(subject)
+        return case
+
+    result = retrieval_profile.compare_candidate_term_batch(
+        {'before': 1, 'after': 2}, None, adapter, drive, cases, repeats=1, workers=2,
+        reference=reference)
+    assert calls == [2] * 4
+    assert result['samples'][0]['order'] == ('after',)
+    assert result['samples'][0]['seconds']['before'] == 10
+    assert result['samples'][0]['metrics']['before'] == {'saved': {}}
+    result['samples'][0]['seconds']['after'] = 7
+    cost = retrieval_profile.candidate_batch_cost(result, 8, {}, reference=reference)
+    assert cost['first_batch_total_seconds'] == dict(before=16, after=15)
+    assert cost['first_batch_saved_seconds'] == 1
+    result.update(runtime_ref='frozen', preparation_seconds=8, preparation_stages_seconds={})
+    path = tmp_path / 'reference.json'
+    path.write_text(json.dumps(reference))
+    assert retrieval_profile.compare_preparation(path, result)['saved_seconds'] == -2
+    with pytest.raises(ValueError, match='changed selected rows'):
+        retrieval_profile.compare_candidate_term_batch(
+            {'before': 1, 'after': 2}, None, adapter, lambda *args: {}, cases,
+            repeats=1, workers=2, reference=reference)
+
+
+def test_candidate_batch_separates_worker_metrics_by_variant_and_repeat(tmp_path):
+    from contextlib import contextmanager, nullcontext
+    from src.iteration.transport_profile import TransportProfile
+
+    active = []
+
+    @contextmanager
+    def profiling():
+        profile = TransportProfile(tmp_path / 'unused.json', {})
+        active.append(profile)
+        try:
+            yield profile
+        finally:
+            active.pop()
+
+    def drive(subject, case):
+        with active[-1].span('retrieval_compute'):
+            active[-1].record(f'variant_{subject}', 0.25)
+        return case
+
+    result = retrieval_profile.compare_candidate_term_batch(
+        {'before': 1, 'after': 2}, None,
+        SimpleNamespace(candidate_terms=lambda *args, **kwargs: nullcontext()), drive,
+        [dict(case_id=str(index)) for index in range(8)], repeats=2, workers=4, profiling=profiling)
+    assert result['timings_are_nested']
+    for sample in result['samples']:
+        for name, variant in (('before', 1), ('after', 2)):
+            metrics = sample['metrics'][name]
+            assert set(metrics) == {'retrieval_compute', f'variant_{variant}'}
+            assert metrics['retrieval_compute']['count'] == 16
+            assert metrics[f'variant_{variant}']['total_seconds'] == 4
+    assert not (tmp_path / 'unused.json').exists()
+
+
+@pytest.mark.parametrize('detail', ['calls', 'timing'])
+def test_complete_call_profile_reuses_saved_outputs_and_reports_overhead(tmp_path, detail):
+    from contextlib import contextmanager, nullcontext
+    adapter = SimpleNamespace(candidate_terms=lambda *args, **kwargs: nullcontext())
+    diagnostic = SimpleNamespace(candidate_scope=lambda *args, **kwargs: nullcontext())
+    reference = tmp_path / 'reference.json'
+    cases = [dict(case_id='first'), dict(case_id='later')]
+    reference.write_text(json.dumps(dict(equivalent=True, model_calls=0, runtime_ref='frozen',
+        full_history=dict(total_seconds=dict(full_history=56), samples=[
+            dict(case_id=case['case_id'], outputs=dict(full_history=case)) for case in cases]))))
+    active, visits, baseline = [], [], []
+    @contextmanager
+    def common():
+        baseline.append(True)
+        try:
+            yield
+        finally:
+            baseline.pop()
+    @contextmanager
+    def optimize():
+        active.append(True)
+        try:
+            yield
+        finally:
+            active.pop()
+    def drive(subject, case):
+        assert baseline
+        assert bool(active) == (subject == 'after')
+        visits.append((subject, case['case_id']))
+        return dict(case)
+    sessions = dict(before='before', after='after') if detail == 'timing' else None
+    result = retrieval_profile.retrieval_calls(sessions, None, adapter, diagnostic,
+        drive, cases, reference_path=reference,
+        runtime_ref='frozen', full_history=True, detail=detail, optimization=optimize,
+        baseline_optimization=common, repeats=2)
+    assert result['equivalent'] and result['model_calls'] == 0
+    assert result['profile_overhead_included'] == (detail == 'calls')
+    assert result['reference_seconds'] == 56
+    assert all(('cumulative' in sample) == (detail == 'calls') for sample in result['samples'])
+    if detail == 'timing':
+        assert visits == [('before', 'first'), ('after', 'first'),
+                          ('after', 'later'), ('before', 'later'),
+                          ('after', 'first'), ('before', 'first'),
+                          ('before', 'later'), ('after', 'later')]
+        assert result['repeats'] == 2
+        assert [sample['repeat'] for sample in result['samples']] == [0, 0, 1, 1]
+        for route in ('before', 'after'):
+            assert sum(phase[route] for phase in result['phases_seconds'].values()) == pytest.approx(
+                result['total_seconds'][route])
+        assert result['comparison'] == 'same_process_alternating_independent_sessions'
+        assert set(result['total_seconds']) == {'before', 'after'}
+    with pytest.raises(ValueError, match='changed selected'):
+        retrieval_profile.retrieval_calls(sessions, None, adapter, diagnostic,
+            lambda subject, case: {}, cases, reference_path=reference,
+            runtime_ref='frozen', full_history=True, detail=detail, optimization=optimize)
+    assert not active and not baseline
+
+
+def test_call_profile_dispatch_requires_reference_and_skips_old_ab(tmp_path, monkeypatch, capsys):
+    pointer = tmp_path / 'pointers.json'
+    pointer.write_text('{}')
+    monkeypatch.setattr(versions, 'switch_instance', lambda name: tmp_path)
+    monkeypatch.setattr(versions, 'POINTERS_PATH', pointer)
+    calls = []
+    monkeypatch.setattr(retrieval_profile, 'inspect', lambda *args, **kwargs:
+        calls.append(kwargs) or dict(equivalent=True, model_calls=0))
+    assert check.main(['retrieval', '--instance', 'demo', '--exp', 'saved', '--candidate-terms',
+                       '--full-history', '--preparation-reference', 'saved.json',
+                       '--retrieval-detail', 'calls']) == 0
+    assert calls[0]['retrieval_detail'] == 'calls'
+    assert calls[0]['preparation_reference'] == 'saved.json'
+    with pytest.raises(SystemExit):
+        check.main(['retrieval', '--instance', 'demo', '--exp', 'saved',
+                    '--candidate-terms', '--retrieval-detail', 'calls'])
+
+
+def test_batch_reference_dispatch(tmp_path, monkeypatch, capsys):
+    pointer = tmp_path / 'pointers.json'
+    pointer.write_text('{}')
+    monkeypatch.setattr(versions, 'switch_instance', lambda name: tmp_path)
+    monkeypatch.setattr(versions, 'POINTERS_PATH', pointer)
+    calls = []
+    monkeypatch.setattr(retrieval_profile, 'inspect', lambda *args, **kwargs:
+        calls.append(kwargs) or dict(equivalent=True, model_calls=0))
+    assert check.main(['retrieval', '--instance', 'demo', '--exp', 'saved', '--candidate-terms',
+                       '--workers', '12', '--preparation-reference', 'saved.json']) == 0
+    assert calls[0]['workers'] == 12 and calls[0]['preparation_reference'] == 'saved.json'
+
+
+def test_candidate_profile_dispatch_skips_unrelated_three_way_load(tmp_path, monkeypatch, capsys):
+    pointer = tmp_path / 'pointers.json'
+    pointer.write_text('{}')
+    monkeypatch.setattr(versions, 'switch_instance', lambda name: tmp_path)
+    monkeypatch.setattr(versions, 'POINTERS_PATH', pointer)
+    calls = []
+    monkeypatch.setattr(retrieval_profile, 'inspect', lambda *args, **kwargs:
+        calls.append((args, kwargs)) or dict(equivalent=True, model_calls=0))
+    assert check.main(['retrieval', '--instance', 'demo', '--exp', 'saved', '--candidate-terms']) == 0
+    result = json.loads(capsys.readouterr().out)
+    assert [item['name'] for item in result['checks']] == [
+        'candidate_term_retrieval_profile', 'unchanged_pointers']
+    assert calls == [(('demo', 'saved'), dict(cases=3, repeats=1, candidate_terms=True))]
+
+
 @pytest.mark.parametrize('value', [0, -1, 51])
 def test_profile_counts_bounded(value):
     with pytest.raises(argparse.ArgumentTypeError):
@@ -99,6 +301,11 @@ def test_eligibility_profile_reports_cold_and_warm_pairs_without_model_calls():
     assert result['recall_routes_per_case'] == 2
     assert result['prepared_minimum_identity_length'] == result['synthetic_id_length']
     assert len(result['recall_engines_sha256']) == 64
+    assert len(result['memory_filter_results']) == 3
+    for item in result['memory_filter_results']:
+        assert item['rows'] == 33 and item['sql_query_count'] == 0
+        assert len(item['seconds']) == 2
+        assert item['median_seconds'] == median(item['seconds'])
     assert len(result['results']) == 6
     for item in result['results']:
         assert item['rows'] == 33 and item['cache_admitted']
@@ -284,9 +491,61 @@ def test_modern_snapshot_identity_mismatch_is_rejected(tmp_path, monkeypatch):
     command, options = calls[0]
     assert command[1] == '-B' and '--snapshot' in command
     assert options['cwd'] == snapshot
+    assert options['stderr'] is None  # Stage progress must reach the caller immediately.
     assert options['env']['DH_INSTANCES_ROOT'] == str(versions.PRIVATE.parent)
     assert options['env']['DH_SETTINGS_FILE'] == str(snapshot / 'settings.snapshot.yaml')
     assert options['env']['DH_ENV_FILE'].endswith('.env')
+
+
+def test_preparation_stage_reports_elapsed_time_even_on_failure(monkeypatch, capsys):
+    ticks = iter((4.0, 7.5))
+    monkeypatch.setattr(retrieval_profile.time, 'perf_counter', lambda: next(ticks))
+    timings = {}
+    with pytest.raises(ValueError, match='source changed'):
+        with retrieval_profile.preparation_stage(timings, 'approval'):
+            assert 'approval: started' in capsys.readouterr().err
+            raise ValueError('source changed')
+    assert timings == {'approval': 3.5}
+    assert 'approval: 3.500s' in capsys.readouterr().err
+
+
+def test_preparation_comparison_uses_saved_full_outputs(tmp_path):
+    reference = dict(equivalent=True, model_calls=0, runtime_ref='frozen', cases=1,
+                     recall_routes_per_case=2, outputs=[dict(case_id='one', rows=[{'text': 'original'}])],
+                     preparation_seconds=20, preparation_stages_seconds={'history_bind': 10})
+    path = tmp_path / 'reference.json'
+    path.write_text(json.dumps({'checks': [dict(name='candidate_term_retrieval_profile',
+                                               status='passed', detail=reference)]}))
+    after = {**reference, 'preparation_seconds': 5,
+             'preparation_stages_seconds': {'history_bind': 1}}
+    comparison = retrieval_profile.compare_preparation(path, after)
+    assert comparison['equivalent'] and comparison['reduction_fraction'] == 0.75
+    assert comparison['before_stages'] == {'history_bind': 10}
+    after['outputs'] = [dict(case_id='one', rows=[{'text': 'changed'}])]
+    with pytest.raises(ValueError, match='changed outputs'):
+        retrieval_profile.compare_preparation(path, after)
+
+
+def test_approval_profile_bounds_sampling_without_skipping_or_weakening_checks(capsys):
+    calls = []
+
+    def validate(row, *, example=False):
+        calls.append((row, example))
+        if row == 'invalid':
+            raise ValueError('source mismatch')
+        return row
+
+    source = SimpleNamespace(validate=validate)
+    with pytest.raises(ValueError, match='source mismatch'):
+        with retrieval_profile.approval_profile(source, sample_rows=2) as result:
+            assert source.validate('one', example=True) == 'one'
+            assert source.validate('two') == 'two'
+            source.validate('invalid', example=True)
+    assert source.validate is validate
+    assert calls == [('one', True), ('two', False), ('invalid', True)]
+    assert result['sampled_rows'] == 2 and result['total_rows'] == 3
+    assert next(item for item in result['functions'] if item['function'] == 'validate')['calls'] == 2
+    assert 'retrieval approval sample' in capsys.readouterr().err
 
 
 def test_material_failure_preserves_successful_retrieval(tmp_path, monkeypatch, capsys):

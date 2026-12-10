@@ -24,7 +24,9 @@ PHASES = {
     'finished': '已完成', 'interrupted': '已中断', 'stopped': '已停止',
     'smoke': '冒烟检查', 'development': '开发评测', 'entry': '与当前生产基线直接比较',
     'fixed_test': '固定验收', 'promoted': '已采用', 'rejected': '未通过',
-    'development_accepted': '保留开发版，等待人工提交下一改动',
+    'development_complete': '开发对照已完成',
+    'fixed_complete': '固定验收已完成',
+    'development_accepted': '已采用为分支开发版',
     'blocked': '等待处理阻塞', 'conflict': '等待处理合并冲突', 'superseded': '基线已更新，等待重测',
     'integrated': '改动已包含在当前基线', 'retry_exhausted': '重试次数已耗尽',
     'submitted': '已提交', 'waiting_retry': '等待重试', 'launch_failed': '启动失败',
@@ -133,7 +135,7 @@ def _branches(instance):
                     f'<td>{" · ".join(links) or "尚未创建评测"}</td></tr>')
     if not rows:
         return '<p class="help">尚未向多实验调度器提交分支。候选方向由人提出，提交后按流程执行。</p>'
-    return ('<h3>候选分支</h3><p class="help">人工提交 → 冒烟 → 开发 → 当前生产基线对比 → 固定验收 → 采用 / 保留 / 淘汰。</p>'
+    return ('<h3>候选分支</h3><p class="help">提交后按分支设置执行评测并保存结果。</p>'
             '<div class="table-wrap"><table><thead><tr><th>分支 / 轮次</th><th>当前步骤 / 阻塞原因</th><th>各阶段记录</th></tr></thead>'
             '<tbody>' + ''.join(rows) + '</tbody></table></div>')
 

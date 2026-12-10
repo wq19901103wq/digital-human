@@ -108,6 +108,36 @@ class RunProgress:
         finally:
             scorer.on_progress = previous
 
+    def judge_pair(self, scorers, case, replies):
+        """Overlap the two independent first votes with separate scorer state."""
+        branches = ('baseline', 'candidate')
+        if not self.trace:
+            return [self.judge(scorer, case, reply, branch)
+                    for scorer, reply, branch in zip(scorers, replies, branches)]
+        self.stage('judging', branch='', round=0)
+        previous = [getattr(scorer, 'on_progress', None) for scorer in scorers]
+
+        def evaluate(scorer, reply):
+            def call(op):
+                result = scorer.is_ai(case, reply)
+                op['result'] = {'identified_ai': bool(result)}
+                return result
+            return call
+
+        try:
+            # Per-side steps are in the trace. The shared progress remains at
+            # judging until both votes finish; workers never mutate its fields.
+            for scorer in scorers:
+                scorer.on_progress = None
+            calls = [('judge', branch, 0,
+                      {'candidate_replies': reply, 'mode': getattr(scorer, 'mode', None)},
+                      evaluate(scorer, reply))
+                     for scorer, reply, branch in zip(scorers, replies, branches)]
+            return self.trace.parallel_operations(calls)
+        finally:
+            for scorer, callback in zip(scorers, previous):
+                scorer.on_progress = callback
+
 
 class ParallelCaseProgress:
     """每题独立 trace 与回调；共享状态写入由父进度的锁串行化。"""
@@ -143,6 +173,9 @@ class ParallelCaseProgress:
                 return result
         finally:
             scorer.on_progress = previous
+
+    def judge_pair(self, scorers, case, replies):
+        return RunProgress.judge_pair(self, scorers, case, replies)
 
     def finish_case(self, row):
         row['trace_ref'] = self.trace.ref

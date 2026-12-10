@@ -5,6 +5,7 @@ include case corrections and must never be used as historical admission.
 """
 from __future__ import annotations
 
+from dataclasses import dataclass
 import json
 
 from src.data.history.sources import stamp
@@ -16,7 +17,19 @@ VERSION = 'direct_wiki_v1'
 IDENTITY_STATES = {'user_confirmed', 'source_account_bound'}
 
 
-def project_structured(data, accounts, chat, prior, *, max_chars=16000):
+@dataclass(frozen=True)
+class _OnlineWikiInput:
+    sources: object
+    account: str
+    chat: str | None
+    context: tuple
+    cutoff: float
+    excluded: frozenset
+    blocked: frozenset
+    binding: dict
+
+
+def project_structured(data, accounts, chat, prior, *, max_chars=16000, prioritize=None):
     """Only relevant exact accounts; all supporting sources must pass prior()."""
     if data['subject']['self_account'] != chat.split(':', 2)[1]:
         return None
@@ -25,7 +38,8 @@ def project_structured(data, accounts, chat, prior, *, max_chars=16000):
     eligible = [record for record in records(data) if not record.get('scope_case_id')
                 and record.get('evidence_refs')
                 and all(prior(ref) for ref in record['evidence_refs'])]
-    eligible.sort(key=lambda record: (chat in record.get('chat_ids', []),
+    eligible.sort(key=lambda record: (bool(prioritize and prioritize(record)),
+                                      chat in record.get('chat_ids', []),
                                       record.get('last_observed_at', 0), record['id']), reverse=True)
     selected = []
     for record in eligible:
@@ -35,17 +49,22 @@ def project_structured(data, accounts, chat, prior, *, max_chars=16000):
     result = card(data, selected, prior=prior)
     result['coverage'] = dict(eligible=len(eligible), included=len(selected),
                               omitted_for_budget=len(eligible) - len(selected))
+    if prioritize is not None:
+        preferred = [record for record in eligible if prioritize(record)]
+        included = [record['id'] for record in selected if prioritize(record)]
+        result['priority_coverage'] = dict(fact_refs=included, eligible=len(preferred),
+            included=len(included), omitted_for_budget=len(preferred) - len(included))
     return result
 
 
 class WikiLookup:
     """Read a frozen Share against trusted history, without model or prompt logic."""
 
-    def __init__(self, path, sources):
+    def __init__(self, path, sources, *, knowledge=None, source_records=None):
         self.sources = sources
         self.path = path
         self.signature = stamp(self.path)
-        self.knowledge = json.loads(self.path.read_text())
+        self.knowledge = json.loads(self.path.read_text()) if knowledge is None else knowledge
         self.structured = self.knowledge.get('schema') == 'wiki_structured_v1'
         expected = (self.knowledge.get('coverage', {}).get('sha256') if self.structured else
                     self.knowledge.get('source_manifest', {}).get('messages', {}).get('sha256'))
@@ -53,9 +72,10 @@ class WikiLookup:
             raise ConfigError('Share 的原始消息来源与本次数据不一致')
         wanted = {entry.get('message_id') for entry in self.knowledge.get('evidence', {}).values()
                   if entry.get('kind') == 'raw_message'}
-        self.records = {message.message_id: (chat, message)
-                        for chat, rows in sources.chats.items() for message in rows
-                        if message.message_id in wanted}
+        self.records = (source_records if source_records is not None else
+                        {message.message_id: (chat, message)
+                         for chat, rows in sources.chats.items() for message in rows
+                         if message.message_id in wanted})
         self.check()
 
     def check(self):
@@ -69,12 +89,18 @@ class WikiLookup:
         self.check()
         return result
 
-    def _projection(self, case):
-        chat = case['source_span']['chat_id']
-        account = chat.split(':', 2)[1]
-        cutoff = case['input_cutoff']['timestamp']
-        excluded = set(case.get('history_excluded_chat_ids', []))
-        blocked = set(case['reply_message_ids'])
+    def _prior(self, case):
+        if isinstance(case, _OnlineWikiInput):
+            if case.sources is not self.sources:
+                raise ConfigError('线上 Wiki 来源绑定不匹配')
+            account, cutoff, excluded, blocked = (case.account, case.cutoff,
+                                                 case.excluded, case.blocked)
+        else:
+            chat = case['source_span']['chat_id']
+            account = chat.split(':', 2)[1]
+            cutoff = case['input_cutoff']['timestamp']
+            excluded = set(case.get('history_excluded_chat_ids', []))
+            blocked = set(case['reply_message_ids'])
         evidence = self.knowledge.get('evidence', {})
 
         def prior(ref):
@@ -93,6 +119,112 @@ class WikiLookup:
                         and entry.get('is_self') == message.is_self))
                     and message.timestamp < cutoff)
 
+        return prior
+
+    def _prior_person(self, entity, prior):
+        """Recover only a raw-message-backed account, never merged late labels."""
+        account = entity.get('account')
+        if (entity.get('kind') != 'person' or not account
+                or entity.get('identity_status') != 'exact_account'):
+            return None
+        supports = []
+        for ref in entity.get('evidence_refs', []):
+            if not prior(ref):
+                continue
+            entry = self.knowledge['evidence'][ref]
+            _, message = self.records[entry['message_id']]
+            if ((message.event or {}).get('sender_id') == account
+                    and message.is_self == (account == self.knowledge['subject']['self_account'])):
+                supports.append((message.timestamp, message.message_id, ref, message.sender))
+        if not supports:
+            return None
+        supports.sort()
+        label = supports[-1][3].strip() or account
+        return dict(id=entity['id'], account=account, kind='person',
+                    identity_status='exact_account', label=label,
+                    evidence_refs=sorted({row[2] for row in supports}))
+
+    def admitted(self, case, *, recover_prior_people=False):
+        """Structured entities/facts admitted by the same historical evidence rule.
+
+        The caller owns input-stamp checks. Library queries reuse one source index
+        and call this in memory, without rescanning history or checking every page.
+        """
+        if not self.structured:
+            raise ConfigError('Wiki 库需要结构化资料')
+        prior = self._prior(case)
+        entities = []
+        for entity in self.knowledge['entities']:
+            if entity.get('evidence_refs') and all(prior(ref) for ref in entity['evidence_refs']):
+                entities.append(entity)
+            elif recover_prior_people:
+                recovered = self._prior_person(entity, prior)
+                if recovered is not None:
+                    entities.append(recovered)
+        known = {entity['id'] for entity in entities}
+        data = dict(self.knowledge, entities=entities)
+        for table in TABLES:
+            data[table] = [record for record in self.knowledge[table]
+                           if entity_refs(record) <= known and not record.get('scope_case_id')
+                           and record.get('evidence_refs')
+                           and all(prior(ref) for ref in record['evidence_refs'])]
+            # Observation metadata is derived from admitted raw evidence. A page
+            # cannot use a future or forged timestamp to rank or render a fact.
+            data[table] = [dict(record,
+                first_observed_at=min(self.knowledge['evidence'][ref]['timestamp']
+                                      for ref in record['evidence_refs']),
+                last_observed_at=max(self.knowledge['evidence'][ref]['timestamp']
+                                     for ref in record['evidence_refs'])) for record in data[table]]
+        return data, prior
+
+    def query_self(self, case, *, self_name, self_account):
+        """A configured self identity is constant; its facts still require prior sources."""
+        self.check()
+        chat = case['source_span']['chat_id']
+        if (not self.structured or chat.split(':', 2)[1] != self_account
+                or self.knowledge['subject']['self_account'] != self_account):
+            raise ConfigError('Judge 本人背景必须使用同一原始账号的结构化 Wiki')
+        matches = [entity for entity in self.knowledge['entities']
+                   if entity.get('account') == self_account]
+        if len(matches) > 1:
+            raise ConfigError('Wiki 本人账号对应多个实体')
+        self_id = matches[0]['id'] if matches else 'person:' + self_account
+        prior = self._prior(case)
+        entities = [dict(id=self_id, account=self_account, label=self_name, kind='person',
+                         identity_status='configured_self', evidence_refs=[])]
+        entities.extend(entity for entity in self.knowledge['entities']
+                        if entity.get('account') != self_account and entity.get('evidence_refs')
+                        and all(prior(ref) for ref in entity['evidence_refs']))
+        known = {entity['id'] for entity in entities}
+        knowledge = dict(self.knowledge, entities=entities,
+                         subject=dict(entity_id=self_id, account=self_account,
+                                      self_account=self_account))
+        for table in TABLES:
+            knowledge[table] = [record for record in self.knowledge[table]
+                                if self_id in entity_refs(record) and entity_refs(record) <= known]
+
+        def basic_profile(record):
+            return ((record['kind'] == 'attribute' and record.get('subject_id') == self_id)
+                    or (record['kind'] == 'address' and record.get('target_id') == self_id))
+
+        result = project_structured(knowledge, {self_account}, chat, prior,
+                                    prioritize=basic_profile)
+        result['self_profile'] = result.pop('priority_coverage')
+        for person in result['identities']:
+            if person['id'] == self_id:
+                person['name'] = self_name
+        result['self_identity'] = dict(speaker_id='P1', role='self', name=self_name,
+                                       account=self_account, person_id=self_id)
+        result['lookup_mode'] = 'judge_self_wiki_v1'
+        self.check()
+        return result
+
+    def _projection(self, case):
+        chat = case['source_span']['chat_id']
+        account = chat.split(':', 2)[1]
+        cutoff = case['input_cutoff']['timestamp']
+        evidence = self.knowledge.get('evidence', {})
+        prior = self._prior(case)
         span = case['source_span']
         context = self.sources.chats[chat][span['start']:span['reply_start']]
         if self.structured:
@@ -100,13 +232,8 @@ class WikiLookup:
             if chat.startswith('private:'):
                 accounts.add(chat.split(':', 2)[2])
             accounts.update((message.event or {}).get('sender_id') for message in context)
-            entities = [entity for entity in self.knowledge['entities']
-                        if entity.get('evidence_refs') and all(prior(ref) for ref in entity['evidence_refs'])]
-            known = {entity['id'] for entity in entities}
-            knowledge = dict(self.knowledge, entities=entities)
-            for table in TABLES:
-                knowledge[table] = [record for record in self.knowledge[table]
-                                    if entity_refs(record) <= known]
+            knowledge, prior = self.admitted(case)
+            known = {entity['id'] for entity in knowledge['entities']}
             view = (project_structured(knowledge, accounts, chat, prior)
                     if knowledge['subject']['entity_id'] in known else None)
             return view or dict(

@@ -67,6 +67,31 @@ def _record_review(directory, spec, receipt):
     write_once_json(directory / 'threshold_review.json', receipt)
 
 
+def _judge_selection(directory, spec, pointers, select_from, reason):
+    if select_from is None and reason is None:
+        return None
+    if not select_from or not reason or not reason.strip():
+        raise ConfigError('显式选择 Judge 必须同时提供原开发指针和用户决定')
+    if (spec.get('dataset') != 'fixed_test' or spec.get('branch_round') or
+            spec['protocol'].get('gate_schema', 1) < 2 or not spec.get('record_contract')):
+        raise ConfigError('显式选择仅支持有完整契约和准入凭证的独立固定 Judge 实验')
+    existing = read_json(directory / 'judge_selection.json', default={})
+    before = existing.get('pointers_before', pointers)
+    if before.get('iteration_judge') != select_from:
+        raise ConfigError('原开发 Judge 与显式选择的预期不符，禁止覆盖')
+    receipt = dict(schema=1, experiment_id=spec['id'], reason=reason,
+                   pointers_before=before,
+                   pointers_after={**before, 'production_judge': spec['candidate_ref'],
+                                   'iteration_judge': spec['candidate_ref']},
+                   evidence_sha256={name: sha256_file(directory / name)
+                                    for name in ('spec.json', 'state.json', 'cases.jsonl')})
+    if existing and existing != receipt:
+        raise ConfigError('已有不同的 Judge 选择决定或实验记录已变化，禁止覆盖')
+    if pointers not in (receipt['pointers_before'], receipt['pointers_after']):
+        raise ConfigError('Judge 选择时的指针已变化，禁止覆盖')
+    return receipt
+
+
 def _require_finished(exp_id: str) -> tuple[object, dict, dict]:
     exp_dir = experiment.load_experiment(exp_id)
     spec = experiment.spec_of(exp_dir)
@@ -134,11 +159,17 @@ def promote_gen(exp_id: str, *, threshold_reason: str | None = None) -> dict[str
 
 
 @versions.transaction
-def promote_judge(exp_id: str, *, threshold_reason: str | None = None) -> dict[str, str]:
+def promote_judge(exp_id: str, *, threshold_reason: str | None = None,
+                  select_from: str | None = None, selection_reason: str | None = None) -> dict[str, str]:
     """与 promote_gen 同构：dev 通过 → iteration_judge；fixed 双条件通过 → production_judge。"""
     exp_dir, spec, state = _require_finished(exp_id)
     if spec["kind"] != experiment.KIND_JUDGE_EVAL:
         raise ConfigError(f"不是 Judge 实验: {spec['kind']}")
+    selecting = select_from is not None or selection_reason is not None
+    if selecting and threshold_reason is not None:
+        raise ConfigError('显式选择 Judge 不得同时修订采用门槛')
+    pointers = versions.load_pointers()
+    selection = _judge_selection(exp_dir, spec, pointers, select_from, selection_reason)
     review = _review_thresholds(exp_dir, spec, state, threshold_reason) if threshold_reason is not None else None
     if spec.get("branch_round"):
         from .branches import promote_experiment
@@ -148,11 +179,12 @@ def promote_judge(exp_id: str, *, threshold_reason: str | None = None) -> dict[s
     verdict = review['decision']['verdict'] if review else state['verdict']
     if verdict != need:
         raise ConfigError(f"Judge 实验决定为 {verdict}，要求 {need}；禁止后门晋升")
-    pointers = versions.load_pointers()
     pack = json.loads((versions.PRIVATE / "judge_eval" / spec["pack_ref"] / "pack.json").read_text())
     if spec["data_ref"] != pointers["data"] or pack["c0_gen_version"] != pointers["production_gen"]:
         raise ConfigError("数据或生产生成器已前进：Judge 实验已过期，必须重测")
     if review and threshold_review(exp_dir) == review and pointers['production_judge'] == spec['candidate_ref']:
+        return pointers
+    if selection and pointers == selection['pointers_after']:
         return pointers
     if dataset == "development":
         if spec.get('against_production'):
@@ -168,13 +200,16 @@ def promote_judge(exp_id: str, *, threshold_reason: str | None = None) -> dict[s
     else:
         if pointers["production_judge"] != spec["baseline_ref"]:
             raise ConfigError(f"当前生产 Judge {pointers['production_judge']} ≠ 实验基线 {spec['baseline_ref']}：已过期")
-        if pointers["iteration_judge"] != spec["candidate_ref"]:
+        if pointers["iteration_judge"] != spec["candidate_ref"] and not selection:
             raise ConfigError(
                 f"开发 Judge 已前进（{pointers['iteration_judge']} ≠ 实验候选 {spec['candidate_ref']}）：禁止覆盖"
             )
         if spec['protocol'].get('gate_schema', 1) >= 2:
             gates.verify_fixed_receipt(spec)
         _record_review(exp_dir, spec, review)
+        if selection:
+            write_once_json(exp_dir / 'judge_selection.json', selection)
+            pointers['iteration_judge'] = spec['candidate_ref']
         pointers["production_judge"] = spec["candidate_ref"]
     versions.save_pointers(pointers)
     return pointers

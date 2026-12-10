@@ -2,6 +2,7 @@
 import hashlib
 from concurrent.futures import ThreadPoolExecutor
 from threading import Barrier
+from types import SimpleNamespace
 
 import pytest
 
@@ -38,6 +39,9 @@ def fixture(tmp_path, monkeypatch):
 
 
 def test_parallel_workers_and_retry_pools_load_once_preserve_exclusions(tmp_path, monkeypatch):
+    from src.iteration import pack_transport
+
+    pack_transport.initialize_generation_workers()
     pool, _, inputs, loaded, original = fixture(tmp_path, monkeypatch)
     (tmp_path / 'persona.md').write_text('synthetic persona')
     settings = {'evaluation': {'few_shots_per_case': 3, 'few_shots_char_budget': 1000}}
@@ -59,6 +63,60 @@ def test_parallel_workers_and_retry_pools_load_once_preserve_exclusions(tmp_path
                 assert "'id': 'c'" not in messages[1]['content']
         assert len(loaded) == 1
     assert runtime.generator.open_session is original
+
+
+def test_training_transport_shares_original_pool_and_restores_factory(tmp_path, monkeypatch):
+    from src.iteration import pack_transport
+
+    pool, report, inputs, loaded, original_factory = fixture(tmp_path, monkeypatch)
+    spec = {'inputs': inputs}
+    calls = []
+
+    def generate(directory, frozen, snapshot, workers, limit=0):
+        from src.iteration.shares import require_runtime
+
+        assert callable(require_runtime)
+        assert frozen is spec
+        calls.append((directory, snapshot, workers, limit))
+
+        def one(blocked):
+            session = runtime.generator.open_session(pool)
+            assert session.is_approved()
+            return session.retrieve(exclude_ids={blocked})
+
+        with ThreadPoolExecutor(max_workers=workers) as executor:
+            results = list(executor.map(one, ['a', 'b', 'a', 'b']))
+        report.write_text('changed')
+        with pytest.raises(ConfigError, match='发生变化'):
+            one('a')
+        return results
+
+    operations = SimpleNamespace(generate=generate)
+    with pack_transport.training_history_transport(operations, runtime):
+        results = operations.generate(tmp_path, spec, {'cases': []}, 4, limit=4)
+    assert loaded == [pool.resolve()]
+    assert calls == [(tmp_path, {'cases': []}, 4, 4)]
+    assert results == [[{'id': 'b'}, {'id': 'c'}], [{'id': 'a'}, {'id': 'c'}]] * 2
+    assert operations.generate is generate
+    assert runtime.generator.open_session is original_factory
+
+
+def test_training_transport_restores_factory_after_failure(tmp_path, monkeypatch):
+    from src.iteration import pack_transport
+
+    pool, _, inputs, loaded, original_factory = fixture(tmp_path, monkeypatch)
+
+    def generate(directory, spec, snapshot, workers):
+        runtime.generator.open_session(pool)
+        raise ValueError('generation failed')
+
+    operations = SimpleNamespace(generate=generate)
+    with pytest.raises(ValueError, match='generation failed'):
+        with pack_transport.training_history_transport(operations, runtime):
+            operations.generate(tmp_path, {'inputs': inputs}, {}, 4)
+    assert loaded == [pool.resolve()]
+    assert operations.generate is generate
+    assert runtime.generator.open_session is original_factory
 
 
 @pytest.mark.parametrize('changed', ['pool', 'report'])

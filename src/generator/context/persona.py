@@ -5,11 +5,18 @@
 """
 from __future__ import annotations
 
+import math
+import re
 from pathlib import Path
 from typing import Any
 
 from src.infrastructure.config import ConfigError
 from src.infrastructure.config import resolve
+from .reply_source import instruction as source_instruction, prefix as source_prefix
+from .bot_history import POLICY as BOT_HISTORY_POLICY, project as project_bot_history
+from .identity import NamedIdentity, POLICY as NAMED_IDENTITY_POLICY, QUOTE_POLICY, _QUOTE, _RPA_QUOTE
+from .timeline import INSTRUCTION as MESSAGE_TIME_RULE, prefix as time_prefix
+from ..participation import INSTRUCTION as ONLINE_PARTICIPATION_RULE, GROUP_SYSTEM_POLICY, GROUP_CURRENT_LAST_POLICY, GROUP_KNOWLEDGE_POLICY, group_instruction, group_scenario
 
 # 场景文件选择映射：case 的 chat_type → 场景文件（无则不加叠加层）
 _SCENARIO_BY_CHAT_TYPE = {
@@ -17,21 +24,106 @@ _SCENARIO_BY_CHAT_TYPE = {
     "private": "friend.md",
 }
 CONTEXT_IDENTITY_POLICY = "explicit-self-v1"
+UNREAD_IDENTITY_POLICY = "group-speaker-v1"
+_FEEDBACK_CUE = re.compile(
+    r'怼人|怼我|说教|训我|(?:说话|语气|口气).{0,6}(?:冲|凶|呛)'
+    r'|(?:别|不要|少).{0,4}(?:怼|训|教育)'
+)
 
 
 class PersonaPromptBuilder:
     def __init__(self, settings: dict[str, Any], prompt_root: Path, *,
-                 context_identity: str | None = None):
+                 context_identity: str | None = None, self_name: str | None = None,
+                 unread_identity: str | None = None, group_participation: str | None = None,
+                 context_bot_history: str | None = None, context_quote: str | None = None,
+                 user_confirmed_aliases: list[dict[str, str]] | None = None,
+                 verified_wiki_corrections: list[dict[str, Any]] | None = None):
         """prompt_root：生成器版本目录（自包含 persona.md + scenarios/）。
         版本目录由 versions.py 保证存在——没有静默回退，调用方必须显式给出。"""
-        if context_identity not in (None, CONTEXT_IDENTITY_POLICY):
+        if context_identity not in (None, CONTEXT_IDENTITY_POLICY, NAMED_IDENTITY_POLICY):
             raise ConfigError(f"未知的 context_identity 策略: {context_identity!r}")
+        if self_name is not None and context_identity != NAMED_IDENTITY_POLICY:
+            raise ConfigError('self_name requires named-self-v1 context_identity')
+        if unread_identity not in (None, UNREAD_IDENTITY_POLICY):
+            raise ConfigError(f'未知的 unread_identity 策略: {unread_identity!r}')
+        if unread_identity is not None and context_identity != NAMED_IDENTITY_POLICY:
+            raise ConfigError('unread_identity requires named-self-v1 context_identity')
+        self.identity = NamedIdentity(self_name) if context_identity == NAMED_IDENTITY_POLICY else None
         self._context_identity = context_identity
+        self._unread_identity = unread_identity
+        if context_quote not in (None, QUOTE_POLICY):
+            raise ConfigError(f'未知的 context_quote 策略: {context_quote!r}')
+        if context_quote is not None and self.identity is None:
+            raise ConfigError('context_quote requires named-self-v1 context_identity')
+        self._context_quote = context_quote
+        if context_bot_history not in (None, BOT_HISTORY_POLICY):
+            raise ConfigError(f'未知的 context_bot_history 策略: {context_bot_history!r}')
+        self._context_bot_history = context_bot_history
+        self._confirmed_aliases = user_confirmed_aliases or []
+        fields = {'source_chat_id', 'alias', 'name', 'confirmed_at', 'source'}
+        if not isinstance(self._confirmed_aliases, list) or any(
+                not isinstance(row, dict) or set(row) != fields
+                or any(not isinstance(value, str) or not value.strip() for value in row.values())
+                for row in self._confirmed_aliases):
+            raise ConfigError('user_confirmed_aliases requires scoped names, date and confirmation source')
+        self._wiki_corrections = [] if verified_wiki_corrections is None else verified_wiki_corrections
+        text_fields = {'source_chat_id', 'topic', 'correction', 'source', 'verified_at'}
+        if not isinstance(self._wiki_corrections, list) or any(
+                not isinstance(row, dict) or set(row) != text_fields | {'known_at'}
+                or any(not isinstance(row[key], str) or not row[key].strip() for key in text_fields)
+                or type(row['known_at']) not in (int, float) or not math.isfinite(row['known_at'])
+                for row in self._wiki_corrections):
+            raise ConfigError('verified_wiki_corrections requires scope, topic, evidence time and source')
+        self._group_participation = group_instruction(group_participation)
+        self._group_policy = group_participation
+        self._group_system = group_participation in (GROUP_SYSTEM_POLICY, GROUP_CURRENT_LAST_POLICY,
+                                                    GROUP_KNOWLEDGE_POLICY)
+        self._group_current_last = group_participation in (GROUP_CURRENT_LAST_POLICY, GROUP_KNOWLEDGE_POLICY)
         self._persona_path = prompt_root / "persona.md"
         self._scenarios_dir = prompt_root / "scenarios"
         if not self._persona_path.exists():
             raise ConfigError(f"版本目录缺少人格文件: {self._persona_path}")
         self._persona = self._persona_path.read_text(encoding="utf-8")
+
+    def _confirmed_aliases_layer(self, case, context):
+        if not self._confirmed_aliases or case.get('chat_type') != 'group':
+            return ''
+        latest = context[-1] if context else {}
+        text = str(latest.get('sender', '')) + '\n' + str(case.get('unread') or latest.get('text', ''))
+        rows = [row for row in self._confirmed_aliases
+                if row['source_chat_id'] == case.get('source_chat_id')
+                and re.search(r'(?<![A-Za-z0-9])' + re.escape(row['alias'])
+                              + r'(?![A-Za-z0-9])', text, re.IGNORECASE)]
+        if not rows:
+            return ''
+        names = '\n'.join(f"{row['alias']}＝{row['name']}（确认日期：{row['confirmed_at']}；"
+                          f"来源：{row['source']}）" for row in rows)
+        return ('\n<user_confirmed_aliases>\n以下是用户明确确认的称呼纠正；'
+                '旧知识中的称呼对应如有冲突，以此为准。仅用于理解指代，'
+                '不改变消息的本人/他人标记，不据此推断账号、经历或追加评价。\n'
+                + names + '\n</user_confirmed_aliases>')
+
+    def _wiki_corrections_layer(self, case, context):
+        if not self._wiki_corrections or case.get('chat_type') != 'group' or not context:
+            return ''
+        latest = context[-1]
+        stamp = latest.get('timestamp')
+        if type(stamp) not in (int, float) or not math.isfinite(stamp):
+            return ''
+        if case.get('unread') and case['unread'] != latest.get('text'):
+            return ''
+        text = str(latest.get('sender', '')) + '\n' + str(case.get('unread') or latest.get('text', ''))
+        rows = [row for row in self._wiki_corrections
+                if row['source_chat_id'] == case.get('source_chat_id') and row['known_at'] <= stamp
+                and row['topic'] in text]
+        if not rows:
+            return ''
+        facts = '\n'.join(f"{row['correction']}（来源：{row['source']}；"
+                          f"回源核实日期：{row['verified_at']}）" for row in rows)
+        return ('\n<verified_wiki_corrections>\n以下为人工回源核实的 Wiki 纠正，'
+                '来源信息在当前话头之前已出现；如旧知识冲突，以纠正为准。'
+                '仅用于理解话题和事实归属，不作为风格示例，不要求在回复中复述或点评。\n'
+                + facts + '\n</verified_wiki_corrections>')
 
     def _history_line(self, message: dict[str, Any]) -> str:
         sender = str(message.get("sender", "?"))
@@ -41,7 +133,47 @@ class PersonaPromptBuilder:
             flag = message.get("is_self")
             role = "本人" if flag is True else "其他人" if flag is False else "身份未标明"
             sender = f"[{role}] {sender}"
-        return f"{sender}: {message.get('text', '')}"
+        return source_prefix(message) + f"{sender}: {message.get('text', '')}"
+
+    def _feedback_layer(self, case: dict[str, Any]) -> str:
+        context = case.get('context', [])
+        if (case.get('chat_type') != 'group' or len(context) < 2
+                or context[-1].get('is_self') is not False
+                or context[-2].get('is_self') is not True):
+            return ''
+        text = str(context[-1].get('text', ''))
+        if case.get('unread') and case['unread'] != text:
+            return ''
+        text = _QUOTE.sub('', text)
+        if self._context_quote == QUOTE_POLICY:
+            text = _RPA_QUOTE.sub('', text)
+        if not _FEEDBACK_CUE.search(text):
+            return ''
+        path = self._scenarios_dir / 'group_feedback.md'
+        if not path.is_file():
+            return ''
+        return '\n' + path.read_text(encoding='utf-8')
+
+    def _bot_followup_layer(self, case: dict[str, Any]) -> str:
+        path = self._scenarios_dir / 'group_bot_followup.md'
+        context = case.get('context', [])
+        if (case.get('chat_type') != 'group' or not path.is_file() or not context
+                or context[-1].get('is_self') is not False):
+            return ''
+        text = str(context[-1].get('text', ''))
+        if case.get('unread') and case['unread'] != text:
+            return ''
+        for pattern in (_QUOTE, _RPA_QUOTE):
+            for quote in pattern.finditer(text):
+                content = quote.group(2).strip()
+                if not content:
+                    continue
+                sources = [message for message in context[:-1]
+                           if str(message.get('text', '')).strip() == content]
+                if sources and all(message.get('is_self') is True and source_prefix(message)
+                                   for message in sources):
+                    return '\n' + path.read_text(encoding='utf-8')
+        return ''
 
     def scenario_layer(self, case: dict[str, Any]) -> str:
         name = case.get("scenario") or _SCENARIO_BY_CHAT_TYPE.get(
@@ -51,7 +183,12 @@ class PersonaPromptBuilder:
             return ""
         path: Path = self._scenarios_dir / name
         if path.exists():
-            return f"\n<scenario_rules>\n{path.read_text(encoding='utf-8')}\n</scenario_rules>\n"
+            feedback = (self._feedback_layer(case) + self._bot_followup_layer(case)
+                        if name == 'group_chat.md' else '')
+            text = path.read_text(encoding='utf-8')
+            if name == 'group_chat.md' and case.get('chat_type') == 'group':
+                text = group_scenario(text, self._group_policy)
+            return f"\n<scenario_rules>\n{text}{feedback}\n</scenario_rules>\n"
         return ""
 
     def build_messages(
@@ -61,16 +198,39 @@ class PersonaPromptBuilder:
         forced_reply: bool,
         *,
         source_context=None,
+        online_time=False,
     ) -> list[dict[str, str]]:
-        history = "\n".join(self._history_line(m) for m in case.get("context", []))
+        if self._context_bot_history is not None and source_context is not None:
+            raise ConfigError('context_bot_history cannot override source_context')
+        context = project_bot_history(case.get('context', []), case.get('unread'),
+                                      case.get('chat_type'), self._context_bot_history)
+        history = "\n".join((time_prefix(m) if online_time else '') + self._history_line(m)
+                            for m in context)
         identity_rule = (
             "<speaker_identity>历史消息的[本人]表示你要代为回复的人，[其他人]表示聊天对象；"
             "[身份未标明]表示缺少身份标记，不要根据姓名猜测。只以本人的身份接话。</speaker_identity>\n"
             if self._context_identity == CONTEXT_IDENTITY_POLICY else ""
         )
         unread = case.get("unread") or ""
-        if not unread and case.get("context"):
-            unread = str(case["context"][-1].get("text", ""))
+        if not unread and context:
+            unread = str(context[-1].get("text", ""))
+        if self.identity is not None:
+            quote_policy = self._context_quote if case.get('chat_type') == 'group' else None
+            history = '\n'.join((time_prefix(m) if online_time else '') + self.identity.line(
+                                m, context[:i], quote_policy=quote_policy)
+                                for i, m in enumerate(context))
+            identity_rule = self.identity.rule()
+            # Only the exact repeated source message has a known outer speaker.
+            # A separate unread payload must not inherit the last sender's role.
+            if (self._unread_identity == UNREAD_IDENTITY_POLICY
+                    and case.get('chat_type') == 'group' and context
+                    and unread == str(context[-1].get('text', ''))):
+                unread = self.identity.line(context[-1], context[:-1], quote_policy=quote_policy)
+            else:
+                unread = self.identity.text(unread, context[:-1], quote_policy=quote_policy)
+        if online_time and case.get('context') and (
+                not case.get('unread') or case['unread'] == str(case['context'][-1].get('text', ''))):
+            unread = time_prefix(case['context'][-1]) + unread
         if source_context is not None:
             history = source_context.history
             identity_rule = source_context.identity_rule
@@ -78,17 +238,31 @@ class PersonaPromptBuilder:
         force_rule = (
             "\n<force_reply>评测模式：本题必须给出回复，不得输出空 replies。</force_reply>"
             if forced_reply
-            else ""
+            else (self._group_participation if case.get("chat_type") == "group"
+                  else ONLINE_PARTICIPATION_RULE)
         )
-        user = (
-            f"{identity_rule}<history>\n{history}\n</history>\n"
+        system = self._persona + ('\n' + identity_rule if self.identity else '')
+        system += self._confirmed_aliases_layer(case, context)
+        system += self._wiki_corrections_layer(case, context)
+        if self._group_system and case.get('chat_type') == 'group' and not forced_reply:
+            system += force_rule
+            force_rule = ''
+        conversation = (
+            f"<history>\n{history}\n</history>\n"
             f"<unread>\n{unread}\n</unread>\n"
+        )
+        references = (
             f"{self.scenario_layer(case)}"
             f"<style_examples>\n{style_block}\n</style_examples>\n"
+        )
+        current_last = self._group_current_last and case.get('chat_type') == 'group' and not forced_reply
+        user = (
+            f"{identity_rule}" + source_instruction(case.get("context", [])) + (MESSAGE_TIME_RULE + '\n' if online_time else '') +
+            (references + conversation if current_last else conversation + references) +
             f"{force_rule}\n"
             "按 system 中的 output_schema 只输出一个合法 JSON 对象。"
         )
         return [
-            {"role": "system", "content": self._persona},
+            {"role": "system", "content": system},
             {"role": "user", "content": user},
         ]

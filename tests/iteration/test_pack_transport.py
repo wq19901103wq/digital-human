@@ -13,11 +13,282 @@ from test_fewshot_selection import generator
 from test_leakage_guards import env as env
 
 
+def test_blind_order_transport_reuses_archive_draw_and_preserves_existing(tmp_path, monkeypatch):
+    from src import infrastructure
+    from src.infrastructure import cache
+
+    snapshot = tmp_path / 'snapshot'
+    archive_path = snapshot / 'src/infrastructure/cache.py'
+    archive_path.parent.mkdir(parents=True)
+    archive_path.write_bytes(Path(cache.__file__).read_bytes())
+    archived = pack_transport.load_external_module('_test_archived_blind_cache', archive_path)
+    def legacy_input(identity):
+        return {**identity, 'case': {k: v for k, v in identity['case'].items()
+                                    if k != 'generation_trace_ref'}}
+    archived.blind_input = legacy_input
+    original_alias = archived.Store.save_blind_alias
+    monkeypatch.setattr(infrastructure, 'cache', archived)
+    directory = tmp_path / 'experiment'
+    directory.mkdir()
+    (directory / 'spec.json').write_text(json.dumps({'kind': 'judge_eval'}))
+    store = archived.Store(tmp_path / 'cache')
+    context = dict(dataset='development', experiment_id='gen', case_id='case',
+                   round=0, sample_epoch='shared-v1', epoch='1')
+    source = dict(case={'case_id': 'case', 'human_reply': ['human']},
+                  candidate_replies=['ai'], client={'model': 'same'})
+    target = {**source, 'case': {**source['case'], 'ai_replies': ['ai'],
+                                'generation_trace_ref': 'reused'}}
+    source_key = archived.memo_key('blind_order', source, context)
+    target_key = archived.memo_key('blind_order', target, context)
+    store.remember(source_key, 'blind_order', source, context, lambda: False)
+    # A different case already received its own draw before the repair.
+    assigned = {**target, 'case': {**target['case'], 'case_id': 'assigned'}}
+    assigned_context = {**context, 'case_id': 'assigned'}
+    assigned_key = archived.memo_key('blind_order', assigned, assigned_context)
+    store.remember(assigned_key, 'blind_order', assigned, assigned_context, lambda: True)
+    def no_draw():
+        pytest.fail('must reuse an existing draw')
+    with pack_transport.blind_order_transport(snapshot, directory):
+        assert archived.memo_key('blind_order', target, context) == target_key
+        assert store.remember(target_key, 'blind_order', target, context, no_draw) is False
+        assert store.remember(assigned_key, 'blind_order', assigned, assigned_context, no_draw) is True
+    assert archived.blind_input is legacy_input
+    assert archived.Store.save_blind_alias is original_alias
+    assert store.get(target_key)['origin']['cache_reuse']['source_key'] == source_key
+    receipt, = (directory / 'blind_order_transports').glob('*.json')
+    assert json.loads(receipt.read_text())['assigned_draws'] == 'preserved'
+
+
+def test_blind_order_transport_rejects_cache_outside_archive(tmp_path):
+    directory = tmp_path / 'experiment'
+    directory.mkdir()
+    (directory / 'spec.json').write_text(json.dumps({'kind': 'judge_eval'}))
+    with pytest.raises(ConfigError, match='authenticated archive cache'):
+        with pack_transport.blind_order_transport(tmp_path / 'snapshot', directory):
+            pytest.fail('must reject live imports')
+
+
+def test_prepared_render_transport_shares_pool_bodies_and_restores():
+    from src.generator.fewshot.prepare import _freeze_value
+
+    class Pool:
+        def __init__(self):
+            self.rows = _freeze_value([dict(id='same', context=['a']),
+                                       dict(id='same', context=['b'])])
+            self.history_sources = SimpleNamespace(validate=lambda *a, **k: pytest.fail('revalidation'))
+            self.render_path = None
+            self._render_rows_by_id = {}
+
+        def _freeze(self):
+            self.frozen = True
+
+        def check(self):
+            pass
+
+    class Session:
+        def __init__(self, pool):
+            self.pool = pool
+
+        def render_selected(self, rows, max_chars=2500):
+            pytest.fail('old render')
+
+        def render(self, rows, max_chars=2500):
+            return rows
+
+    package = SimpleNamespace(PreparedPool=Pool, RecallSession=Session)
+    old_freeze, old_render = Pool._freeze, Session.render_selected
+    with pack_transport.prepared_render_transport(package):
+        pool = Pool()
+        pool._freeze()
+        assert pool.frozen
+        rows = [dict(id='same', context=['b'])]
+        first, second = Session(pool), Session(pool)
+        assert first.render_selected(rows) == second.render_selected(rows) == rows
+        assert pool._render_examples.stats['hits'] == 2
+    assert Pool._freeze is old_freeze and Session.render_selected is old_render
+
+
+@pytest.mark.parametrize('failed', [False, True])
+def test_archived_material_asset_transport_reuses_active_validator_and_restores(failed):
+    adapter = pack_transport.load_external_module('_test_material_asset_transport',
+        Path(pack_transport.__file__).with_name('materials') / 'asset_reuse.py')
+    calls = []
+
+    def archived_receipt_validator(data_ref, directories, role='development'):
+        calls.append((data_ref, tuple(directories), role))
+        if failed and 'invalid' in directories:
+            raise ConfigError('invalid provenance')
+        return dict(promotion_eligible=True, reason='archived validation',
+                    assets=[dict(asset=directory, verified=True) for directory in directories])
+
+    validation = SimpleNamespace(require_materials=archived_receipt_validator)
+    if failed:
+        with pytest.raises(ConfigError, match='invalid provenance'):
+            with adapter.verified_assets(validation):
+                validation.require_materials('data', ['judge', 'invalid'], 'fixed')
+    else:
+        with adapter.verified_assets(validation):
+            result = validation.require_materials('data', iter(['judge', 'gen', 'judge']), 'fixed')
+            assert result == dict(promotion_eligible=True, reason='archived validation',
+                                  assets=[dict(asset=asset, verified=True)
+                                          for asset in ['judge', 'gen', 'judge']])
+        assert calls == [('data', (asset,), 'fixed') for asset in ['judge', 'gen', 'judge']]
+    assert validation.require_materials is archived_receipt_validator
+
+
+@pytest.mark.parametrize('failed', [False, True])
+def test_archived_settings_seal_transport_uses_live_helper_and_restores(monkeypatch, failed):
+    adapter = pack_transport.load_external_module('_test_material_settings_transport',
+        Path(pack_transport.__file__).with_name('materials') / 'asset_reuse.py')
+    original_record = lambda seal: {'files': {'snapshot': (1, 2)}}
+    archived = SimpleNamespace(require_materials=lambda *args: {}, seal_record=original_record)
+    calls = []
+
+    def normalize(seal, record):
+        calls.append((seal, record))
+        if failed:
+            raise ConfigError('settings changed')
+        return {'files': {'source': (3, 4)}}
+
+    monkeypatch.setattr(adapter, 'settings_seal_record', normalize)
+    if failed:
+        with pytest.raises(ConfigError, match='settings changed'):
+            with adapter.verified_assets(archived):
+                archived.seal_record('seal')
+    else:
+        with adapter.verified_assets(archived):
+            assert archived.seal_record('seal') == {'files': {'source': (3, 4)}}
+    assert calls == [('seal', {'files': {'snapshot': (1, 2)}})]
+    assert archived.seal_record is original_record
+
+
 @pytest.mark.parametrize('seconds', [0, -1, float('nan'), float('inf')])
 def test_invalid_time_slice_is_rejected(seconds):
     with pytest.raises(ValueError, match='time slice'):
         with pack_transport.case_time_slice(seconds):
             pytest.fail('invalid time slice was accepted')
+
+
+def test_preflight_order_covers_strata_and_long_context_without_removing_cases():
+    pending = [(index, {'chat_type': 'group' if index < 40 else 'private',
+                       'context': ['message'] * (index + 1)}) for index in range(56)]
+    ordered = pack_transport.preflight_case_order(pending, 24)
+    selected = ordered[:24]
+    assert sum(item[1]['chat_type'] == 'group' for item in selected) == 18
+    assert sum(item[1]['chat_type'] == 'private' for item in selected) == 6
+    assert {38, 39, 54, 55} <= {item[0] for item in selected}
+    assert sorted(ordered) == pending
+    assert len({item[0] for item in ordered}) == len(pending)
+
+
+@pytest.mark.parametrize('count', [0, 3, 4.5, True])
+def test_invalid_preflight_count_is_rejected(count):
+    with pytest.raises(ValueError, match='preflight cases'):
+        with pack_transport.case_time_slice(60, preflight_cases=count):
+            pytest.fail('invalid preflight count was accepted')
+
+
+def test_preflight_requires_a_time_slice():
+    with pytest.raises(ValueError, match='time slice'):
+        with pack_transport.case_time_slice(None, preflight_cases=24):
+            pytest.fail('unbounded preflight was accepted')
+
+
+@pytest.mark.parametrize('workers', [1, 4])
+def test_preflight_drains_24_results_and_does_not_finish(monkeypatch, workers):
+    from src.iteration import control, experiment, runner, transport_profile
+    pending = [(index, {'chat_type': 'group' if index < 40 else 'private',
+                       'context': ['message'] * (index + 1)}) for index in range(56)]
+    profile = transport_profile.TransportProfile(Path('unused-profile.json'), {})
+    saved = []
+    monkeypatch.setattr(experiment, 'finish', lambda *args: pytest.fail('partial preflight must not finish'))
+    with pytest.raises(control.StopRequested, match='time_slice_complete'):
+        with pack_transport.case_time_slice(600, profile=profile, preflight_cases=24):
+            saved.extend(runner.completed_map(lambda item: {'status': 'ok', 'index': item[0]}, pending, workers))
+        experiment.finish(None)
+    assert sorted(row['index'] for row in saved) == sorted(item[0] for item in pack_transport.preflight_case_order(pending, 24)[:24])
+    assert profile.slices[0]['success'] == 24
+    assert profile.slices[0]['preflight_cases'] == 24
+    assert profile.slices[0]['drain_requested']
+
+
+@pytest.mark.parametrize('kind', ['pack', 'training', 'promotion', 'features'])
+def test_preflight_launch_rejects_non_experiments_before_runtime_validation(monkeypatch, kind):
+    monkeypatch.setattr(runtime, 'verify', lambda *args: pytest.fail('invalid operation must be rejected first'))
+    with pytest.raises(ValueError, match='experiment'):
+        pack_transport.launch(Path('unused'), instance='test', job='test', workers=4, seconds=360,
+                              kind=kind, time_slice_seconds=600, preflight_cases=24)
+
+
+@pytest.mark.parametrize('driver_passes_preflight', [False, True])
+@pytest.mark.parametrize('selection', ['preflight', 'retry', 'retain'])
+def test_modern_dispatch_enforces_preflight_on_authenticated_archived_driver(tmp_path, monkeypatch,
+                                                                           driver_passes_preflight,
+                                                                           selection):
+    import sys
+    from contextlib import nullcontext
+    from src.config import sha256_file
+    from src.iteration.storage import write_once_json
+    from src.iteration import control, runner, transport_profile
+    monkeypatch.setitem(sys.modules, 'src.infrastructure.config', None)
+    monkeypatch.setitem(sys.modules, 'src.infrastructure.storage', None)
+    snapshot = tmp_path / 'snapshot'
+    driver_path = snapshot / 'src/iteration/pack_transport.py'
+    driver_path.parent.mkdir(parents=True)
+    driver_path.write_text('archived = True\n')
+    directory = tmp_path / 'experiment'
+    write_once_json(directory / 'spec.json', {'kind': 'judge_eval'})
+    pending = [(index, {'case_id': str(index), 'chat_type': 'group' if index < 40 else 'private',
+                       'context': ['message'] * (index + 1)}) for index in range(56)]
+    monkeypatch.setattr(runner, '_final_records', lambda path: ({
+        '3': {'status': 'failed'}, '7': {'status': 'failed'}, '11': {'status': 'ok'}}, 0))
+    saved = []
+    profile = transport_profile.TransportProfile(Path('unused-profile.json'), {})
+    original = lambda seconds, **kwargs: nullcontext()
+    driver = SimpleNamespace(__file__=str(driver_path), case_time_slice=original)
+
+    def run(args, snapshot, directory):
+        options = {'profile': profile}
+        if driver_passes_preflight:
+            options['preflight_cases'] = args.preflight_cases
+        with driver.case_time_slice(args.time_slice_seconds, **options):
+            saved.extend(runner.completed_map(lambda item: {'status': 'ok', 'index': item[0]}, pending, args.workers))
+        if selection != 'retain':
+            pytest.fail('partial archived run must not finish')
+
+    driver._run_modern = run
+    input_transports = []
+    monkeypatch.setattr(pack_transport, 'load_external_module', lambda *args: driver)
+    monkeypatch.setattr(pack_transport, 'install_judge_transport', lambda *args: None)
+    monkeypatch.setattr(pack_transport, 'install_modern_judge_input_transport',
+                        lambda *args: input_transports.append(args))
+    monkeypatch.setattr(pack_transport, 'needs_history_memory', lambda *args: False)
+    monkeypatch.setattr(pack_transport, 'blind_order_transport', lambda *args: nullcontext())
+    monkeypatch.delenv('DH_LLM_DIRECT_HOSTS', raising=False)
+    args = SimpleNamespace(kind='experiment', timeout_seconds=360, time_slice_seconds=600,
+                           preflight_cases=24 if selection == 'preflight' else None, workers=4,
+                           retry_failed_only=selection == 'retry', retain_failed=selection == 'retain')
+    if selection == 'retain':
+        pack_transport.dispatch_worker(args, snapshot, directory, 'fewshot')
+    else:
+        with pytest.raises(control.StopRequested, match='time_slice_complete'):
+            pack_transport.dispatch_worker(args, snapshot, directory, 'fewshot')
+    assert len(saved) == {'retry': 2, 'preflight': 24, 'retain': 54}[selection]
+    if selection == 'retry':
+        assert {record['index'] for record in saved} == {3, 7}
+    if selection == 'retain':
+        assert {record['index'] for record in saved} == set(range(56)) - {3, 7}
+    assert input_transports == [(snapshot, directory, driver)]
+    assert profile.slices[0]['preflight_cases'] == args.preflight_cases
+    assert driver.case_time_slice is original
+    receipt_directory = {'retry': 'failed_retry_transports', 'retain': 'retained_failure_transports',
+                         'preflight': 'preflight_transports'}[selection]
+    receipt = json.loads(next((directory / receipt_directory).glob('*.json')).read_text())
+    assert receipt['preflight_cases'] == args.preflight_cases
+    assert receipt['selection_policy'] == {'retry': 'latest_failed_records_only_v1',
+        'retain': 'retain_latest_failed_records_v1', 'preflight': 'chat_strata_long_context_spread_v1'}[selection]
+    assert receipt['runtime_ref'] == snapshot.name
+    assert receipt['archive_driver_sha256'] == sha256_file(driver_path)
 
 
 @pytest.mark.parametrize('workers', [1, 4])
@@ -81,6 +352,63 @@ def test_time_slice_profile_counts_only_persisted_results(monkeypatch):
     assert profile.slices[0]['failed'] == 1
     assert profile.slices[0]['workers'] == 1
     assert profile.slices[0]['elapsed_seconds'] >= 0
+
+
+@pytest.mark.parametrize('options', [
+    {'seconds': None},
+    {'seconds': 60, 'preflight_cases': 24},
+    {'seconds': 60, 'unattempted_results': Path('cases.jsonl')},
+])
+def test_failed_retry_requires_an_exclusive_time_slice(options):
+    with pytest.raises(ValueError, match='failed-only retries'):
+        with pack_transport.case_time_slice(**options, retry_failed_results=Path('cases.jsonl')):
+            pytest.fail('invalid failed-only retry was accepted')
+
+
+@pytest.mark.parametrize('options', [
+    {'seconds': None},
+    {'seconds': 60, 'preflight_cases': 24},
+    {'seconds': 60, 'unattempted_results': Path('cases.jsonl')},
+    {'seconds': 60, 'retry_failed_results': Path('cases.jsonl')},
+])
+def test_retained_failures_require_an_exclusive_time_slice(options):
+    with pytest.raises(ValueError, match='exclusive experiment time slice'):
+        with pack_transport.case_time_slice(**options, retained_failed_results=Path('cases.jsonl')):
+            pytest.fail('invalid retained failure selection was accepted')
+
+
+@pytest.mark.parametrize('missing', [False, True])
+def test_retained_failures_allow_natural_completion_without_rewriting_records(monkeypatch, missing):
+    from src.iteration import runner, transport_profile
+    records = {'failed': {'status': 'failed', 'reason': 'saved failure'}}
+    monkeypatch.setattr(runner, '_final_records', lambda path: (records, 0))
+    original = runner.completed_map
+    pending = [(3, {'case_id': 'failed'})]
+    if missing:
+        pending.append((7, {'case_id': 'fresh'}))
+    profile = transport_profile.TransportProfile(Path('unused-profile.json'), {})
+    with pack_transport.case_time_slice(60, profile=profile, retained_failed_results=Path('cases.jsonl')):
+        saved = list(runner.completed_map(lambda item: item, pending, 4))
+    assert saved == pending[1:]
+    assert records == {'failed': {'status': 'failed', 'reason': 'saved failure'}}
+    assert not profile.slices[0]['drain_requested']
+    assert runner.completed_map is original
+
+
+@pytest.mark.parametrize('failed_status', ['failed', 'ok'])
+def test_failed_retry_keeps_untouched_cases_pending_and_restores_dispatch(monkeypatch, failed_status):
+    from src.iteration import control, runner
+    records = {'retry': {'status': failed_status}, 'complete': {'status': 'ok'}}
+    monkeypatch.setattr(runner, '_final_records', lambda path: (records, 0))
+    original = runner.completed_map
+    pending = [(3, {'case_id': 'retry'}), (7, {'case_id': 'fresh'}), (9, {'case_id': 'complete'})]
+    saved = []
+    with pytest.raises(control.StopRequested, match='time_slice_complete'):
+        with pack_transport.case_time_slice(60, retry_failed_results=Path('cases.jsonl')):
+            saved.extend(runner.completed_map(lambda item: item, pending, 4))
+    assert saved == (pending[:1] if failed_status == 'failed' else [])
+    assert records == {'retry': {'status': failed_status}, 'complete': {'status': 'ok'}}
+    assert runner.completed_map is original
 
 
 def test_time_slice_unattempted_first_retains_every_pending_case_and_original_index(monkeypatch):
@@ -241,6 +569,16 @@ def test_history_jobs_keep_archive_capacity_limit(env, kind, spec_kind):
     assert pack_transport.needs_history_memory(directory, kind)
 
 
+@pytest.mark.parametrize('training_kind', [
+    'wiki_search_supplement_gbdt_v1', 'wiki_conflict_supplement_gbdt_v1',
+    'citation_supplement_gbdt_v1', 'history_gbdt_training', 'unknown'])
+def test_training_with_new_replies_keeps_archive_capacity_limit(env, training_kind):
+    from src.infrastructure.storage import write_json
+    directory = env.root / 'job'
+    write_json(directory / 'proposal.json', {'kind': training_kind})
+    assert pack_transport.needs_history_memory(directory, 'training')
+
+
 def test_history_memory_lane_releases_on_error_and_serializes_work(env):
     from concurrent.futures import ThreadPoolExecutor
     from threading import Event
@@ -327,7 +665,7 @@ def test_waiting_history_job_can_be_cancelled(env, monkeypatch):
     monkeypatch.setenv('DH_HISTORY_MEMORY_LANES', '1')
     output = env.root / 'cancelled'
     checked = Event()
-    def stop():
+    def stop(*args):
         checked.set()
         raise control.StopRequested('cancelled')
     def waiting():
@@ -399,6 +737,33 @@ def test_history_cache_shares_equal_results_across_distinct_inputs(monkeypatch, 
     assert all(reference() is None for reference in references)
 
 
+def test_history_cache_canonicalizes_nested_calls_without_changing_flags(monkeypatch):
+    from functools import wraps
+    from _reference_few_shot import few_shot as rank
+    original = rank._situation_tags
+    calls = []
+    @wraps(original)
+    def tags(*args, **kwargs):
+        calls.append((args, kwargs))
+        return original(*args, **kwargs)
+    monkeypatch.setattr(rank, '_situation_tags', tags)
+    text = '你说什么？'
+    expected = rank._situation_profile(text)
+    calls.clear()
+    with pack_transport.history_feature_cache(rank):
+        found = rank._situation_tags(text, enable_clarification=True)
+        found.add('mutation')
+        assert rank._situation_profile(text) == expected
+        assert len(calls) == 1
+        assert 'mutation' not in rank._situation_tags(text, '', True)
+        with pack_transport.history_feature_cache(rank):
+            assert rank._situation_tags(text, '', True) == original(text)
+        assert len(calls) == 1
+        for options in [dict(enable_clarification=False), dict(interaction_context='handling_praise')]:
+            assert rank._situation_tags(text, **options) == original(text, **options)
+        assert len(calls) == 3
+
+
 def test_history_cache_preserves_dictionary_order_when_sharing_results(monkeypatch):
     def analyze(text):
         pairs = [('first', 'same'), ('second', 'same')]
@@ -449,6 +814,7 @@ def test_main_records_and_scopes_disk_storage(env, tmp_path, monkeypatch, kind, 
     originals = (history_sources.HistorySources.__init__, few_shot.PersonaFewShotRetriever._load,
                  few_shot.PersonaFewShotRetriever.retrieve)
     original_materials = learning_guard.require_materials
+    monkeypatch.setattr(learning_guard, '__file__', str(tmp_path / 'src/iteration/learning_guard.py'))
     monkeypatch.setattr(pack_transport, 'live_disk_history', lambda: disk_history)
     monkeypatch.setattr(pack_transport, 'live_material_reuse', lambda: material_reuse)
     monkeypatch.setattr(jobs, 'directory', lambda job: directory)
@@ -470,7 +836,7 @@ def test_main_records_and_scopes_disk_storage(env, tmp_path, monkeypatch, kind, 
         assert (history_sources.HistorySources.__init__ is not originals[0]) == required
         assert (few_shot.PersonaFewShotRetriever._load is not originals[1]) == required
         assert (few_shot.PersonaFewShotRetriever.retrieve is not originals[2]) == required
-        assert (learning_guard.require_materials is not original_materials) == (kind not in {'features', 'promotion'})
+        assert (learning_guard.require_materials is not original_materials) == (kind != 'features')
         executed.append(kind)
 
     monkeypatch.setattr(pack_transport.runpy, 'run_path', run)
@@ -499,7 +865,7 @@ def test_main_records_and_scopes_disk_storage(env, tmp_path, monkeypatch, kind, 
     assert receipt['history_source_record_capacity_per_worker'] == (1 if reuse else None)
     assert receipt['history_source_sqlite_cache_kib_per_worker'] == (256 if reuse else None)
     assert receipt['history_source_reads_sha256'] == (sha256_file(Path(disk_source_reads.__file__)) if reuse else None)
-    material_required = kind not in {'features', 'promotion'}
+    material_required = kind != 'features'
     assert receipt['material_validation_reuse'] == (material_reuse.MODE if material_required else 'not_required')
     assert receipt['material_validation_reuse_sha256'] == (sha256_file(Path(material_reuse.__file__)) if material_required else None)
 
@@ -785,6 +1151,77 @@ def test_feature_validation_preserves_other_extractors(monkeypatch, legacy):
     assert supplemental.extract_one is extract
 
 
+@pytest.mark.parametrize('kind', ['context', 'reply'])
+@pytest.mark.parametrize('invalid', ['not-json', '{}'])
+def test_categorical_feature_validation_uses_existing_format_retry(tmp_path, kind, invalid):
+    from src.generator.fewshot import extraction, supplemental
+    from tests.judge.test_codex_transport import retry_client
+    valid = json.dumps(dict.fromkeys(extraction.schema.DEFINITIONS[kind], 'unknown'))
+    responses = iter([invalid, valid])
+    calls = []
+    _, client = retry_client(tmp_path,
+        lambda prompt, schema: calls.append((prompt, schema)) or next(responses))
+    client.cache_identity = lambda: {'model': 'synthetic'}
+    key, request = extraction.task(kind, {}, client.cache_identity())
+    original = supplemental.extract_one
+    with concern_cache_scope(tmp_path), pack_transport.feature_response_cache_validation():
+        assert supplemental.extract_one(tmp_path / 'features', key, request, client) == json.loads(valid)
+        assert supplemental.extract_one(tmp_path / 'features', key, request, client) == json.loads(valid)
+    assert calls == [(request['prompt'], request['schema'])] * 2
+    assert supplemental.extract_one is original
+
+
+@pytest.mark.parametrize('kind', ['context', 'reply'])
+def test_categorical_feature_validation_rejects_old_invalid_response_cache(tmp_path, kind):
+    from src.generator.fewshot import extraction, supplemental
+    from tests.judge.test_codex_transport import retry_client
+    valid = json.dumps(dict.fromkeys(extraction.schema.DEFINITIONS[kind], 'unknown'))
+    responses = iter(['not-json', valid])
+    calls = []
+    _, client = retry_client(tmp_path,
+        lambda prompt, schema: calls.append((prompt, schema)) or next(responses))
+    client.cache_identity = lambda: {'model': 'synthetic'}
+    key, request = extraction.task(kind, {}, client.cache_identity())
+    with concern_cache_scope(tmp_path):
+        assert client.run(request['prompt'], request['schema']) == 'not-json'
+        with pack_transport.feature_response_cache_validation():
+            assert supplemental.extract_one(tmp_path / 'features', key, request, client) == json.loads(valid)
+    assert len(calls) == 2
+
+
+@pytest.mark.parametrize('invalid', ['not-json', '{}'])
+def test_categorical_feature_validation_does_not_stack_format_retries(tmp_path, invalid):
+    from src.generator.fewshot import extraction, supplemental
+    from tests.judge.test_codex_transport import retry_client
+    calls = []
+    _, client = retry_client(tmp_path,
+        lambda prompt, schema: calls.append((prompt, schema)) or invalid)
+    client.cache_identity = lambda: {'model': 'synthetic'}
+    key, request = extraction.task('context', {}, client.cache_identity())
+    with concern_cache_scope(tmp_path), pack_transport.feature_response_cache_validation():
+        with pytest.raises(ValueError):
+            supplemental.extract_one(tmp_path / 'features', key, request, client)
+    assert len(calls) == 2
+    assert extraction.cached(tmp_path / 'features', key, request) is None
+
+
+@pytest.mark.parametrize('tampered', [False, True])
+def test_categorical_feature_validation_preserves_binding_errors(tmp_path, tampered):
+    from src.generator.fewshot import extraction, supplemental
+    client = CachedFeatureClient([])
+    key, request = extraction.task('context', {}, client.cache_identity())
+    if tampered:
+        directory = tmp_path / 'features'
+        directory.mkdir()
+        (directory / (key + '.json')).write_text(json.dumps({'key': key, 'payload_sha256': 'changed'}))
+    else:
+        request['client'] = {'model': 'different'}
+    with pack_transport.feature_response_cache_validation():
+        with pytest.raises(ConfigError, match='cache binding changed|client differs'):
+            supplemental.extract_one(tmp_path / 'features', key, request, client)
+    assert client.calls == 0
+
+
 def test_legacy_feature_validation_rejects_bad_responses_without_adding_hooks(tmp_path, monkeypatch):
     from src.infrastructure import cache
     from src.generator.fewshot import supplemental
@@ -840,6 +1277,8 @@ def test_frozen_launch_keeps_checkpoint_and_rejects_tampering(env, tmp_path, mon
     calls = []
     monkeypatch.setattr(pack_transport.subprocess, 'call', lambda argv, **kw: calls.append((argv, kw)) or 0)
     options = {'feature_output': tmp_path / 'features'} if kind == 'features' else {}
+    if kind == 'experiment':
+        options.update(time_slice_seconds=600, preflight_cases=24)
     assert pack_transport.launch(directory, instance=env.root.name, job=directory.name,
                                  workers=4, seconds=180, kind=kind, **options) == 0
     argv, kw = calls[0]
@@ -847,6 +1286,9 @@ def test_frozen_launch_keeps_checkpoint_and_rejects_tampering(env, tmp_path, mon
     assert argv[argv.index('--snapshot') + 1] == str(snapshot)
     if kind == 'features':
         assert argv[argv.index('--feature-output') + 1] == str(tmp_path / 'features')
+    if kind == 'experiment':
+        assert argv[argv.index('--time-slice-seconds') + 1] == '600.0'
+        assert argv[argv.index('--preflight-cases') + 1] == '24'
     assert kw['env']['DH_SETTINGS_FILE'] == str(snapshot / 'settings.snapshot.yaml')
     assert kw['env']['DH_ENV_FILE'] == str(expected_env)
     assert all(p.read_bytes() == value for p, value in before.items())

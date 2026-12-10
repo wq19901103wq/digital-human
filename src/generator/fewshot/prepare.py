@@ -4,15 +4,10 @@
 逐题路径（session/rank/引擎）只读消费本模块产物，不做全量加载、内容哈希
 或索引构建。
 
-语义与旧 src/generator/few_shot.py::PersonaFewShotRetriever 的
-``__init__ + is_approved + _load + _load_render_rows`` 合计等价，验证失败的
-fail-closed 语义原样保留。与旧实现的差异（设计 §4 生命周期措辞）：
 普通池只在 open_session/PreparedPool.load 边界准备一次，池文件在会话期
 间的变化不在逐题路径重新加载（历史池的来源 stamp 变化仍由 check() 立即拒绝）。
-
-I4：处境标签/画像不在准备期按 ID 物化——重复 ID 时旧类是打分循环内惰性
-缓存（同 ID 行第一次进入循环的那行参与计算并驻留、跨查询），标签键 id、
-画像键 (id, gap_move)；该缓存现住在 RecallSession 上（见 session.py）。
+当前实现仅物化词项与结构信息；旧处境/画像字段保留为空以兼容索引结构。
+需要旧启发式排序的历史实验使用其冻结 runtime。
 
 I10：load 完成后 PreparedPool 深只读——行 tuple 化并逐行包 MappingProxyType，
 桶/特征/画像/flags 等映射包 MappingProxyType；任何属性赋值抛 TypeError。
@@ -70,8 +65,7 @@ class FrozenList(list):
 
 
 class FrozenDict(dict):
-    """只读 dict（I10）：保持 dict 子类身份（rank.py 的 isinstance(explicit, dict)
-    显式画像判定不受影响），任何修改操作抛 TypeError。"""
+    """只读 dict（I10）：保持 dict 子类身份，任何修改操作抛 TypeError。"""
 
     _MESSAGE = 'fewshot 冻结映射禁止修改'
 
@@ -149,20 +143,20 @@ def thaw_value(value: Any) -> Any:
 
 _TRUSTED_PROVENANCE = {"explicit_human_marker", "before_automation_cutoff"}
 
-# 旧 PersonaFewShotRetriever.__init__ 的冻结策略默认值（SOP §1.6）。
+# Retired heuristic flags are retained only to reject incompatible live recipes.
 _DEFAULT_FLAGS = dict(
     enable_clarification=False,
-    enable_precise_situation=True,
+    enable_precise_situation=False,
     prefer_same_chat_after_situation=False,
     prefer_same_chat_after_exact_move=False,
     prioritize_latest_turn=False,
     avoid_concrete_examples_for_sparse_query=False,
     prefer_response_move_before_relevance=False,
-    prefer_latest_turn_form=True,
+    prefer_latest_turn_form=False,
     prefer_group_participant_structure=False,
     prefer_multi_message_reply_coverage=False,
     increase_semantic_topic_weight=False,
-    enable_information_gap_response_move=True,
+    enable_information_gap_response_move=False,
 )
 
 
@@ -179,8 +173,11 @@ class PreparedPool:
     """
 
     def __init__(self, path: Path, *, render_path: Path | None = None,
-                 flags: dict[str, bool] | None = None):
+                 flags: dict[str, bool] | None = None, recall_context: str | None = None):
         self._frozen = False
+        if recall_context not in (None, 'incoming_turn_v1'):
+            raise ValueError(f'未知 recall_context: {recall_context!r}')
+        self.recall_context = recall_context
         self.path = Path(path)
         self.render_path = Path(render_path) if render_path is not None else None
         merged = dict(_DEFAULT_FLAGS)
@@ -188,6 +185,9 @@ class PreparedPool:
             unknown = set(flags) - set(_DEFAULT_FLAGS)
             if unknown:
                 raise ValueError(f'未知 fewshot 旗标: {sorted(unknown)}')
+            enabled = sorted(name for name, value in flags.items() if value)
+            if enabled:
+                raise ValueError(f'Retired heuristic flags require the frozen runtime: {enabled}')
             merged.update(flags)
         self.flags = merged
         for key, value in merged.items():
@@ -209,6 +209,7 @@ class PreparedPool:
         self._latest_turn_forms_by_id: dict[str, str] = {}
         self._group_participant_profiles_by_id: dict[str, tuple[bool, bool, bool, bool, bool]] = {}
         self._terms_by_id: dict[str, Counter] = {}
+        self._recall_lengths_by_id: dict[str, int] = {}
         self._render_mtime_ns = -1
         self._render_rows_by_id: dict[str, dict[str, Any]] = {}
 
@@ -228,6 +229,8 @@ class PreparedPool:
         frozen_rows: dict[int, Any] = {}
 
         def freeze_row(row):
+            if isinstance(row, MappingProxyType):
+                return row
             proxy = frozen_rows.get(id(row))
             if proxy is None:
                 proxy = MappingProxyType(_freeze_value(row))
@@ -250,7 +253,7 @@ class PreparedPool:
             (len(identity) for identities in self._row_ids_by_group.values() for identity in identities),
             default=0))
         for name in ('_latest_situations_by_id', '_latest_profiles_by_id', '_latest_turn_forms_by_id',
-                     '_group_participant_profiles_by_id', '_terms_by_id'):
+                     '_group_participant_profiles_by_id', '_terms_by_id', '_recall_lengths_by_id'):
             mapping = getattr(self, name)
             frozen = ({key: _freeze_value(value) for key, value in mapping.items()}
                       if isinstance(mapping, dict) else _FrozenMapping(mapping))
@@ -259,14 +262,17 @@ class PreparedPool:
             key: MappingProxyType(_freeze_value(row)) for key, row in self._render_rows_by_id.items()
         }))
         object.__setattr__(self, 'flags', MappingProxyType(self.flags))
+        if self.history_sources is not None:
+            from .rendering import PreparedExamples
+            object.__setattr__(self, '_render_examples', PreparedExamples(self._rows))
         object.__setattr__(self, '_frozen', True)
 
     # ------------------------------------------------------------------
     @classmethod
     def load(cls, path: Path, *, render_path: Path | None = None,
-             flags: dict[str, bool] | None = None) -> "PreparedPool":
+             flags: dict[str, bool] | None = None, recall_context: str | None = None) -> "PreparedPool":
         """一次性准备：来源绑定（旧 is_approved 语义）+ 池加载与物化（旧 _load）。"""
-        pool = cls(path, render_path=render_path, flags=flags)
+        pool = cls(path, render_path=render_path, flags=flags, recall_context=recall_context)
         pool._bind_history()
         pool._load()
         pool._freeze()
@@ -297,9 +303,6 @@ class PreparedPool:
             return False
         if not self.examples_sha256 or report["examples_sha256"] != self.examples_sha256:
             return False
-        if self.history_sources is not None:
-            for row in self._rows:
-                self.history_sources.validate(row, example=True)
         return bool(self._rows) and all(_is_trusted_human_example(row) for row in self._rows)
 
     # -- 旧 is_approved 的来源绑定（含 report 读取与哈希比对）------------
@@ -343,6 +346,20 @@ class PreparedPool:
         self._render_rows_by_id = rows_by_id
         return rows_by_id
 
+    def _recall_text(self, row) -> str:
+        if self.recall_context is None:
+            return " ".join(row["context"])
+        return " ".join(self.incoming_turn_texts(row))
+
+    @staticmethod
+    def incoming_turn_texts(row):
+        incoming = []
+        for message in reversed(row.get('context_messages') or ()):
+            if message.get('is_self') is not False:
+                break
+            incoming.append(str(message.get('text') or ''))
+        return tuple(reversed(incoming))
+
     # -- 旧 _load + 逐行处境/画像缓存物化 --------------------------------
     def _load(self) -> list[dict[str, Any]]:
         try:
@@ -351,17 +368,18 @@ class PreparedPool:
             return []
         rows = []
         try:
-            for line in self.path.read_text(encoding="utf-8").splitlines():
-                row = json.loads(line)
-                if self.history_sources is not None:
-                    self.history_sources.validate(row, example=True)
-                if (
-                    row.get("id")
-                    and isinstance(row.get("context"), list)
-                    and isinstance(row.get("reply"), list)
-                    and _is_trusted_human_example(row)
-                ):
-                    rows.append(row)
+            with self.path.open(encoding="utf-8") as stream:
+                for line in stream:
+                    row = json.loads(line)
+                    if self.history_sources is not None:
+                        self.history_sources.validate(row, example=True)
+                    if (
+                        row.get("id")
+                        and isinstance(row.get("context"), list)
+                        and isinstance(row.get("reply"), list)
+                        and _is_trusted_human_example(row)
+                    ):
+                        rows.append(MappingProxyType(_freeze_value(row)))
         except (OSError, json.JSONDecodeError) as exc:
             _logger.warning("persona few-shot 加载失败: %s", exc)
             return []
@@ -375,44 +393,21 @@ class PreparedPool:
         latest_profiles_by_id: dict[str, dict[str, str]] = {}
         latest_turn_forms_by_id: dict[str, str] = {}
         group_participant_profiles_by_id: dict[str, tuple[bool, bool, bool, bool, bool]] = {}
-        render_rows = self._load_render_rows()
+        self._load_render_rows()
         terms_by_id: dict[str, Counter] = {}
+        recall_lengths_by_id: dict[str, int] = {}
         for row in rows:
             group = row.get("relationship") == "group"
             rows_by_group[group].append(row)
             identity = str(row["id"])
-            # I4：处境标签/画像不在准备期物化（重复 ID 语义见模块文档）。
-            row_tags = rank._row_situation_tags(row, self.enable_clarification)
-            # 桶成员资格按行自身标签（与旧 _load 逐行计算一致，重复 ID 各按各行）。
-            for situation in row_tags:
-                rows_by_group_situation.setdefault((group, situation), []).append(row)
-            precise_situation = rank._precise_situation("\n".join(str(value) for value in row.get("context") or []))
-            if precise_situation:
-                rows_by_group_precise_situation.setdefault((group, precise_situation), []).append(row)
-            row_messages = [str(value).strip() for value in row.get("context") or [] if str(value).strip()]
-            latest_text = row_messages[-1] if row_messages else ""
-            latest_situations = rank._situation_tags(
-                latest_text,
-                enable_clarification=self.enable_clarification,
-            )
-            latest_profile = rank._situation_profile(
-                latest_text,
-                enable_clarification=self.enable_clarification,
-                enable_information_gap_response_move=self.enable_information_gap_response_move,
-            )
-            if self.enable_clarification and rank._is_clarification_reply(row):
-                latest_situations.add("needs_clarification")
-                latest_profile["expected_response_move"] = "clarify_detail"
-            latest_situations_by_id[identity] = latest_situations
-            latest_profiles_by_id[identity] = latest_profile
-            latest_turn_forms_by_id[identity] = rank._latest_turn_form(latest_text)
-            named_row = render_rows.get(identity, row)
-            group_participant_profiles_by_id[identity] = rank._group_participant_profile(
-                list(named_row.get("context_messages") or [])
-            )
-            for situation in latest_situations:
-                rows_by_group_latest_situation.setdefault((group, situation), []).append(row)
-            terms_by_id[identity] = Counter(rank._terms(" ".join(row["context"])))
+            # Keep the disk schema readable without deriving heuristic features.
+            latest_situations_by_id[identity] = set()
+            latest_profiles_by_id[identity] = {}
+            latest_turn_forms_by_id[identity] = ""
+            group_participant_profiles_by_id[identity] = (False,) * 5
+            recall_text = self._recall_text(row)
+            terms_by_id[identity] = Counter(rank._terms(recall_text))
+            recall_lengths_by_id[identity] = len(recall_text)
         self._rows_by_group = rows_by_group
         self._rows_by_group_situation = rows_by_group_situation
         self._rows_by_group_precise_situation = rows_by_group_precise_situation
@@ -422,6 +417,7 @@ class PreparedPool:
         self._latest_turn_forms_by_id = latest_turn_forms_by_id
         self._group_participant_profiles_by_id = group_participant_profiles_by_id
         self._terms_by_id = terms_by_id
+        self._recall_lengths_by_id = recall_lengths_by_id
         return rows
 
     def hydrate_from_index(self, reader) -> None:
@@ -456,13 +452,15 @@ class PreparedPool:
         latest_profiles_by_id: dict[str, dict[str, str]] = {}
         latest_turn_forms_by_id: dict[str, str] = {}
         group_participant_profiles_by_id: dict[str, tuple[bool, bool, bool, bool, bool]] = {}
-        for (identity, situations, profile, turn_form, participants) in connection.execute(
+        recall_lengths_by_id = {}
+        for (identity, situations, profile, turn_form, participants, context_length) in connection.execute(
                 'SELECT id, latest_situations, latest_profile, latest_turn_form, '
-                'group_participant_profile FROM examples ORDER BY position'):
+                'group_participant_profile, context_length FROM examples ORDER BY position'):
             latest_situations_by_id[identity] = set(json.loads(situations))
             latest_profiles_by_id[identity] = json.loads(profile)
             latest_turn_forms_by_id[identity] = turn_form
             group_participant_profiles_by_id[identity] = tuple(json.loads(participants))
+            recall_lengths_by_id[identity] = context_length
         self._mtime_ns = self.path.stat().st_mtime_ns
         self._rows = rows
         self._rows_by_group = rows_by_group
@@ -474,5 +472,6 @@ class PreparedPool:
         self._latest_turn_forms_by_id = latest_turn_forms_by_id
         self._group_participant_profiles_by_id = group_participant_profiles_by_id
         self._terms_by_id = disk_history.FeatureMap(reader, frozenset(identities), '_terms_by_id')
+        self._recall_lengths_by_id = recall_lengths_by_id
         self.check()
         self._freeze()

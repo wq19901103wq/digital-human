@@ -1,34 +1,10 @@
-"""fewshot.rank：逐题打分的纯函数层，由 src/generator/few_shot.py 逐字搬迁。
+"""Source-qualified lexical recall without hand-written conversation classifiers.
 
-代码与旧模块逐字一致（本模块自含全部依赖，无需任何相对 import），行为零变化
-由 tests/test_fewshot_package.py 锁定。
+Learned selection may rerank these candidates. Historical heuristic policies
+remain reproducible through their frozen runtime.
 """
-
 import hashlib
 import re
-from collections import Counter
-from typing import Any
-
-_SKILL_SITUATIONS = {
-    "handling_praise": "praise",
-    "handling_vent": "complaint",
-    "answering_questions": "question",
-    "receiving_share": "share",
-}
-
-_PROFILE_SITUATIONS = {
-    "praise": "praise",
-    "hostile_teasing": "teasing",
-    "teasing": "teasing",
-    "vent": "complaint",
-    "complaint": "complaint",
-    "question": "question",
-    "invitation": "invitation_request",
-    "request": "invitation_request",
-    "self_deprecation": "self_deprecation",
-    "share": "share",
-}
-
 
 
 def _chat_id(chat_name: str) -> str:
@@ -42,382 +18,6 @@ def _terms(text: str) -> list[str]:
     return singles + ["".join(chars[i:i + 2]) for i in range(max(0, len(chars) - 1))]
 
 
-def _is_sparse_turn(text: str) -> bool:
-    compact = re.sub(r"[^0-9a-z\u4e00-\u9fff]+", "", text.lower())
-    return 0 < len(compact) <= 4 and not re.search(r"[?？]|为什么|为啥|怎么|咋|什么|啥|谁|哪|多少", text)
-
-
-def _is_brief_exclamation(text: str) -> bool:
-    compact = re.sub(r"[\s，,。.!！~～…]+", "", text.lower())
-    return bool(re.fullmatch(r"(?:我操|我擦|卧槽|我靠|擦|艹|草|妈呀|天哪|天呐|啊这|绝了)", compact))
-
-
-def _latest_turn_form(text: str) -> str:
-    """Classify the latest incoming turn by its concrete conversational form."""
-    compact = re.sub(r"\s+", "", text.lower())
-    if not compact:
-        return ""
-    if _is_brief_exclamation(compact):
-        return "brief_exclamation"
-    if re.search(r"(?:还是|或者|或是).{0,18}[?？]$", compact):
-        return "choice_question"
-    if re.search(r"(?:为什么|为啥|怎么|咋|什么|啥|谁|哪|多少|几).{0,24}[?？]?$", compact):
-        return "wh_question"
-    if re.search(r"(?:是不是|有没有|能不能|可不可以|要不要|行不行|对不对|吗|么)[?？]?$", compact):
-        return "yes_no_question"
-    if compact.endswith(("?", "？")):
-        return "other_question"
-    if len(re.sub(r"[^0-9a-z\u4e00-\u9fff]+", "", compact)) <= 6:
-        return "brief_statement"
-    return "statement"
-
-
-def _group_participant_profile(messages: list[dict[str, str]]) -> tuple[bool, bool, bool, bool, bool]:
-    cleaned = [
-        {"sender": str(message.get("sender") or "").strip(), "text": str(message.get("text") or "").strip()}
-        for message in messages
-        if str(message.get("text") or "").strip()
-    ]
-    if not cleaned:
-        return (False, False, False, False, False)
-    latest = cleaned[-1]
-    previous = cleaned[-2] if len(cleaned) >= 2 else None
-    other_senders = {message["sender"] for message in cleaned if message["sender"] not in {"", "我"}}
-    mentions_other = "@" in latest["text"] or any(
-        sender != latest["sender"] and sender in latest["text"]
-        for sender in other_senders
-        if len(sender) >= 2
-    )
-    return (
-        bool(previous and previous["sender"] == "我" and latest["sender"] != "我"),
-        mentions_other,
-        bool(previous and previous["sender"] != latest["sender"]),
-        any(message["sender"] == "我" for message in cleaned[:-1]),
-        len(other_senders) >= 2,
-    )
-
-
-def _has_strong_concrete_payload(row: dict[str, Any]) -> bool:
-    messages = [str(value).strip() for value in row.get("context") or [] if str(value).strip()]
-    text = "".join(messages)
-    compact = re.sub(r"\s+", "", text)
-    return (
-        len(messages) > 1
-        or len(compact) > 10
-        or bool(re.search(r"\d|[a-zA-Z]{2,}", text))
-    )
-
-
-def _has_context_bound_reply(row: dict[str, Any]) -> bool:
-    replies = [str(value).strip() for value in row.get("reply") or [] if str(value).strip()]
-    return any(
-        len(re.sub(r"[^0-9a-z\u4e00-\u9fff]+", "", reply.lower())) > 5
-        or bool(re.search(r"\d|[a-zA-Z]{2,}", reply))
-        for reply in replies
-    )
-
-
-def _has_portable_sparse_reply(row: dict[str, Any]) -> bool:
-    replies = [str(value).strip() for value in row.get("reply") or [] if str(value).strip()]
-    if not replies:
-        return False
-    portable = re.compile(
-        r"(?:"
-        r"怎么了|咋了|咋啦|咋回事|什么情况|真的假的|为啥|为什么|比如|然后呢|后来呢|你呢|"
-        r"惨|太惨了|难受|确实|唉|哎|哎呀|抱抱|没事吧|还好吗|辛苦了|"
-        r"卧槽|我操|我擦|我靠|笑死|哈哈+|hhh+|牛逼|牛|离谱|绝了|"
-        r"可怕|这么可怕|少来|哪有|别闹|可还行|行吧|好吧|可以|羡慕|我也羡慕|"
-        r"问问|问下|确认下|看看|试试|在|在呢|来了"
-        r")"
-    )
-    return all(
-        portable.fullmatch(re.sub(r"[\s，,。.!！?？~～…]+", "", reply.lower()))
-        for reply in replies
-    )
-
-
-def _needs_clarification(compact: str) -> bool:
-    vague_subject = re.search(
-        r"(?:有些|有的|某些|一些)(?:个)?(?:词|话|东西|地方|问题|内容|部分|情况|事)",
-        compact,
-    )
-    unresolved = re.search(
-        r"(?:不知道|不清楚|不确定|不会|没想好|不好)(?:该|要)?(?:怎么|如何|咋|翻|说|弄|处理|选|写|回)",
-        compact,
-    )
-    if vague_subject and unresolved:
-        return True
-    if re.search(r"(?:我感觉|我觉得).{0,18}(?:没必要|没有必要|很多(?:种)?(?:办法|方法|解决办法))[啊呀吧。！？]*$", compact):
-        return True
-    if re.search(r"我(?:现在)?跟以前.{0,8}(?:不一样|不同|变了)(?:的)?[啊呀吧。！？]*$", compact):
-        return True
-    if re.fullmatch(r"(?:也)?太坑了?[啊呀吧]*", compact):
-        return True
-    return bool(re.fullmatch(r"(?:我)?(?:今天|刚刚|刚才)?刚面(?:完)?的?[啊呀吧]*", compact))
-
-
-def _situation_tags(
-    text: str,
-    interaction_context: str = "",
-    enable_clarification: bool = True,
-) -> set[str]:
-    """识别聊天处境；只看互动动作，不把话题词当成处境。"""
-    compact = re.sub(r"\s+", "", text.lower())
-    lines = [line.strip() for line in text.splitlines() if line.strip()]
-    last_line = re.sub(r"\s+", "", lines[-1].lower()) if lines else compact
-    established_context = len(lines) > 1 and len("".join(lines[:-1])) >= 30
-    tags: set[str] = set()
-    if _is_brief_exclamation(last_line):
-        return {"brief_exclamation"}
-    if enable_clarification and _needs_clarification(compact):
-        tags.add("needs_clarification")
-    presence_call = bool(
-        re.search(r"(?:^|[，,。；;！!？?])(?:在吗|人呢|哪呢|冒个泡)(?:$|[，,。；;！!？?])", last_line)
-    )
-    if presence_call and not (established_context and len(last_line) <= 8):
-        tags.add("calling_presence")
-    if re.search(r"(?:^|[，,。；;！!？?])(?:[^，,。；;！!？?]{0,8}[，,])?出来(?:玩|吃|喝|见|聚|pk|冒个泡)?(?:$|[，,。；;！!？?])", compact):
-        tags.add("calling_presence")
-    if any(marker in compact for marker in ("一起", "来不来", "要不要", "走不走", "帮我", "帮忙", "能不能", "可不可以")):
-        tags.add("invitation_request")
-    state_or_departure = bool(
-        re.search(r"我不行(?:了)?[，,。；;！! ]*(?:我)?(?:要|得|先)?(?:去)?(?:睡|休息|躺|撤|走)", compact)
-    )
-    if not state_or_departure and any(marker in compact for marker in ("我不行", "我太菜", "我真菜", "我废了", "羡慕你们", "羡慕各位", "又亏了", "亏麻了")):
-        tags.add("self_deprecation")
-    if any(marker in compact for marker in ("牛逼", "厉害", "真强", "太强", "大佬", "优秀", "羡慕", "恭喜", "赚死", "少爷")):
-        tags.add("praise")
-    if "self_deprecation" in tags and ("羡慕你们" in compact or "羡慕各位" in compact):
-        tags.discard("praise")
-    if any(marker in compact for marker in ("烦死", "好烦", "累死", "好累", "难受", "疼死", "崩了", "倒霉", "气死", "惨了")):
-        tags.add("complaint")
-    if (
-        any(marker in compact for marker in ("在路上", "出发了", "下班了", "快到了", "刚到家", "已经到家"))
-        or re.search(r"(?:我|你|他|她|我们|你们|他们)(?:刚|已经|快|马上|还没)?到(?:了|家|公司|机场|门口)", compact)
-    ):
-        tags.add("arrival_status")
-    if (
-        "http://" in compact
-        or "https://" in compact
-        or any(marker in compact for marker in ("看这个", "这个发你", "发给你", "分享给你", "我分享个"))
-    ):
-        tags.add("share")
-    if any(marker in compact for marker in ("你可真", "就这", "韭菜", "吹牛", "装起来", "复读机", "少装", "别装")):
-        tags.add("teasing")
-    if any(marker in compact for marker in ("?", "？", "为什么", "怎么", "咋", "什么", "啥", "谁", "哪", "多少", "是不是", "有没有")):
-        tags.add("question")
-    if re.search(r"(?:牛逼|厉害|真强|优秀|大佬).{0,3}(?:吗|么)[?？]?$", compact):
-        tags.discard("praise")
-    for skill_name, tag in _SKILL_SITUATIONS.items():
-        if skill_name in interaction_context:
-            tags.add(tag)
-    return tags
-
-
-def _precise_situation(text: str) -> str:
-    """Return one concrete conversational setup when the wording is reliable."""
-    compact = re.sub(r"\s+", "", text.lower())
-    if re.search(r"(?:那|所以)?你.{0,12}(?:昨天|刚才|前面|之前|上次).{0,18}(?:后来|然后|现在).{0,8}(?:呢|怎么样|咋样|如何)", compact):
-        return "thread_followup"
-    if re.search(r"(?:人呢|你?在哪(?:里|儿)?|到哪(?:里|儿)?了?|什么位置|发个定位)", compact):
-        return "location_followup"
-    if (
-        re.search(r"(?:^|[，,。；;！!？?])(?:我|我们)?(?:已经|刚)?到(?:了|门口).{0,12}(?:是|对不对|没错吧).{0,10}(?:吗|吧|[?？])", compact)
-        or re.search(r"(?:地址|房间|楼栋|门牌).{0,10}(?:对|是|没错).{0,4}(?:吗|吧|[?？])", compact)
-        or re.search(r"(?:是|在|到)(?:几号楼|几楼|几室|\d+号楼|\d+楼|\d+室|\d+号门)(?:吗|吧|[?？])", compact)
-        or re.search(r"(?:几号楼|几楼|几室|哪个楼|哪栋|哪个房间)(?:吗|呢|吧|[?？])", compact)
-    ):
-        return "address_confirmation"
-    if re.search(r"(?:帮我|帮忙|麻烦你|替我|给我).{0,16}(?:拿|取|带|买|改|看|发|问|弄|处理|接|送|查)", compact):
-        return "task_request"
-    if re.search(r"(?:能不能|可不可以|可以不可以).{0,6}(?:帮|替|给).{0,16}(?:拿|取|带|买|改|看|发|问|弄|处理|接|送|查)", compact):
-        return "task_request"
-    if (
-        any(marker in compact for marker in ("一起", "来不来", "要不要", "走不走"))
-        or re.search(r"出来(?:吃|喝|玩|见|聚)", compact)
-    ) and not re.search(r"(?:帮我|帮忙|麻烦你|替我|给我)", compact):
-        return "invitation"
-    if re.search(r"(?:你可真|你又|你还|就你|少装|别装|真能吹|会吹|装起来)", compact):
-        return "playful_teasing"
-    if any(marker in compact for marker in ("烦死", "好烦", "累死", "好累", "难受", "疼死", "崩了", "倒霉", "气死", "惨了")):
-        return "emotion_vent"
-    return ""
-
-
-def _situation_profile(
-    text: str,
-    interaction_context: str = "",
-    enable_clarification: bool = True,
-    enable_information_gap_response_move: bool = False,
-) -> dict[str, str]:
-    """Describe the social setup, not merely the topic or shared words."""
-    compact = re.sub(r"\s+", "", text.lower())
-    tags = _situation_tags(text, interaction_context, enable_clarification)
-    profile: dict[str, str] = {}
-    if "brief_exclamation" in tags:
-        profile["expected_response_move"] = "instant_reaction"
-    if "praise" in tags or "self_deprecation" in tags:
-        if any(marker in compact for marker in ("你们", "各位", "大家")):
-            profile["praise_target"] = "listener_group"
-        elif (
-            re.search(r"(?:^|[，,。；;！!？?])你[^，,。；;！!？?]{0,12}(?:牛逼|厉害|真强|太强|大佬|优秀)", compact)
-            or re.search(r"(?:羡慕|恭喜)[^，,。；;！!？?]{0,6}你", compact)
-        ):
-            profile["praise_target"] = "listener"
-        elif re.search(r"(?:他|她|他们|她们|这人|那人)[^，,。；;！!？?]{0,12}(?:牛逼|厉害|真强|太强|大佬|优秀)", compact):
-            profile["praise_target"] = "third_party"
-        if (
-            "self_deprecation" in tags
-            or any(marker in compact for marker in ("我不行", "我太菜", "我真菜", "我不配", "我这种穷", "穷逼", "特别痛苦"))
-        ):
-            profile["speaker_posture"] = "self_lowering"
-    if enable_information_gap_response_move and _has_information_gap(text):
-        profile["expected_response_move"] = "verify_or_request_detail"
-    elif "brief_exclamation" in tags:
-        pass
-    elif "needs_clarification" in tags:
-        profile["expected_response_move"] = "clarify_detail"
-    elif "calling_presence" in tags:
-        profile["expected_response_move"] = "brief_presence"
-    elif "invitation_request" in tags:
-        profile["expected_response_move"] = "accept_decline_or_clarify"
-    elif "teasing" in tags:
-        profile["expected_response_move"] = "playful_counter"
-    elif "complaint" in tags:
-        profile["expected_response_move"] = "acknowledge_or_share_feeling"
-    elif profile.get("speaker_posture") == "self_lowering" and profile.get("praise_target") in {"listener", "listener_group"}:
-        profile["expected_response_move"] = "downplay_or_counter_praise"
-    elif profile.get("praise_target") in {"listener", "listener_group"}:
-        profile["expected_response_move"] = "deflect_or_playfully_accept"
-    elif profile.get("praise_target") == "third_party":
-        profile["expected_response_move"] = "agree_or_comment"
-    elif "self_deprecation" in tags:
-        profile["expected_response_move"] = "acknowledge_or_reassure"
-    elif "question" in tags:
-        profile["expected_response_move"] = "direct_answer"
-    elif "share" in tags:
-        profile["expected_response_move"] = "acknowledge_share"
-    return profile
-
-
-def _is_clarification_reply(row: dict[str, Any]) -> bool:
-    reply = re.sub(r"[\s，,。.!！?？~～]+", "", "".join(str(value) for value in row.get("reply") or []))
-    return bool(re.fullmatch(r"(?:比如|例如|举个例子|哪个|哪些|怎么说|具体点呢?|具体什么|哪方面|哪部分)", reply))
-
-
-def _has_information_gap(text: str) -> bool:
-    compact = re.sub(r"\s+", "", text.lower())
-    lines = [re.sub(r"\s+", "", line.lower()) for line in text.splitlines() if line.strip()]
-    return bool(
-        re.search(r"(?:听|据|传|消息|线人|内部|hr|朋友|同学|亲戚|叔叔|阿姨)[^，,。；;！!？?]{0,16}(?:说|称|透露|告诉|爆料)", compact)
-        or re.search(r"(?:人品|性格|能力|水平|技术|表现)[^，,。；;！!？?]{0,8}(?:好|差|强|弱|靠谱|优秀|不行)", compact)
-        or re.search(r"(?:同学|朋友|熟人|亲戚)[^，,。；;！!？?]{0,18}(?:来看看|看一下|报价|问问)", compact)
-        or bool(lines and re.fullmatch(r"(?:[a-z]*\d+[a-z\d]*|\d+[a-z]+)", lines[-1]))
-    )
-
-
-def _is_information_gap_reply(row: dict[str, Any]) -> bool:
-    reply = re.sub(r"\s+", "", "".join(str(value) for value in row.get("reply") or []))
-    return bool(
-        re.search(r"(?:哪(?:里|儿)?的消息|消息哪来的|谁说的|听谁说的|真的假的)", reply)
-        or re.search(r"(?:怎么|咋)(?:看出|判断)|(?:为什么|为啥).{0,8}(?:觉得|认为|这么说)", reply)
-        or re.search(r"(?:是不是|是).{0,10}(?:老板|设计师|同学|朋友|同事|领导|员工)", reply)
-        or re.search(r"(?:没有|有)(?:完整|全的)|还缺|缺.{0,8}(?:信息|号码|数字|字段)", reply)
-    )
-
-
-def _row_situation_profile(
-    row: dict[str, Any],
-    enable_clarification: bool = True,
-    enable_information_gap_response_move: bool = False,
-) -> dict[str, str]:
-    inferred = _situation_profile(
-        "\n".join(str(value) for value in row.get("context") or []),
-        enable_clarification=enable_clarification,
-        enable_information_gap_response_move=enable_information_gap_response_move,
-    )
-    if enable_clarification and _is_clarification_reply(row):
-        inferred["expected_response_move"] = "clarify_detail"
-    if enable_information_gap_response_move and _is_information_gap_reply(row):
-        inferred["expected_response_move"] = "verify_or_request_detail"
-    explicit = row.get("situation_profile")
-    if isinstance(explicit, dict) and explicit:
-        result = {str(key): str(value) for key, value in explicit.items() if value}
-        if inferred.get("expected_response_move") == "clarify_detail":
-            result["expected_response_move"] = "clarify_detail"
-        if inferred.get("expected_response_move") == "verify_or_request_detail":
-            result["expected_response_move"] = "verify_or_request_detail"
-        return result
-    return inferred
-
-
-def _profile_compatibility(query: dict[str, str], row: dict[str, str]) -> float:
-    score = 0.0
-    weights = {
-        "praise_target": 2.5,
-        "speaker_posture": 2.0,
-        "expected_response_move": 3.0,
-    }
-    for key, weight in weights.items():
-        query_value = query.get(key)
-        row_value = row.get(key)
-        if not query_value or not row_value:
-            continue
-        score += weight if query_value == row_value else -weight
-    return score
-
-
-def _row_situation_tags(
-    row: dict[str, Any],
-    enable_clarification: bool = True,
-) -> set[str]:
-    inferred = _situation_tags(
-        "\n".join(str(value) for value in row.get("context") or []),
-        enable_clarification=enable_clarification,
-    )
-    if enable_clarification and _is_clarification_reply(row):
-        inferred.add("needs_clarification")
-    explicit_tags = row.get("situation_tags")
-    if isinstance(explicit_tags, list):
-        tags = {str(value) for value in explicit_tags if value}
-        if tags:
-            if "needs_clarification" in inferred:
-                tags.add("needs_clarification")
-            return tags
-    profile = row.get("semantic_profile") or {}
-    incoming_act = str(profile.get("incoming_act") or "")
-    tags = {
-        mapped
-        for key, mapped in _PROFILE_SITUATIONS.items()
-        if key in incoming_act
-    }
-    if tags:
-        return tags
-    return inferred
-
-
-
-# ---------------------------------------------------------------------------
-# score_and_select：旧 retrieve() 打分循环到 return selected 的搬迁
-# （few_shot.py 746-1017 行）。改造点仅三处，均与 AST 补丁等价：
-# 1) 排除检查：candidates 由 session 按引擎筛好（内存引擎照旧语义，索引引擎
-#    由 SQL 保证），循环内跳过判断逐字保留；
-# 2) sample_text/sample_terms/overlap/length_similarity 四行：indexed_features
-#    非 None 时取 (overlap, context_length)，length_similarity 用 context_length
-#    计算（与补丁一致）；为 None 时走旧四行（Counter 路径）；
-# 3) 处境/画像（I4）：非 prioritize_latest_turn 分支不在准备期物化，改由
-#    ``row_caches``（RecallSession 持有的惰性 dict：标签键 id、画像键
-#    (id, gap_move)）在循环内按传入 row 计算、首次驻留、跨查询——与旧类
-#    retrieve 打分循环内 ``_row_situation_tag_cache/_row_situation_profile_cache``
-#    语义逐字节一致（同 ID 行第一次进入循环的那行生效）；row_caches 为 None
-#    时逐行直算（等价旧归档参照的纯函数路径）；
-#    prioritize_latest_turn 分支的 _latest_*_by_id 直取语义不变。
-# below_threshold 回退、排序键、多样性、trace 全部字段（含
-# production_semantic_gate_fallback_used 的两处赋值差异）、dict(row) 拷贝
-# 均逐字保留。
-# ---------------------------------------------------------------------------
-
-
 def _ranked_candidates(scored, key):
     scored.sort(key=key)
     return iter(scored)
@@ -425,302 +25,72 @@ def _ranked_candidates(scored, key):
 
 def score_and_select(pool, q, candidates, indexed_features=None, row_caches=None,
                      latest_profile_cache=None) -> list[dict]:
+    """Rank by query overlap, then length distance and stable ID.
+
+    Legacy cache arguments and trace columns remain for archived callers.
+    No situation, reply-shape, relationship or keyword rule filters candidates.
+    """
+    if q.limit <= 0:
+        return []
     query_terms = q.query_terms
-    query = q.query
-    exclude_ids = q.exclude_ids
-    query_situations = q.query_situations
-    query_profile = q.query_profile
-    precise_situation = q.precise_situation
-    query_length = len(query)
     query_term_count = max(1, sum(query_terms.values()))
-    query_response_move = query_profile.get("expected_response_move")
-    gap_move = (
-        pool.enable_information_gap_response_move
-        and query_response_move == "verify_or_request_detail"
-    )
-    use_plain_latest_profile = (
-        pool.enable_information_gap_response_move
-        and query_response_move != "verify_or_request_detail"
-    )
+    query_length = len(q.query)
     scored = []
-    below_threshold = []
     for row in candidates:
-        row_id = str(row["id"])
-        if exclude_ids and row_id in exclude_ids:
+        identity = str(row["id"])
+        if q.exclude_ids and identity in q.exclude_ids:
             continue
         if indexed_features is None:
-            sample_text = " ".join(row["context"])
-            sample_terms = pool._terms_by_id[row_id]
-            overlap = sum(min(count, sample_terms.get(term, 0)) for term, count in query_terms.items())
-            length_similarity = 1.0 / (1.0 + abs(query_length - len(sample_text)) / 20.0)
+            sample_terms = pool._terms_by_id[identity]
+            overlap = sum(min(count, sample_terms.get(term, 0))
+                          for term, count in query_terms.items())
+            context_length = (pool._recall_lengths_by_id[identity] if pool.recall_context
+                              else len(" ".join(row["context"])))
         else:
-            overlap, context_length = indexed_features.get(row_id, (0, 0))
-            length_similarity = 1.0 / (1.0 + abs(query_length - context_length) / 20.0)
-        same_chat = bool(q.current_chat_id and row.get("chat_id") == q.current_chat_id)
-        same_relationship = bool(q.relationship and row.get("relationship") == q.relationship)
-        lexical_score = overlap / query_term_count
-        if pool.prioritize_latest_turn:
-            row_situations = pool._latest_situations_by_id[row_id]
-            row_profile = pool._latest_profiles_by_id[row_id]
-            if use_plain_latest_profile:
-                row_key = id(row)
-                row_profile = (latest_profile_cache.get(row_key)
-                               if latest_profile_cache is not None else None)
-                if row_profile is None:
-                    row_messages = [str(value).strip() for value in row.get("context") or [] if str(value).strip()]
-                    row_profile = _situation_profile(
-                        row_messages[-1] if row_messages else "",
-                        enable_clarification=pool.enable_clarification,
-                    )
-                    if latest_profile_cache is not None:
-                        latest_profile_cache[row_key] = row_profile
-        else:
-            if row_caches is None:
-                row_situations = _row_situation_tags(row, pool.enable_clarification)
-                row_profile = _row_situation_profile(row, pool.enable_clarification, gap_move)
-            else:
-                tag_cache, profile_cache = row_caches
-                row_situations = tag_cache.get(row_id)
-                if row_situations is None:
-                    row_situations = _row_situation_tags(row, pool.enable_clarification)
-                    tag_cache[row_id] = row_situations
-                profile_key = (row_id, gap_move)
-                row_profile = profile_cache.get(profile_key)
-                if row_profile is None:
-                    row_profile = _row_situation_profile(row, pool.enable_clarification, gap_move)
-                    profile_cache[profile_key] = row_profile
-        situation_overlap = query_situations & row_situations
-        profile_compatibility = _profile_compatibility(query_profile, row_profile)
-        row_response_move = row_profile.get("expected_response_move")
-        response_move_rank = (
-            0
-            if query_response_move and query_response_move == row_response_move
-            else 2
-            if query_response_move and row_response_move
-            else 1
-        )
-        row_latest_form = pool._latest_turn_forms_by_id.get(row_id, "")
-        latest_turn_form_comparable = bool(q.query_latest_form and row_latest_form)
-        latest_turn_form_match = bool(
-            latest_turn_form_comparable and q.query_latest_form == row_latest_form
-        )
-        group_participant_match_count = 0
-        if q.use_situation:
-            score = lexical_score * 1.5 + length_similarity * 0.5
-            if situation_overlap:
-                score += 7.0
-            elif query_situations and row_situations:
-                score -= 3.0
-            score += profile_compatibility
-            if pool.prefer_latest_turn_form and not q.is_group and q.query_latest_form and row_latest_form:
-                score += 4.0 if q.query_latest_form == row_latest_form else -1.0
-            if pool.prefer_group_participant_structure and q.is_group and q.current_context_messages:
-                row_group_profile = pool._group_participant_profiles_by_id.get(row_id)
-                if row_group_profile:
-                    group_participant_match_count = sum(
-                        int(query_value == row_value)
-                        for query_value, row_value in zip(
-                            q.query_group_participant_profile, row_group_profile,
-                        )
-                    )
-                    score += sum(
-                        1.5 if query_value == row_value else -1.5
-                        for query_value, row_value in zip(q.query_group_participant_profile, row_group_profile)
-                    )
-        else:
-            score = lexical_score * 8.0 + length_similarity
-        semantic_similarity = 0.0
-        # 语义编码器已随策略冻结移除（SOP §1.6）：query_embedding 恒 None，
-        # 以下门控分支保持旧代码形状（含 trace 字段取值），自然退化不进入。
-        query_embedding = None
-        embedding_by_id = {}
-        semantic_embedding_available = bool(
-            query_embedding is not None and row["id"] in embedding_by_id
-        )
-        semantic_gate_rejected = False
-        semantic_score_weight = 0.0
-        if query_embedding is not None and row["id"] in embedding_by_id:
-            semantic_similarity = float(query_embedding @ embedding_by_id[row["id"]])
-            if semantic_similarity < 0.45 and (not q.use_situation or profile_compatibility < 5.0):
-                semantic_gate_rejected = True
-                trace = None
-                if q.include_retrieval_features:
-                    trace = {
-                        "production_final_score": float(score + semantic_similarity * 4.0),
-                        "production_lexical_score": float(lexical_score),
-                        "production_lexical_overlap_count": float(overlap),
-                        "production_length_similarity": float(length_similarity),
-                        "production_semantic_similarity": float(semantic_similarity),
-                        "production_semantic_embedding_available": semantic_embedding_available,
-                        "production_semantic_gate_rejected": semantic_gate_rejected,
-                        "production_semantic_score_weight": 4.0,
-                        "production_profile_compatibility": float(profile_compatibility),
-                        "production_situation_overlap_count": float(len(situation_overlap)),
-                        "production_situation_overlap_any": bool(situation_overlap),
-                        "production_precise_situation_match": bool(precise_situation),
-                        "production_same_chat": same_chat,
-                        "production_same_relationship": same_relationship,
-                        "production_response_move_rank": float(response_move_rank),
-                        "production_response_move_exact_match": response_move_rank == 0,
-                        "production_latest_turn_form_comparable": latest_turn_form_comparable,
-                        "production_latest_turn_form_match": latest_turn_form_match,
-                        "production_group_participant_match_count": float(group_participant_match_count),
-                        "production_multi_message_reply_coverage": False,
-                        "production_candidate_pool_situation_filtered": q.candidate_pool_situation_filtered,
-                        "production_candidate_pool_precise_situation": q.candidate_pool_precise_situation,
-                        "production_candidate_pool_exhaustion_fallback": q.candidate_pool_exhaustion_fallback,
-                        "production_candidate_pool_sparse_portable": q.candidate_pool_sparse_portable,
-                        "production_semantic_gate_fallback_used": False,
-                    }
-                below_threshold.append((
-                    -(score + semantic_similarity * 4.0),
-                    row["id"],
-                    row,
-                    profile_compatibility,
-                    same_chat,
-                    bool(situation_overlap or precise_situation),
-                    response_move_rank,
-                    trace,
-                ))
-                continue
-            situation_semantic_weight = 8.0 if pool.increase_semantic_topic_weight else 4.0
-            semantic_score_weight = situation_semantic_weight if q.use_situation else 10.0
-            score += semantic_similarity * semantic_score_weight
-        multi_message_reply_coverage = False
-        if q.use_situation:
-            score += (2.5 if situation_overlap else 0.5) if same_chat else 0.0
-            score += 0.5 if same_relationship else 0.0
-            if (
-                pool.prefer_multi_message_reply_coverage
-                and q.query_has_multiple_messages
-                and len([value for value in row.get("context") or [] if str(value).strip()]) >= 2
-                and len([value for value in row.get("reply") or [] if str(value).strip()]) >= 2
-            ):
-                score += 1.0
-                multi_message_reply_coverage = True
-        else:
-            score += 1.5 if same_chat else 0.0
-            score += 2.0 if same_relationship else 0.0
-        trace = None
+            overlap, context_length = indexed_features.get(identity, (0, 0))
+        distance = abs(query_length - context_length)
+        scored.append((overlap / query_term_count, distance, identity, row, overlap))
+    selected = []
+    for position, (score, distance, _, row, overlap) in enumerate(
+            _ranked_candidates(scored, lambda item: (-item[0], item[1], item[2])), 1):
         if q.include_retrieval_features:
+            # Frozen learned feature schemas still expect these columns.
+            # Retired heuristic columns are neutral and never used as filters.
             trace = {
                 "production_final_score": float(score),
-                "production_lexical_score": float(lexical_score),
+                "production_lexical_score": float(score),
                 "production_lexical_overlap_count": float(overlap),
-                "production_length_similarity": float(length_similarity),
-                "production_semantic_similarity": float(semantic_similarity),
-                "production_semantic_embedding_available": semantic_embedding_available,
-                "production_semantic_gate_rejected": semantic_gate_rejected,
-                "production_semantic_score_weight": float(semantic_score_weight),
-                "production_profile_compatibility": float(profile_compatibility),
-                "production_situation_overlap_count": float(len(situation_overlap)),
-                "production_situation_overlap_any": bool(situation_overlap),
-                "production_precise_situation_match": bool(precise_situation),
-                "production_same_chat": same_chat,
-                "production_same_relationship": same_relationship,
-                "production_response_move_rank": float(response_move_rank),
-                "production_response_move_exact_match": response_move_rank == 0,
-                "production_latest_turn_form_comparable": latest_turn_form_comparable,
-                "production_latest_turn_form_match": latest_turn_form_match,
-                "production_group_participant_match_count": float(group_participant_match_count),
-                "production_multi_message_reply_coverage": multi_message_reply_coverage,
-                "production_candidate_pool_situation_filtered": q.candidate_pool_situation_filtered,
-                "production_candidate_pool_precise_situation": q.candidate_pool_precise_situation,
-                "production_candidate_pool_exhaustion_fallback": q.candidate_pool_exhaustion_fallback,
-                "production_candidate_pool_sparse_portable": q.candidate_pool_sparse_portable,
+                "production_length_similarity": 1.0 / (1.0 + distance / 20.0),
+                "production_semantic_similarity": 0.0,
+                "production_semantic_embedding_available": False,
+                "production_semantic_gate_rejected": False,
+                "production_semantic_score_weight": 0.0,
+                "production_profile_compatibility": 0.0,
+                "production_situation_overlap_count": 0.0,
+                "production_situation_overlap_any": False,
+                "production_precise_situation_match": False,
+                "production_same_chat": bool(q.current_chat_id and row.get("chat_id") == q.current_chat_id),
+                "production_same_relationship": bool(q.relationship and row.get("relationship") == q.relationship),
+                "production_response_move_rank": 1.0,
+                "production_response_move_exact_match": False,
+                "production_latest_turn_form_comparable": False,
+                "production_latest_turn_form_match": False,
+                "production_group_participant_match_count": 0.0,
+                "production_multi_message_reply_coverage": False,
+                "production_candidate_pool_situation_filtered": False,
+                "production_candidate_pool_precise_situation": False,
+                "production_candidate_pool_exhaustion_fallback": False,
+                "production_candidate_pool_sparse_portable": False,
                 "production_semantic_gate_fallback_used": False,
+                "production_pre_diversity_rank": float(position),
+                "production_final_rank": float(position),
+                "production_sort_response_move_priority": False,
+                "production_sort_same_chat_priority": False,
+                "production_diversity_filter_active": False,
+                "production_diversity_skips_before_selection": 0.0,
             }
-        scored.append((
-            -score,
-            row["id"],
-            row,
-            profile_compatibility,
-            same_chat,
-            bool(situation_overlap or precise_situation),
-            response_move_rank,
-            trace,
-        ))
-    if q.use_situation and not scored and below_threshold:
-        scored = below_threshold
-        for item in scored:
-            trace = item[7]
-            if trace is not None:
-                trace["production_semantic_gate_fallback_used"] = True
-    best_profile_compatibility = max((item[3] for item in scored), default=0.0)
-
-    def sort_key(item):
-        return (
-            item[6] if pool.prefer_response_move_before_relevance else 0,
-            0 if (
-                (
-                    pool.prefer_same_chat_after_situation
-                    and item[3] >= best_profile_compatibility
-                )
-                or (
-                    pool.prefer_same_chat_after_exact_move
-                    and query_response_move
-                    and item[6] == 0
-                )
-            )
-            and item[4]
-            and item[5]
-            else 1,
-            item[0],
-            item[1],
-        )
-    selected = []
-    bucket_counts: Counter[str] = Counter()
-    semantic_move_counts: Counter[tuple[str, str]] = Counter()
-    diversity_skips = 0
-    for pre_diversity_rank, item in enumerate(_ranked_candidates(scored, sort_key), start=1):
-        _, _, row, profile_compatibility, same_chat, situation_match, response_move_rank, trace = item
-        bucket = str(row.get("reply_shape") or "default")
-        profile = row.get("semantic_profile") or {}
-        semantic_move = (
-            str(profile.get("incoming_act") or ""),
-            str(profile.get("response_move") or ""),
-        )
-        enforce_diversity = (
-            q.diversity_prefix_size is None
-            or len(selected) < max(0, q.diversity_prefix_size)
-        )
-        if enforce_diversity:
-            if bucket == "laugh" and bucket_counts[bucket] >= 2:
-                diversity_skips += 1
-                continue
-            if all(semantic_move) and semantic_move_counts[semantic_move] >= 3:
-                diversity_skips += 1
-                continue
-        if trace is None:
-            selected.append(row)
-        else:
-            same_chat_priority = bool(
-                (
-                    pool.prefer_same_chat_after_situation
-                    and profile_compatibility >= best_profile_compatibility
-                )
-                or (
-                    pool.prefer_same_chat_after_exact_move
-                    and query_response_move
-                    and response_move_rank == 0
-                )
-            ) and same_chat and situation_match
-            trace.update({
-                "production_pre_diversity_rank": float(pre_diversity_rank),
-                "production_final_rank": float(len(selected) + 1),
-                "production_sort_response_move_priority": bool(
-                    pool.prefer_response_move_before_relevance
-                ),
-                "production_sort_same_chat_priority": same_chat_priority,
-                "production_diversity_filter_active": enforce_diversity,
-                "production_diversity_skips_before_selection": float(diversity_skips),
-            })
-            selected_row = dict(row)
-            selected_row["retrieval_features"] = trace
-            selected.append(selected_row)
-        bucket_counts[bucket] += 1
-        if all(semantic_move):
-            semantic_move_counts[semantic_move] += 1
-        if len(selected) >= max(0, q.limit):
+            row = dict(row, retrieval_features=trace)
+        selected.append(row)
+        if len(selected) >= q.limit:
             break
     return selected

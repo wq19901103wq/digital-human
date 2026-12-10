@@ -1,11 +1,10 @@
 # 多分支异步迭代
 
-每个方向有自己的候选与评测进度。有一个方向通过固定验收，就推进全量；其余方向将自己的改动
-重新应用到新全量上，再验证是否仍有增益。配置、提示词与冻结的模型资产都可以成为实验改动。
-这里的全量是 `instances/<实例>/pointers.json` 中的 production 版本；不包含线上流量分桶或部署。
+每个方向有自己的候选与评测进度。配置、提示词与冻结的模型资产都可以成为实验改动。
+新分支默认交付开发结果。各阶段开关集中在[共同 SOP](SOP.md#evaluation-only)。采用后的全量版本由
+`instances/<实例>/pointers.json` 的 production 指针记录。
 
-（验收记录留在内部仓库）：两个真实 worker 并行、两次达标推全、
-其他分支跟随新全量重评。模型输出为隔离模拟，评分和采用规则沿用现有实现。
+以下是历史调度示例，启用了冒烟、固定验收和自动采用。两个 worker 并行，首次采用后其余分支基于新全量重评。
 
 ```text
 全量 P0 ───── 实验 A：冒烟 → 开发 → 固定通过 ───── 全量 P1
@@ -18,7 +17,7 @@
 ## 提交和启用
 
 以下命令在仓库根目录执行。`python` 使用已安装项目依赖的 Python 环境。
-示例参数用于说明接口，不代表已验证的候选方案。
+提交示例用于说明接口。调度并发按本轮已授权参数传入。
 
 ```bash
 # 两个独立生成器方向；提交只冻结提案，不调用模型、不推全。
@@ -30,18 +29,18 @@ python scripts/iterate_branches.py --instance example-agent submit \
   --name gen-budget --kind gen --change '验证示例字符预算的影响' \
   --overrides '{"shots_char_budget":12000}'
 
-# Judge 提案必须提供生产生成器生成的开发包和固定验证包。
+# Judge 开发需要生产生成器生成的开发包。
 python scripts/iterate_branches.py --instance example-agent submit \
   --name judge-model --kind judge --change '验证候选 Judge 的识别增益' \
   --overrides '{"llm":{"model":"<候选模型>"}}' \
-  --development-pack '<pack-calibration-ID>' --validation-pack '<pack-validation-ID>'
+  --development-pack '<pack-calibration-ID>'
 
 # 只读查看；生产版本、分支轮次、调度任务都在输出中。
 python scripts/iterate_branches.py --instance example-agent status
 
-# 启用调度：已提交分支通过固定验收后自动推全。
+# 限定一个分支，连续推进到该分支的停止点。
 python scripts/iterate_branches.py --instance example-agent run \
-  --max-experiments 2 --workers 4 --max-attempts 3
+  --branch gen-model --workers '<每任务题目并发>' --max-attempts '<调度尝试上限>'
 ```
 
 `--candidate g-XXXX` 或 `--candidate j-XXXX` 可替代 `--overrides`，提交已有不可变版本，
@@ -51,16 +50,15 @@ python scripts/iterate_branches.py --instance example-agent run \
 
 `--max-experiments` 限制本实例同时执行的实验/生成包任务总数，也计入旧入口的在途任务。
 `--workers` 是每个任务内部的题目并发数，也适用于生成器 A/B；同一道题的基线、候选及评分仍按顺序执行，
-不同生成器分支也可以同时运行。不要将任务数与每个任务的题目并发数混为一谈。
-`run --once` 只推进/调度一次，已启动的独立子进程继续运行；持续自动推进需要保持调度器运行。
+不同生成器分支也可以同时运行。入口默认值由 [`scripts/iterate_branches.py`](../scripts/iterate_branches.py) 定义。
+`run --once --wait` 推进一次并等待本次启动的子进程。未限定分支的 `run` 持续调度本实例的可运行任务。
 
 ## 采用与重测
 
-- 每轮先跑 2 题冒烟，无失败才进入开发全量；开发通过才允许固定验收。识别率方向、确认净胜、
-  失败率与原来的门槛相同，协议在提交时冻结。开发通过不修改共享 iteration 指针。
-- 固定通过后在锁内核对完整生产版本，随后原子推进 production 并写入采用凭证。
+- 已启用的冒烟使用 2 题，通过后进入开发。识别率方向、确认净胜和失败率门槛在提交时冻结。
+- 已启用自动采用且固定通过时，在锁内核对完整生产版本，随后原子推进 production 并写入采用凭证。
   若旧 iteration 仍等于旧 production，会一起推进；已有其他单线候选则保留。
-- 多个实验同时达标只能先采用其中一个，其余分支必须基于新全量重测，不能把旧基线的提升直接相加。
+- 多个实验同时达标时，每次采用只推进一个候选。新全量上的对照用于后续采用，已保存的对照结果保留。
   不相交的配置改动自动合并；同一字段或同一资产文件改成不同内容时显示 `conflict`。
 - 生成器推全后，Judge 分支需要新的 AI 回复，会按原包相同题目重建；原包与原结果不改。
   明确的模型拒答作为失败题保留，其他异常可按断点重试。数据版本变化则显示 `blocked`。
@@ -85,13 +83,26 @@ python scripts/iterate_branches.py --instance example-agent retry \
 耗尽后显示 `retry_exhausted`，查看对应目录的 `scheduler.log`。`retry` 仅重置尝试次数，
 不会解除版本冲突或晋级门槛；评估包任务使用 `--kind pack`。
 
+只接续一个已存在的实验时，可使用独立 `worker --kind experiment`。一旦显式取消，等旧执行器退出再用
+`--resume` 解除该实验的取消标记，原成功结果和冻结条件沿用。需要等待临时服务故障恢复时可指定
+`--service-retry-seconds`，同时指定 `--timeout-seconds`，参数取本轮设置。
+
+```bash
+python scripts/iterate_branches.py --instance '<实例>' worker --kind experiment \
+  --job '<原实验 ID>' --workers '<每任务题目并发>' \
+  --timeout-seconds '<请求超时秒数>' --service-retry-seconds '<首次退避秒数>' --resume
+```
+
+服务恢复等待使用指数退避，最多三次恢复重试，冷却截止时间和已用次数随任务保存。该 worker 只接续指定实验，
+已完成结果直接保留，分支和采用指针由各自入口推进。认证故障、未分类故障和重试耗尽按原状态处理。
+
 文件位于 `instances/<实例>/`：
 
 | 路径 | 内容 |
 | --- | --- |
 | `branches/<name>/revisions/v-XXXX.json` | 冻结的提案、原基线、候选、评分协议和源包指纹 |
 | `branches/<name>/rounds/r-XXXX.json` | 每一轮的生产基线、合并候选、阶段与阻塞原因 |
-| `branches/<name>/state.json` | 当前提案、轮次列表与暂停状态 |
+| `branches/<name>/state.json` | 当前提案、轮次列表、阶段开关与暂停状态 |
 | `experiments/branch-<name>-r-XXXX-{smoke,dev,fixed}/` | 原有 spec/cases/state 和后台报告 |
 | `judge_eval/pack-*-rebase-*/` | 按原题重建的回复包、断点与生成实录 |
 | `scheduling/` | 调度尝试次数与子进程记录 |

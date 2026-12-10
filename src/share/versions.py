@@ -128,6 +128,22 @@ def binding(ref: str) -> dict:
 def require_runtime(config: dict, *, consumer: str | None = None) -> dict | None:
     """Do not silently ignore a binding or inject unfiltered historical facts."""
     info = validate_binding(config)
+    background = config.get('background')
+    if (consumer in (None, 'judge') and isinstance(background, dict)
+            and background.get('policy') == 'judge_self_wiki_v1'):
+        from src.judge.background import validate_policy
+        from src.judge.features import (response_role_features, utterance_attribution_features,
+                                        citation_features, wiki_conflict_features, wiki_search_features)
+        independent = {module.CHANNEL: module for module in
+                       (response_role_features, utterance_attribution_features, citation_features,
+                        wiki_conflict_features, wiki_search_features)}
+        if config.get('feature_channel') in independent:
+            independent[config['feature_channel']].require_policy(config)
+        else:
+            validate_policy(config)
+        if info is None:
+            raise ConfigError('Judge background 必须绑定 Share 版本和内容指纹')
+        return info
     if consumer == 'gen' and config.get('background') is not None:
         from src.generator.context.background import validate_policy
         validate_policy(config)

@@ -1,19 +1,4 @@
-"""fewshot.session：逐题 RecallSession 与 open_session 工厂。
-
-RecallSession.retrieve = 旧 PersonaFewShotRetriever.retrieve 626-740 行
-（query 特征计算、history_policy 校验、history_case validate、候选桶、
-precise_situation 覆盖、耗尽回退、sparse 逻辑）+ rank.score_and_select。
-返回行为旧一致（有序行、trace、dict(row) 拷贝），另按设计 §4 返回边界做
-递归深拷贝：嵌套修改不污染池内状态。
-
-render/render_selected/is_approved 与旧类逐字节语义一致
-（含逐题前后的 _history_sources.check() 调用点）。
-
-受控 identity 属性（设计 §6）：path/render_path/history_policy、全部 flags
-及 _history_sources 以实例属性暴露（与旧 PersonaFewShotRetriever 的
-vars() 形状一致），供适配器层 retrieval_cache 的 vars(retriever._original)
-键扫描继续工作；flags 镜像仅作缓存键身份，行为一律读 PreparedPool。
-"""
+"""Source-qualified recall sessions and indexed/in-memory assembly."""
 from __future__ import annotations
 
 from collections import Counter
@@ -31,17 +16,13 @@ from .recall_engines import (InMemoryRecallEngine, build_index_engine,
 class RecallSession:
     """逐题召回会话：只读消费 PreparedPool，经引擎做资格排除与词项特征。"""
 
-    def __init__(self, pool: PreparedPool, engine=None):
+    def __init__(self, pool: PreparedPool, engine=None, *, dense_recall=None):
         self._pool = pool
+        self._dense = None
+        if dense_recall is not None:
+            from .dense_recall import IncomingDenseRecall
+            self._dense = IncomingDenseRecall(pool, dense_recall)
         self._engine = engine if engine is not None else InMemoryRecallEngine()
-        # I4：处境标签/画像惰性缓存（与旧类 retrieve 打分循环内缓存逐字节同
-        # 语义）：标签键 id、画像键 (id, gap_move)，按“同 ID 行第一次进入循环”
-        # 的那行计算并驻留，跨查询有效（普通池只在 open_session 边界准备，
-        # 无需旧实现的 mtime 失效分支）。
-        self._row_situation_tag_cache: dict[str, set[str]] = {}
-        self._row_situation_profile_cache: dict[tuple[str, bool], dict[str, str]] = {}
-        self._row_latest_profile_cache: dict[int, dict[str, str]] = {}
-        self._row_sparse_eligibility_cache: dict[int, tuple[bool, bool | None]] = {}
         # 受控 identity 属性（适配器层 retrieval_cache 键扫描兼容，见模块文档）。
         # 属性在构造时从 PreparedPool 快照；与旧 PersonaFewShotRetriever 一样
         # 逐题路径不重读这些值。
@@ -76,7 +57,14 @@ class RecallSession:
         if close is not None:
             close()
 
-    # -- 旧 retrieve 626-740 行语义 ---------------------------------------
+    def reference_examples(self, ids):
+        from ..history import HistoryError
+        pool = self._pool
+        if (pool.history_policy != 'complete_before_input_v1'
+                or pool.history_sources is None or pool.render_path):
+            raise HistoryError('参考示例需要已核验的完整历史池，且不能替换展示文本')
+        return [pool._render_examples.get(key) for key in ids]
+
     def retrieve(
         self,
         query: str,
@@ -92,14 +80,26 @@ class RecallSession:
         diversity_prefix_size: int | None = None,
         include_retrieval_features: bool = False,
         history_case: dict | None = None,
+        candidate_scope: str | None = None,
+        reference_ids: tuple[str, ...] = (),
+        response_query: str | None = None,
+        diagnostic_ids: tuple[str, ...] = (),
+        sender_scope: tuple[str, str] | None = None,
     ) -> list[dict[str, Any]]:
-        """Return production-ranked examples（与旧 retrieve 输出逐字节等价）。
+        """Return source-qualified examples ranked by lexical overlap.
 
         ``include_retrieval_features`` is an offline-training hook. It adds a
         copy-only trace to returned top-k rows; the normal production path
         keeps the historical return shape and does no trace allocation.
         """
         pool = self._pool
+        if candidate_scope is not None:
+            from ..history import HistoryError
+            if candidate_scope != 'all_eligible_history_v1':
+                raise HistoryError(f'未知历史候选范围: {candidate_scope!r}')
+            if (pool.history_policy != 'complete_before_input_v1' or history_case is None
+                    or pool.prefer_same_chat_after_situation or pool.prefer_same_chat_after_exact_move):
+                raise HistoryError('全历史排序需要完整历史边界，且不支持同会话优先策略')
         q = QueryContext(
             query=query, chat_name=chat_name, is_group=is_group, limit=limit,
             relationship=relationship, chat_id=chat_id, interaction_context=interaction_context,
@@ -107,28 +107,9 @@ class RecallSession:
             current_context_messages=current_context_messages,
             diversity_prefix_size=diversity_prefix_size,
             include_retrieval_features=include_retrieval_features, history_case=history_case,
+            response_query=response_query,
         )
         q.query_terms = Counter(rank._terms(query))
-        q.query_messages = [part.strip() for part in query.splitlines() if part.strip()]
-        q.query_has_multiple_messages = len(q.query_messages) >= 2
-        q.situation_query = query
-        if pool.prioritize_latest_turn:
-            if q.query_messages:
-                q.situation_query = q.query_messages[-1]
-        q.query_situations = rank._situation_tags(
-            q.situation_query,
-            interaction_context,
-            pool.enable_clarification,
-        ) if use_situation else set()
-        q.query_profile = rank._situation_profile(
-            q.situation_query,
-            interaction_context,
-            pool.enable_clarification,
-            pool.enable_information_gap_response_move,
-        ) if use_situation else {}
-        q.query_latest_form = rank._latest_turn_form(q.query_messages[-1] if q.query_messages else q.situation_query)
-        q.query_group_participant_profile = rank._group_participant_profile(current_context_messages or [])
-        q.precise_situation = rank._precise_situation(q.situation_query) if use_situation and pool.enable_precise_situation else ""
         q.current_chat_id = chat_id or (rank._chat_id(chat_name) if chat_name else "")
         if pool.history_policy:
             from ..history import HistoryError
@@ -147,90 +128,37 @@ class RecallSession:
         def available(rows):
             return [r for r in rows if str(r['id']) not in resolved_exclude_ids] if pool.history_policy else rows
 
-        candidates = (self._candidate_rows(is_group, q.query_situations, resolved_exclude_ids if pool.history_policy else None)
-                      if use_situation else available(pool._rows_by_group.get(is_group, [])))
-        if include_retrieval_features:
-            q.candidate_pool_situation_filtered = {
-                str(row["id"]) for row in candidates
-            } != pool._row_ids_by_group.get(is_group, frozenset())
-        if q.precise_situation:
-            precise_candidates = available(pool._rows_by_group_precise_situation.get((is_group, q.precise_situation), []))
-            if precise_candidates:
-                candidates = precise_candidates
-                q.candidate_pool_precise_situation = True
-        if (
-            pool.prioritize_latest_turn
-            and not any(not resolved_exclude_ids or str(row["id"]) not in resolved_exclude_ids for row in candidates)
-        ):
-            candidates = available(pool._rows_by_group.get(is_group, []))
-            q.candidate_pool_exhaustion_fallback = True
-        if pool.avoid_concrete_examples_for_sparse_query and rank._is_sparse_turn(q.situation_query):
-            is_brief_exclamation = "brief_exclamation" in q.query_situations
-            candidates = self._sparse_candidates(
-                candidates, is_group, limit, is_brief_exclamation,
-                resolved_exclude_ids if pool.history_policy else None,
-            )
-            q.candidate_pool_sparse_portable = True
-        indexed_features = self._engine.term_features(pool, q.query_terms)
-        selected = rank.score_and_select(
-            pool, q, candidates, indexed_features,
-            (self._row_situation_tag_cache, self._row_situation_profile_cache),
-            latest_profile_cache=self._row_latest_profile_cache,
-        )
-        # 设计 §4 返回边界：先递归解冻（I10 冻结值不可 deepcopy）为独立普通
-        # list/dict 容器，与池内部零共享；嵌套修改不污染池内状态。
+        candidates = available(pool.rows if candidate_scope is not None
+                               else pool._rows_by_group.get(is_group, []))
+        if sender_scope is not None:
+            canonical_chat, sender = sender_scope
+            candidates = [row for row in candidates
+                          if row.get('source_span', {}).get('chat_id') == canonical_chat
+                          and row.get('context_messages')
+                          and row['context_messages'][-1].get('is_self') is False
+                          and row['context_messages'][-1].get('sender') == sender]
+        if diagnostic_ids:
+            from src.infrastructure import tracing
+            qualified = {str(row['id']) for row in pool.rows}
+            candidate_ids = {str(row['id']) for row in candidates}
+            tracing.note('fewshot_recall_diagnostics', {key: {
+                'source_qualified': key in qualified,
+                'excluded': key in resolved_exclude_ids,
+                'candidate': key in candidate_ids,
+            } for key in diagnostic_ids})
+        if self._dense is not None:
+            selected = self._dense.select(candidates, q, diagnostic_ids=diagnostic_ids)
+        else:
+            indexed_features = self._engine.term_features(pool, q.query_terms)
+            selected = rank.score_and_select(pool, q, candidates, indexed_features)
+        if reference_ids:
+            references = [row for row in self.reference_examples(reference_ids)
+                          if str(row['id']) in pool._row_ids_by_group.get(is_group, ())
+                          and str(row['id']) not in resolved_exclude_ids]
+            reference_keys = {str(row['id']) for row in references}
+            selected = (references + [row for row in selected
+                                      if str(row['id']) not in reference_keys])[:limit]
         return [thaw_value(dict(row)) for row in selected]
-
-    def _sparse_candidates(self, candidates: list[dict[str, Any]], is_group: bool,
-                           limit: int, is_brief_exclamation: bool,
-                           excluded: set[str] | None = None) -> list[dict[str, Any]]:
-        safe_candidates = [
-            row for row in candidates if self._sparse_eligible(row, is_brief_exclamation)
-        ]
-        if not is_brief_exclamation and len(safe_candidates) < limit:
-            safe_ids = {str(row['id']) for row in safe_candidates}
-            safe_candidates.extend(
-                row for row in self._pool._rows_by_group.get(is_group, [])
-                if (excluded is None or str(row['id']) not in excluded)
-                and str(row['id']) not in safe_ids
-                and self._sparse_eligible(row, False)
-            )
-        return safe_candidates
-
-    def _sparse_eligible(self, row, is_brief_exclamation: bool) -> bool:
-        row_key = id(row)
-        cached = self._row_sparse_eligibility_cache.get(row_key)
-        if cached is None:
-            brief_eligible = not rank._has_strong_concrete_payload(row)
-            cached = (brief_eligible, None if brief_eligible else False)
-            self._row_sparse_eligibility_cache[row_key] = cached
-        brief_eligible, portable_eligible = cached
-        if is_brief_exclamation or not brief_eligible:
-            return brief_eligible
-        if portable_eligible is None:
-            portable_eligible = (
-                not rank._has_context_bound_reply(row)
-                and rank._has_portable_sparse_reply(row)
-            )
-            self._row_sparse_eligibility_cache[row_key] = (brief_eligible, portable_eligible)
-        return portable_eligible
-
-    def _candidate_rows(self, is_group: bool, situations: set[str], excluded=None) -> list[dict[str, Any]]:
-        pool = self._pool
-        if situations:
-            matched: dict[str, dict[str, Any]] = {}
-            for situation in situations:
-                index = (
-                    pool._rows_by_group_latest_situation
-                    if pool.prioritize_latest_turn
-                    else pool._rows_by_group_situation
-                )
-                for row in index.get((is_group, situation), []):
-                    if not excluded or str(row['id']) not in excluded:
-                        matched[str(row["id"])] = row
-            if matched:
-                return list(matched.values())
-        return [r for r in pool._rows_by_group.get(is_group, []) if not excluded or str(r['id']) not in excluded]
 
     # -- 旧 render_selected / render（逐字节语义）--------------------------
     def render_selected(
@@ -238,18 +166,8 @@ class RecallSession:
         rows: list[dict[str, Any]],
         max_chars: int = 2500,
     ) -> tuple[str, list[str]]:
-        pool = self._pool
-        if pool.history_sources is not None:
-            pool.history_sources.check()
-            if pool.render_path:
-                from ..history import HistoryError
-                raise HistoryError('历史示例不能替换展示文本')
-            for row in rows:
-                pool.history_sources.validate(row, example=True)
-        render_rows = pool._render_rows_by_id
-        if render_rows:
-            rows = [render_rows.get(str(row.get("id")), row) for row in rows]
-        return self.render(rows, max_chars=max_chars)
+        from .rendering import render_selected
+        return render_selected(self, rows, max_chars=max_chars)
 
     @staticmethod
     def render(rows: list[dict[str, Any]], max_chars: int = 2500) -> tuple[str, list[str]]:
@@ -297,7 +215,8 @@ class RecallSession:
 
 def open_session(path: Path, *, render_path: Path | None = None,
                  flags: dict[str, bool] | None = None,
-                 index_policy: str = 'build') -> RecallSession:
+                 index_policy: str = 'build', recall_context: str | None = None,
+                 dense_recall: dict | None = None) -> RecallSession:
     """唯一组装入口（I9 准备顺序）：_bind_history → 探测索引绑定。
 
     - 历史策略池且无替换展示库：先探测索引绑定（代码摘要/flags/内容哈希
@@ -309,7 +228,7 @@ def open_session(path: Path, *, render_path: Path | None = None,
     - 发布不完整/损坏/来源核验失败仍由 database()/load 抛错拒绝，不回退。
     index_policy 语义不变（build/use_if_present）。
     """
-    pool = PreparedPool(path, render_path=render_path, flags=flags)
+    pool = PreparedPool(path, render_path=render_path, flags=flags, recall_context=recall_context)
     pool._bind_history()
     engine = None
     indexable = bool(pool.history_policy) and pool.render_path is None
@@ -322,4 +241,4 @@ def open_session(path: Path, *, render_path: Path | None = None,
             engine = build_index_engine(pool)
     if engine is None:
         engine = InMemoryRecallEngine()
-    return RecallSession(pool, engine)
+    return RecallSession(pool, engine, dense_recall=dense_recall)

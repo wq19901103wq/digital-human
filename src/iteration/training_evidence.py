@@ -92,8 +92,24 @@ class Evidence:
         return [entry for e in op.get('events', []) if e['kind'] in ('cache_hit', 'cache_lookup')
                 if (entry := self.cache_entry(e, cid, op['round'])) is not None]
 
-    def feature_request(self, op, cid, blind, features, config):
-        prompt, schema = rt.feature_extractor_prompt(blind), rt.feature_response_json_schema()
+    def feature_request(self, op, cid, blind, features, config, *, channel=None):
+        from src.judge.scoring.identity_channels import resolve
+        joint = resolve(channel) if channel is not None else None
+        if joint is not None and hasattr(joint, 'request_parts'):
+            from .response_role_evidence import feature_request
+            return feature_request(self, op, cid, blind, features, config, channel=joint)
+        instructions = None
+        if channel is None:
+            prompt, schema = rt.feature_extractor_prompt(blind), rt.feature_response_json_schema()
+            parser = rt.parse_feature_response
+        else:
+            prompt, schema = joint.prompt_for(blind), joint.response_schema(blind)
+            parser = lambda raw: joint.parse_response(raw, blind)
+            if hasattr(joint, 'developer_for'):
+                instructions = {'role': 'developer', 'content': joint.developer_for(blind)}
+                require(any(event['kind'] == 'judge_instructions' and event['data'] == instructions
+                            for event in op.get('events', [])),
+                        f'{cid}: missing feature instruction role/content evidence')
         verified = 0
         for event in op.get('events', []):
             if event['kind'] != 'codex':
@@ -103,7 +119,7 @@ class Evidence:
                     f'{cid}: actual feature prompt/config/schema differs')
             if event['status'] == 'ok':
                 try:
-                    parsed = rt.parse_feature_response(event['response']['text'])
+                    parsed = parser(event['response']['text'])
                 except ValueError:
                     continue
                 if parsed == features:
@@ -113,10 +129,13 @@ class Evidence:
             if entry['layer'] != 'llm_request' or identity.get('prompt') != prompt:
                 continue
             require(identity['schema'] == schema, f'{cid}: cached feature schema differs')
+            if instructions is not None:
+                require(identity['client'].get('judge_instructions') == instructions,
+                        f'{cid}: cached feature instruction role/content differs')
             require(all(identity['client'][k] == config[k] for k in
                         ('provider', 'model', 'reasoning_effort', 'codex_cli_version')),
                     f'{cid}: cached feature configuration differs')
-            require(rt.parse_feature_response(entry['value']) == features, f'{cid}: cached feature value differs')
+            require(parser(entry['value']) == features, f'{cid}: cached feature value differs')
             verified += 1
         require(verified > 0, f'{cid}: no actual or cached feature request evidence')
         self.counts['feature_requests_verified'] += 1
@@ -133,7 +152,9 @@ def generation_cache(evidence, directory):
         current.db.close()
 
 def generations(directory, spec, cases, pool, evidence, complete):
+    from .training_selection import load as load_selection
     saved = evidence.document(directory / 'generations.json')
+    selection = load_selection(directory, spec, cases, saved)
     require(saved['identity'] == digest(spec), 'generation specification changed')
     by_id = {c['case_id']: c for c in cases}
     require(saved['entries'].keys() <= by_id.keys(), 'unselected generation case')
@@ -185,7 +206,8 @@ def generations(directory, spec, cases, pool, evidence, complete):
         valid[cid] = entry
         evidence.counts[spec['dataset'] + '_generations_checked'] += 1
     if complete:
-        require(len(valid) == len(cases), 'generation is incomplete')
+        expected = set(selection['training_case_ids']) if selection else set(by_id)
+        require(set(valid) == expected, 'generation is incomplete')
     return valid
 def norm(text):
     return re.sub(r'\s+', '', html.unescape(str(text or '')))
@@ -217,6 +239,10 @@ def sources(directory, spec, evidence):
     require(dev == lines(data / 'judge_dev_pool.jsonl'), 'development cases/order changed')
     purpose = evidence.document(data / 'purposes.json')['protocol']
     cutoff, heldout = purpose['development_start'], set(purpose['unseen_chat_ids'])
+    from src.data.judge_isolation import study_mode, verify_study
+    mode = study_mode(spec)
+    if mode is not None:
+        verify_study(directory, spec)
     source = load_history(data)
     require({c['case_id']: c for c in source.role('judge_training')} == {c['case_id']: c for c in train}
             and len({c['case_id'] for c in train}) == len(train), 'training source mismatch')
@@ -239,14 +265,17 @@ def sources(directory, spec, evidence):
                 source_text_matches(c['text'], r['text']) and all(c[k] == r[k] for k in ('sender', 'is_self', 'timestamp'))
                 for c, r in zip(case['context'], rows[start:middle])), 'context provenance differs')
             if role == 'training':
-                require(rows[end-1]['timestamp'] < cutoff and span['chat_id'] not in heldout, 'future/heldout training')
-            else:
+                require(span['chat_id'] not in heldout and (mode is not None or rows[end-1]['timestamp'] < cutoff),
+                        'future/heldout training')
+            elif mode is None:
                 require(rows[start]['timestamp'] >= cutoff, 'development before learning cutoff')
             ids.update(r['message_id'] for r in rows[start:end])
             evidence.counts[role + '_source_spans'] += 1
-    require(not learned & tested, 'learning/evaluation full-message overlap')
+    if mode is None:
+        require(not learned & tested, 'learning/evaluation full-message overlap')
     audit = evidence.document(directory / 'source_audit.json')
     reference = evidence.document(directory / 'reference.json')
+    require(mode is None or not reference['examples'], '题答隔离训练不能增加未认证参考')
     require(set(reference) == {'facts', 'examples'} and not reference['facts']
             and len(reference['examples']) == len(audit['reference_spans']),
             'unverified static material retained')
@@ -264,7 +293,7 @@ def sources(directory, spec, evidence):
         evidence.counts['static_reference_spans'] += 1
     names, members = Counter(), Counter()
     for case in train:
-        _, meta = blind_case(case, [], [])
+        _, meta = blind_case(case, [], [], config=spec.get('judge_policy'))
         if meta['relationship'] == 'group':
             names[str(meta['group_name'])] += 1
             members.update((str(meta['source_chat_id']), str(s)) for s in meta['recent_speakers'][:3] if s != '__self__')
@@ -274,7 +303,28 @@ def sources(directory, spec, evidence):
     require(template['feature_system']['context_schema'] == expected, 'category vocabulary leaks outside training')
     require(not np.any(template['final_model']['coefficients']), 'old LR weights retained')
     from .materials import validation
-    validation.require_materials(spec['data_ref'], [versions.generator_dir(spec['generator_ref'])])
+    from . import gbdt_training
+    materials = [versions.generator_dir(spec['generator_ref'])]
+    if spec['kind'] == gbdt_training.KIND:
+        from .training import DEFAULT_RECIPE, model_template
+        gbdt_training.validate_spec(spec)
+        identifiers = spec['preflight_case_ids']
+        require(4 <= len(identifiers) <= 24 and len(set(identifiers)) == len(identifiers),
+                'GBDT preflight population changed')
+        require(train == gbdt_training.representative_order(lines(data / 'judge_training.jsonl'), len(identifiers))
+                and identifiers == [case['case_id'] for case in train[:len(identifiers)]],
+                'GBDT representative training order changed')
+        require(template == model_template(train, DEFAULT_RECIPE, spec['judge_policy']),
+                'GBDT zero schema differs from the frozen training population')
+        if mode is None:
+            materials.append(versions.judge_dir(spec['source_judge'])['dir'])
+        else:
+            gbdt_training.require_source(spec)
+    if mode is not None:
+        from src.data.judge_isolation import require_generator
+        require_generator(spec)
+    else:
+        validation.require_materials(spec['data_ref'], materials)
     return selected
 
 def vector(model, features, blind, metadata):
@@ -293,6 +343,7 @@ def vector(model, features, blind, metadata):
     return result
 
 def training(directory, spec, train, generated, arm, evidence, complete):
+    from .training_selection import require_rows
     target = directory / arm
     labels = ['A'] * (len(train)//2) + ['B'] * (len(train)-len(train)//2)
     random.Random(42).shuffle(labels)
@@ -303,14 +354,15 @@ def training(directory, spec, train, generated, arm, evidence, complete):
             continue
         a, b = ((case['human_reply'], generated[cid]['replies']) if human == 'A' else
                 (generated[cid]['replies'], case['human_reply']))
-        blind, meta = blind_case(case, a, b)
+        blind, meta = blind_case(case, a, b, config=spec.get('judge_policy'))
         rows.append({'case_id': cid, 'split': 'train', 'human_option': human, 'source_case_id': cid,
             'source_chat_id': case['source_chat_id'], 'source_message_id': case['source_message_id'],
             'metadata': meta, 'blind': blind})
     by_id = {r['case_id']: r for r in rows}
     checkpoint = evidence.document(target / ('features.json' if complete else 'preflight.json'))
     if complete:
-        require(digest(evidence.document(target / 'training.json')['rows']) == digest(rows) and len(rows) == spec['training_total'],
+        require_rows(directory, spec, rows)
+        require(digest(evidence.document(target / 'training.json')['rows']) == digest(rows),
                 'training labels/order differ')
         fspec = evidence.document(target / 'spec.json')
         require(fspec == {**spec, 'id': directory.name + '-' + arm, 'feature_config': spec['feature_configs'][arm],
@@ -320,7 +372,8 @@ def training(directory, spec, train, generated, arm, evidence, complete):
             'extractor': input_code_hash(spec, 'judge/lr_retrain.py')}), 'feature checkpoint identity differs')
         require(set(checkpoint['entries']) == set(by_id), 'missing or extra training features')
     else:
-        require(checkpoint['identity'] == digest(spec) and set(checkpoint['entries']) == {r['case_id'] for r in train[:2]},
+        identifiers = spec.get('preflight_case_ids', [r['case_id'] for r in train[:2]])
+        require(checkpoint['identity'] == digest(spec) and set(checkpoint['entries']) == set(identifiers),
                 'preflight conditions changed')
     model = rt.load_formal_judge(directory / 'model_template.json')
     vectors = {}
@@ -340,6 +393,9 @@ def training(directory, spec, train, generated, arm, evidence, complete):
             evidence.counts[arm + '_training_features'] += 1
     if not complete:
         return
+    from . import gbdt_training
+    if spec['kind'] == gbdt_training.KIND:
+        return gbdt_training.verify_fit(directory, spec, arm, rows, checkpoint['entries'])
     with warnings.catch_warnings():
         warnings.simplefilter('error', ConvergenceWarning)
         fitted = LogisticRegression(**spec['recipe']).fit(csr_matrix(np.stack([vectors[r['case_id']] for r in rows])),
@@ -358,7 +414,7 @@ def training(directory, spec, train, generated, arm, evidence, complete):
             and info['config'].get('decision_policy', 'hybrid') == spec['scoring']['decision_policy'],
             'hybrid configuration differs')
     return {'judge_ref': ref, 'training_cases': len(rows), 'dimensions': len(model.feature_names), 'coefficient_max_difference': delta}
-def training_rows(cases, generated):
+def training_rows(cases, generated, config=None):
     rows = []
     labels = ['A'] * (len(cases)//2) + ['B'] * (len(cases)-len(cases)//2)
     random.Random(42).shuffle(labels)
@@ -367,16 +423,22 @@ def training_rows(cases, generated):
         if entry.get('status') != 'ok':
             continue
         a, b = (case['human_reply'], entry['replies']) if human == 'A' else (entry['replies'], case['human_reply'])
-        blind, metadata = blind_case(case, a, b)
+        blind, metadata = blind_case(case, a, b, config=config)
         rows.append({'case_id': case['case_id'], 'split': 'train', 'human_option': human,
             'source_case_id': case['case_id'], 'source_chat_id': case['source_chat_id'],
             'source_message_id': case['source_message_id'], 'metadata': metadata, 'blind': blind})
     return rows
 def checkpoint(directory, spec, rows):
     path = directory / 'features.json'
-    expected = cache.digest({'training': spec['training_sha256'], 'config': spec['feature_config'],
-                             'runtime': input_code_hash(spec, 'judge/corrected_v1.py'),
-                             'extractor': input_code_hash(spec, 'judge/lr_retrain.py')})
+    if spec.get('feature_channel') is not None:
+        from ..judge.identity_channels import resolve
+        joint = resolve(spec['feature_channel'])
+        expected = cache.digest({'training': spec['training_sha256'], 'config': spec['feature_config'],
+                                 'channel': spec['channel']})
+    else:
+        expected = cache.digest({'training': spec['training_sha256'], 'config': spec['feature_config'],
+                                 'runtime': input_code_hash(spec, 'judge/corrected_v1.py'),
+                                 'extractor': input_code_hash(spec, 'judge/lr_retrain.py')})
     value = read(path) if path.exists() else {'identity': expected, 'entries': {}}
     if value['identity'] != expected:
         raise ConfigError('特征检查点配置指纹不一致')
@@ -385,8 +447,11 @@ def checkpoint(directory, spec, rows):
         if key not in by_id or entry['input_sha256'] != cache.digest(by_id[key]):
             raise ConfigError('特征检查点样本内容或标签已变化')
         if entry['status'] == 'ok':
-            rt.validate_option_features(entry['features']['option_A'])
-            rt.validate_option_features(entry['features']['option_B'])
+            if spec.get('feature_channel') is not None:
+                joint.parse_response(json.dumps(entry['features']), by_id[key]['blind'])
+            else:
+                rt.validate_option_features(entry['features']['option_A'])
+                rt.validate_option_features(entry['features']['option_B'])
             if entry['features_sha256'] != cache.digest(entry['features']):
                 raise ConfigError('特征检查点产出被修改')
     return value

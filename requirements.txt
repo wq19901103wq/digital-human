@@ -11,3 +11,7 @@ pytest>=8.0         # 测试
 
 numpy>=1.24
 scipy>=1.10
+
+beautifulsoup4>=4.12  # 可选公开网页查询的 HTML 提取
+
+requests>=2.31  # Shared web tools for host applications

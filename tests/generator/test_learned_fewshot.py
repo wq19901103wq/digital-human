@@ -326,6 +326,98 @@ def test_ranked_selection_budget_ties_and_duplicates():
         selection.choose([a], [float('nan')], Renderer(), count=1, budget=1000)
 
 
+def test_same_sender_selection_prioritizes_only_one_reference_within_budget():
+    rows = [example(str(i), i + 1) for i in range(5)]
+    for i, row in enumerate(rows):
+        row['source_span']['chat_id'] = 'group'
+        row['context_messages'][-1]['sender'] = 'peer' if i >= 3 else 'other'
+        row['reply'] = [str(i)]
+    options = dict(count=3, budget=2500)
+    scores = [5, 4, 3, 2, 1]
+    assert selection.choose(rows, scores, Renderer(), **options) == rows[:3]
+    assert selection.choose(rows, scores, Renderer(), sender_scope=('group', 'peer'),
+                            **options) == [rows[3], *rows[:2]]
+    assert selection.choose(rows, scores, Renderer(), sender_scope=('elsewhere', 'peer'),
+                            **options) == rows[:3]
+    rows[3]['reply'] = ['x' * 5000]
+    assert selection.choose(rows, scores, Renderer(), sender_scope=('group', 'peer'),
+                            **options) == rows[:3]
+
+
+def test_same_sender_priority_does_not_displace_higher_ranked_scenes():
+    rows = [example(str(i), i + 1) for i in range(5)]
+    for index, row in enumerate(rows):
+        row['source_span']['chat_id'] = 'group'
+        row['context_messages'][-1]['sender'] = 'peer' if index >= 2 else 'other'
+        row['reply'] = [str(index)]
+    scores = [5, 4, 3, 2, 1]
+    options = dict(count=3, budget=5000, sender_scope=('group', 'peer'), sender_rank_limit=3)
+    assert selection.choose(rows, scores, Renderer(), **options) == [rows[2], rows[0], rows[1]]
+    rows[2]['context_messages'][-1]['sender'] = 'other'
+    assert selection.choose(rows, scores, Renderer(), **options) == rows[:3]
+    assert selection.choose(rows, scores, Renderer(), **dict(options, sender_scope=None)) == rows[:3]
+
+
+def test_same_chat_selection_keeps_scores_within_scope_and_falls_back():
+    rows = [example(str(i), i + 1) for i in range(6)]
+    for i, row in enumerate(rows):
+        row['source_span']['chat_id'] = 'elsewhere' if i in (0, 2) else 'group'
+        row['context_messages'][-1]['sender'] = 'peer' if i >= 4 else 'other'
+        row['reply'] = [str(i)]
+    scores = [6, 5, 4, 3, 2, 1]
+    options = dict(count=3, budget=5000, sender_scope=('group', 'peer'))
+    assert selection.choose(rows, scores, Renderer(), **options) == [rows[4], rows[0], rows[1]]
+    assert selection.choose(rows, scores, Renderer(), prefer_same_chat=True,
+                            **options) == [rows[4], rows[1], rows[3]]
+    options['count'] = 6
+    assert selection.choose(rows, scores, Renderer(), prefer_same_chat=True,
+                            **options) == [rows[i] for i in (4, 1, 3, 5, 0, 2)]
+    rows[1]['reply'] = ['x' * 10000]
+    rows[5] = dict(rows[4], id='duplicate')
+    assert selection.choose(rows, scores, Renderer(), prefer_same_chat=True,
+                            **options) == [rows[i] for i in (4, 3, 0, 2)]
+
+
+
+@pytest.mark.parametrize('chat,ids,expected', [
+    ('group', list(range(2, 8)), ['a', 'c']),
+    ('group', list(range(3, 9)), ['a', 'c']),
+    ('group', list(range(4, 10)), ['a', 'b', 'c']),
+    ('other', list(range(2, 8)), ['a', 'b', 'c']),
+    (None, list(range(2, 8)), ['a', 'b', 'c']),
+    ('group', [0, 1], ['a', 'b', 'c']),
+])
+def test_selection_skips_overlapping_source_windows_but_keeps_distinct_scenes(chat, ids, expected):
+    rows = [example(name, i) for i, name in enumerate(('a', 'b', 'c'), 1)]
+    for row in rows:
+        row['source_span']['chat_id'] = 'group'
+        row['reply'] = [row['id']]
+    rows[0]['context_message_ids'] = list(range(6))
+    rows[1]['context_message_ids'] = ids
+    rows[1]['source_span']['chat_id'] = chat
+    rows[2]['context_message_ids'] = list(range(20, 26))
+    details = []
+    chosen = selection.choose(rows, [3, 2, 1], Renderer(), count=3, budget=5000, decisions=details)
+    assert [row['id'] for row in chosen] == expected
+    assert details[1]['decision'] == ('context_overlap' if 'b' not in expected else 'selected')
+    assert selection.choose(rows, [3, 2, 1], Renderer(), count=3, budget=5000,
+                            deduplicate_context=False) == rows
+
+
+def test_context_overlap_respects_sender_priority_and_budget_rejections():
+    rows = [example(name, i) for i, name in enumerate(('a', 'b', 'c'), 1)]
+    for row in rows:
+        row['source_span']['chat_id'] = 'group'
+        row['reply'] = [row['id']]
+        row['context_message_ids'] = list(range(6))
+    rows[1]['context_messages'][-1]['sender'] = 'peer'
+    rows[2]['context_message_ids'] = list(range(20, 26))
+    options = dict(count=3, budget=5000, sender_scope=('group', 'peer'))
+    assert selection.choose(rows, [3, 2, 1], Renderer(), **options) == rows[1:]
+    rows[1]['reply'] = ['x' * 10000]
+    assert selection.choose(rows, [3, 2, 1], Renderer(), **options) == [rows[0], rows[2]]
+
+
 def test_recall_reuses_guard_and_strict_history(monkeypatch):
     target = dict(record(10), case_id='target')
     a, b, same_second = example('a'), example('b', 2), example('same')
@@ -387,11 +479,68 @@ def test_recall_source_overlap_policy_rejects_unknown_configuration():
         selection.recall(Retriever(), {}, source_overlap_policy='typo')
 
 
+@pytest.mark.parametrize('identity', ['historical', 'online', 'self', 'missing_sender',
+                                   'unknown_self', 'missing_chat', 'private'])
+def test_same_sender_recall_adds_routes_only_for_confirmed_chat_identity(monkeypatch, identity):
+    target = dict(record(10), case_id='target', chat_type='group')
+    target['source_span']['chat_id'] = 'canonical-group'
+    if identity == 'online':
+        class Online(dict):
+            _canonical_chat = 'canonical-group'
+        target = Online(target)
+        target.pop('source_span')
+    elif identity == 'self':
+        target['context'][-1]['is_self'] = True
+    elif identity == 'missing_sender':
+        target['context'][-1]['sender'] = ''
+    elif identity == 'unknown_self':
+        target['context'][-1].pop('is_self')
+    elif identity == 'missing_chat':
+        target['source_span'].pop('chat_id')
+    elif identity == 'private':
+        target['chat_type'] = 'private'
+    a, extra, future = example('a'), example('extra', 2), example('future')
+    future['source_span']['end_timestamp'] = target['input_cutoff']['timestamp']
+    calls = []
+    class Retriever:
+        def retrieve(self, **options):
+            calls.append(options)
+            return [extra, future, a] if 'sender_scope' in options else [a]
+    monkeypatch.setattr(selection, 'eligible', lambda row, case: True)
+    active = identity in ('historical', 'online', 'private')
+    assert selection.recall(Retriever(), target) == [a]
+    assert len(calls) == 2 and all('sender_scope' not in call for call in calls)
+    calls.clear()
+    rows = selection.recall(Retriever(), target, same_sender_recall=selection.SAME_SENDER_RECALL)
+    assert {row['id'] for row in rows} == ({'a', 'extra'} if active else {'a'})
+    assert len(calls) == (4 if active else 2)
+    if active:
+        assert [call['query'] for call in calls[:2]] == [call['query'] for call in calls[2:]]
+        assert all(call['sender_scope'] == ('canonical-group', 'person') for call in calls[2:])
+        monkeypatch.setattr(selection, 'eligible', lambda row, case: row is not extra)
+        with pytest.raises(ConfigError, match='ineligible'):
+            selection.recall(Retriever(), target, same_sender_recall=selection.SAME_SENDER_RECALL)
+
+
 @pytest.mark.parametrize('switches, message', [
     ({'learned': selection.POLICY, 'source_overlap_policy': 'typo'},
      'Unsupported learned source overlap policy'),
     ({'source_overlap_policy': selection.SOURCE_OVERLAP_POLICY},
      'source_overlap_policy requires learned few-shot selection'),
+    ({'learned': selection.POLICY, 'same_sender_recall': 'typo'},
+     'Unsupported learned same sender recall'),
+    ({'same_sender_recall': selection.SAME_SENDER_RECALL},
+     'same_sender_recall requires learned few-shot selection'),
+    ({'same_sender_selection': 'typo'}, 'Unsupported learned same sender selection'),
+    ({'same_sender_selection': selection.SAME_SENDER_SELECTION},
+     'same_sender_selection requires learned same-sender recall without reranking'),
+    ({'learned': selection.POLICY, 'same_sender_selection': selection.SAME_SENDER_SELECTION},
+     'same_sender_selection requires learned same-sender recall without reranking'),
+    ({'learned': selection.POLICY, 'same_sender_selection': selection.SAME_CHAT_SELECTION},
+     'same_sender_selection requires learned same-sender recall without reranking'),
+    ({'learned': selection.POLICY, 'same_sender_recall': selection.SAME_SENDER_RECALL,
+      'same_sender_selection': selection.SAME_SENDER_SELECTION, 'reranker': True},
+     'same_sender_selection requires learned same-sender recall without reranking'),
 ])
 def test_generator_rejects_invalid_source_overlap_configuration(monkeypatch, switches, message):
     from src.generator import generator
@@ -402,24 +551,35 @@ def test_generator_rejects_invalid_source_overlap_configuration(monkeypatch, swi
 
 
 @pytest.mark.parametrize('policy', [None, selection.SOURCE_OVERLAP_POLICY])
-def test_generator_passes_source_overlap_policy_to_shared_recall(monkeypatch, policy):
+@pytest.mark.parametrize('sender_policy', [None, selection.SAME_SENDER_RECALL])
+@pytest.mark.parametrize('sender_selection', [None, selection.SAME_SENDER_SELECTION,
+                                              selection.SAME_CHAT_SELECTION])
+def test_generator_passes_source_overlap_policy_to_shared_recall(monkeypatch, policy, sender_policy,
+                                                                sender_selection):
+    from types import SimpleNamespace
     from src.generator.generator import ReplyGenerator
     target, rows = dict(record(10), case_id='target'), [example('a')]
     generator = ReplyGenerator.__new__(ReplyGenerator)
+    generator._builder = SimpleNamespace(identity=None)
     generator._cfg = {'retriever': {} if policy is None else {'source_overlap_policy': policy}}
+    generator._cfg['retriever']['same_sender_recall'] = sender_policy
+    generator._cfg['retriever']['same_sender_selection'] = sender_selection
     generator._retriever = Renderer()
     generator._max_shots, generator._budget = 3, 2500
     generator._selection, generator._reranker = None, None
     generator._check_sources = lambda: None
     calls = []
-    def recall(retriever, case, *, source_overlap_policy):
+    def recall(retriever, case, *, source_overlap_policy, same_sender_recall):
         assert retriever is generator._retriever and case is target
+        assert same_sender_recall == sender_policy
         calls.append(source_overlap_policy)
         return rows
     class Selector:
-        def select(self, case, recalled, *, count, budget, retriever, check):
+        def select(self, case, recalled, *, count, budget, retriever, check, **options):
             assert case is target and recalled is rows
             assert count == 3 and budget == 2500 and retriever is generator._retriever
+            assert options == ({} if sender_selection is None else
+                               {'same_sender_selection': sender_selection})
             check()
             return recalled
     generator._learned = Selector()
@@ -444,6 +604,47 @@ def test_serving_features_match_training_and_ignore_target_answers():
     changed = deepcopy(target)
     changed.update(human_reply=['other answer'], generated_reply=['other generation'], z=0)
     assert selection.feature_rows(changed, rows, refs, values) == expected
+
+
+def test_local_serving_matches_training_without_constructing_feature_client(tmp_path, monkeypatch):
+    from src.generator.fewshot import local_features
+    target, rows = dict(record(10), case_id='target'), [example('a'), example('b', 2)]
+    transform = {'local': local_features.VERSION}
+    groups = [dict(target=target, candidates=[{'example': row} for row in rows], indices=[0, 1])]
+    expected = local_features.assemble(groups)
+    write_json(tmp_path / 'model.json', {'feature_transform': transform})
+    write_json(tmp_path / 'provenance.json', {})
+    def forbidden(*args, **kwargs):
+        pytest.fail('local selection must not construct or call a feature model')
+    monkeypatch.setattr(selection, 'CodexJudgeClient', forbidden)
+    selector = selection.LearnedSelector(tmp_path, tmp_path / 'cache')
+    assert selector.client is None and selector.uses_local_features
+    assert selector.tasks(target, rows) == ({}, {})
+    assert selection.feature_rows(target, rows, {}, {}, transform=transform) == expected
+    changed = dict(target, human_reply=['secret'], generated_reply=['secret'], reply=['secret'])
+    assert selection.feature_rows(changed, rows, {}, {}, transform=transform) == expected
+
+
+def test_local_deployment_binds_its_feature_runtime(tmp_path, monkeypatch):
+    from src.generator.fewshot import local_features
+    runtime = {name: 'frozen' for name in learned_sources.SERVING_RUNTIME}
+    local_path = 'src/generator/fewshot/local_features.py'
+    runtime[local_path] = 'frozen'
+    monkeypatch.setattr(learned_sources, 'sha256_file', lambda path: 'frozen')
+    parent = dict(kind='local_fewshot_feature_comparison', feature_transform=local_features.VERSION,
+                  runtime=runtime)
+    child = dict(parent_sha256=selection.digest(parent), method='xgb_local',
+                 feature_transform=local_features.VERSION)
+    write_json(tmp_path / 'manifest.json', {'kind': 'cached_fewshot_architecture_comparison'})
+    assert learned_sources.deployment_recipe(parent, child, tmp_path, tmp_path, set()) == {
+        'local': local_features.VERSION}
+    assert learned_sources.serving_runtime(parent)[local_path] == 'frozen'
+    runtime[local_path] = 'changed'
+    with pytest.raises(ConfigError, match='feature/scoring runtime changed'):
+        learned_sources.serving_runtime(parent)
+    child['parent_sha256'] = 'wrong'
+    with pytest.raises(ConfigError, match='deployment recipe'):
+        learned_sources.deployment_recipe(parent, child, tmp_path, tmp_path, set())
 
 
 @pytest.fixture
@@ -500,6 +701,121 @@ def checked_selector(tmp_path, monkeypatch):
     return SimpleNamespace(selector=selector, client=client, source=source,
                            checks=checks, scored=scored, select=select,
                            target=target, rows=rows)
+
+
+def test_local_online_selection_uses_owner_view_and_shared_budget(checked_selector):
+    from types import SimpleNamespace
+    from src.data.online import OnlineCase
+    from src.generator.fewshot import local_features
+    value = checked_selector
+    value.selector.model = {'feature_transform': {'local': local_features.VERSION}}
+    views = []
+    def view(case):
+        views.append(case)
+        return value.target
+    owner = SimpleNamespace(feature_view=view, sources=SimpleNamespace(hashes={}))
+    online = OnlineCase({}, owner, 'chat', [], None)
+    selected = value.selector.select(online, value.rows, count=1, budget=2500,
+                                    retriever=Renderer, check=lambda: value.checks.append(True))
+    assert views == [online] and value.client.calls == []
+    assert len(value.checks) == 2 and len(value.scored) == 1
+    assert selected == selection.choose(value.rows, [0, 1], Renderer, count=1, budget=2500)
+    value.source['valid'] = False
+    with pytest.raises(ConfigError, match='feature source changed'):
+        value.select()
+
+
+@pytest.mark.parametrize('local', [False, True])
+def test_same_sender_rank_limit_survives_online_feature_view(checked_selector, local):
+    from types import SimpleNamespace
+    from src.data.online import OnlineCase
+    from src.generator.fewshot import local_features
+    value = checked_selector
+    target = value.target
+    target['chat_type'] = 'group'
+    target['source_span']['chat_id'] = 'feature-only-chat'
+    target['context'][-1].update(sender='peer', is_self=False)
+    for index, row in enumerate(value.rows):
+        row['source_span']['chat_id'] = 'group'
+        row['context_messages'][-1].update(sender='peer' if index == 0 else 'other', is_self=False)
+    fields = deepcopy(target)
+    fields.pop('source_span')
+    owner = SimpleNamespace(feature_view=lambda case: target, sources=SimpleNamespace(hashes={}))
+    online = OnlineCase(fields, owner, 'group', [], None)
+    if local:
+        value.selector.model = {'feature_transform': {'local': local_features.VERSION}}
+    selected = value.selector.select(online, value.rows, count=1, budget=2500,
+        retriever=Renderer, check=lambda: None, same_sender_selection=selection.SAME_SENDER_SELECTION)
+    assert selected == [value.rows[1]]
+
+
+@pytest.mark.parametrize('local', [False, True])
+@pytest.mark.parametrize('identity', ['historical', 'online', 'private', 'self',
+                                    'missing_sender', 'unknown_self', 'missing_chat'])
+def test_same_chat_selection_scope_survives_online_feature_view(checked_selector, local, identity):
+    from types import SimpleNamespace
+    from src.data.online import OnlineCase
+    from src.generator.fewshot import local_features
+    value = checked_selector
+    target = value.target
+    target['chat_type'] = 'group'
+    target['source_span']['chat_id'] = 'group'
+    rows = [example(str(i), i + 1) for i in range(4)]
+    for i, row in enumerate(rows):
+        row['source_span']['chat_id'] = 'group' if i < 2 else 'elsewhere'
+        row['context_messages'][-1]['sender'] = 'person' if i == 0 else 'other'
+        row['reply'] = [str(i)]
+    if local:
+        value.selector.model = {'feature_transform': {'local': local_features.VERSION}}
+    if identity == 'online':
+        fields = deepcopy(target)
+        fields.pop('source_span')
+        target['source_span']['chat_id'] = 'feature-only-chat'
+        owner = SimpleNamespace(feature_view=lambda case: target,
+                                sources=SimpleNamespace(hashes={}))
+        case = OnlineCase(fields, owner, 'group', [], None)
+    else:
+        case = target
+        if identity == 'private':
+            case['chat_type'] = 'private'
+        elif identity == 'self':
+            case['context'][-1]['is_self'] = True
+        elif identity == 'missing_sender':
+            case['context'][-1]['sender'] = ''
+        elif identity == 'unknown_self':
+            case['context'][-1].pop('is_self')
+        elif identity == 'missing_chat':
+            case['source_span'].pop('chat_id')
+    if identity == 'unknown_self':
+        with pytest.raises(ConfigError, match='Ranker context lacks speaker roles or text'):
+            value.selector.select(case, rows, count=3, budget=5000, retriever=Renderer,
+                check=lambda: None, same_sender_selection=selection.SAME_CHAT_SELECTION)
+        return
+    selected = value.selector.select(case, rows, count=3, budget=5000,
+        retriever=Renderer, check=lambda: None, same_sender_selection=selection.SAME_CHAT_SELECTION)
+    expected = (0, 1, 3) if identity in ('historical', 'online', 'private') else (3, 2, 1)
+    assert selected == [rows[i] for i in expected]
+    assert bool(value.client.calls) is not local
+
+
+def test_local_precompute_skips_population_recall_and_model_requests(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+    from src.generator.fewshot import local_features
+    monkeypatch.setattr(learned_gen.experiment, 'spec_of', lambda *a: {'data_ref': 'd-test'})
+    monkeypatch.setattr(versions, 'data_version_dir', lambda *a: tmp_path)
+    monkeypatch.setattr(versions, 'generator_dir', lambda *a: tmp_path)
+    monkeypatch.setattr(versions, 'load_generator', lambda *a: {'config': {}})
+    monkeypatch.setattr(learned_gen, 'LearnedSelector', lambda *a: SimpleNamespace(
+        uses_local_features=True, model={'feature_transform': {'local': local_features.VERSION}}))
+    def forbidden(*args, **kwargs):
+        pytest.fail('local precompute must not enumerate history or request features')
+    monkeypatch.setattr(learned_gen.datasets, 'rows_for', forbidden)
+    monkeypatch.setattr(learned_gen, 'open_session', forbidden)
+    monkeypatch.setattr(learned_gen.extraction, 'run', forbidden)
+    learned_gen.precompute(tmp_path, 'g-test', tmp_path, 1)
+    assert read_json(tmp_path / 'features/feature_progress.json') == dict(
+        phase='complete', completed=0, total=0, model_requests=0,
+        feature_transform={'local': local_features.VERSION})
 
 
 def test_learned_feature_request_checks_before_success_cache_and_next_task(checked_selector):
@@ -571,7 +887,7 @@ def test_learned_concern_repair_preserves_selection_and_feature_cache_reuse(chec
     assert value.selector.client is value.client
 
 
-def test_learned_feature_cache_reuse_checks_each_task_sources(checked_selector, monkeypatch):
+def test_learned_feature_cache_reuse_checks_batch_sources_before_scoring(checked_selector, monkeypatch):
     value = checked_selector
     selected = value.select()
     tasks, _ = value.selector.tasks(value.target, value.rows)
@@ -594,6 +910,53 @@ def test_learned_feature_cache_reuse_checks_each_task_sources(checked_selector, 
     assert value.scored == []
     assert len(value.client.calls) == calls
     assert {key: (value.selector.cache / (key + '.json')).read_bytes() for key in tasks} == saved
+
+
+def test_learned_source_checks_scale_with_requests_not_cached_features(checked_selector):
+    value = checked_selector
+    selected = value.select()
+    assert len(value.checks) == 3 + 2 * len(value.client.calls)
+    value.checks.clear()
+    assert value.select() == selected
+    assert len(value.checks) == 3
+
+
+def test_learned_cached_features_remain_cancellable(checked_selector, monkeypatch):
+    from src.iteration import control
+    value = checked_selector
+    value.select()
+    calls = len(value.client.calls)
+    value.checks.clear()
+    checks = []
+
+    def cancelled():
+        checks.append(True)
+        if len(checks) == 3:
+            raise control.StopRequested('cancelled')
+
+    monkeypatch.setattr(control, 'check', cancelled)
+    with pytest.raises(control.StopRequested, match='cancelled'):
+        value.select()
+    assert len(value.client.calls) == calls
+    assert len(value.checks) == 1
+
+
+def test_learned_cached_source_boundaries_are_independent_across_workers(checked_selector):
+    from concurrent.futures import ThreadPoolExecutor
+    value = checked_selector
+    selected = value.select()
+    calls = len(value.client.calls)
+
+    def select_worker(worker_index):
+        checks = []
+        result = value.selector.select(value.target, value.rows, count=2, budget=2500,
+            retriever=Renderer, check=lambda: checks.append(True))
+        return result, len(checks)
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        results = list(pool.map(select_worker, range(2)))
+    assert results == [(selected, 3), (selected, 3)]
+    assert len(value.client.calls) == calls
 
 
 def test_serving_action_crosses_require_explicit_model_transform(monkeypatch):
@@ -646,9 +1009,10 @@ def test_precompute_initializes_history_filter_before_recall(tmp_path, monkeypat
             events.append('history_ready')
             return approved
     selector = SimpleNamespace(cache=tmp_path, client=None, tasks=lambda *a: ({}, {}))
-    def recall(retriever, case, *, source_overlap_policy):
+    def recall(retriever, case, *, source_overlap_policy, same_sender_recall):
         assert events == ['history_ready']
         assert source_overlap_policy == source_policy
+        assert same_sender_recall is None
         events.append('recall')
         return []
     monkeypatch.setattr(learned_gen, 'open_session', Retriever)

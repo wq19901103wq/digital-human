@@ -27,6 +27,7 @@ class QueryContext:
     diversity_prefix_size: int | None = None
     include_retrieval_features: bool = False
     history_case: dict | None = None
+    response_query: str | None = None
 
     # —— retrieve 内计算的查询级派生特征（与旧实现公式逐字一致）——
     query_terms: Counter = field(default_factory=Counter)

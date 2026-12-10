@@ -30,6 +30,25 @@ def entity_refs(record):
     return refs
 
 
+def evidence_field(record, name):
+    """Resolve one literal card field, including uniquely named event details.
+
+    Top-level fields retain precedence. Never join detail values or guess among
+    duplicate labels: the caller must still match a continuous source span.
+    """
+    if not record:
+        return None
+    if name in record:
+        return record[name]
+    if record.get('kind') != 'event' or not isinstance(record.get('details'), list):
+        return None
+    matches = [item for item in record['details']
+               if isinstance(item, dict) and item.get('field') == name]
+    if len(matches) == 1 and isinstance(matches[0].get('value'), str):
+        return matches[0]['value']
+    return None
+
+
 def card(data, selected, *, prior=None):
     """Keep explicit ownership and uncertainty, never collapse unresolved names."""
     subject = data['subject']

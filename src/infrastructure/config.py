@@ -61,9 +61,13 @@ def settings_path() -> Path:
     return Path(os.environ.get("DH_SETTINGS_FILE", str(ROOT / "config" / "settings-default.yaml"))).resolve()
 
 
+def load_environment() -> None:
+    load_dotenv(Path(os.environ.get("DH_ENV_FILE", str(ROOT / ".env"))), override=False)
+
+
 def load_settings() -> dict[str, Any]:
     # 命令行直接运行时也读取项目连接配置；显式环境变量仍优先。
-    load_dotenv(Path(os.environ.get("DH_ENV_FILE", str(ROOT / ".env"))), override=False)
+    load_environment()
     path = settings_path()
     with path.open(encoding="utf-8") as f:
         return yaml.safe_load(f)

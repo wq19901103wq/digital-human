@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""多分支迭代：提交提案 → 冒烟/开发/固定验收 → 推全 → 其他分支重测。"""
+"""多分支迭代：提交提案，执行已授权阶段并保存结果。"""
 from __future__ import annotations
 
 import argparse
@@ -20,6 +20,9 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--instance", default=None)
     sub = parser.add_subparsers(dest="command", required=True)
+    freeze = sub.add_parser('freeze-gen', help='从指定版本冻结配置变更；不启动实验或修改指针')
+    freeze.add_argument('--base', required=True)
+    freeze.add_argument('--overrides', required=True, help='生成器行为配置 JSON 对象')
     submit = sub.add_parser("submit", help="新分支或已有分支的新提案；只冻结，不启动任务")
     submit.add_argument("--name", required=True)
     submit.add_argument("--kind", choices=["gen", "judge"], required=True)
@@ -29,7 +32,28 @@ def main():
     candidate.add_argument("--candidate", help="已有不可变候选版本 ID")
     candidate.add_argument("--prompt-recipe", choices=['mechanical', 'conversation',
                                                       'conversation_partner', 'conversation_rhythm',
-                                                      'conversation_rhythm_partner'],
+                                                      'conversation_rhythm_partner',
+                                                      'conversation_rhythm_banter',
+                                                      'conversation_rhythm_group_plain',
+                                                      'conversation_rhythm_group_interaction',
+                                                      'conversation_rhythm_group_stance',
+                                                      'conversation_rhythm_group_feedback_scoped',
+                                                      'conversation_rhythm_group_inquiry',
+                                                      'conversation_rhythm_group_inquiry_intent',
+                                                      'conversation_rhythm_group_inquiry_reply',
+                                                      'conversation_rhythm_group_bot_followup',
+                                                      'conversation_rhythm_current_content',
+                                                      'conversation_rhythm_group_grounded_turn',
+                                                      'conversation_rhythm_group_reply',
+                                                      'conversation_rhythm_group_turn',
+                                                      'conversation_rhythm_group_participation',
+                                                      'conversation_rhythm_private_intent',
+                                                      'conversation_rhythm_private_banter',
+                                                      'conversation_rhythm_private_style_source',
+                                                      'conversation_rhythm_action_roles',
+                                                      'conversation_rhythm_emotion_scale',
+                                                      'conversation_rhythm_emotion_patience',
+                                                      'conversation_rhythm_unsettled'],
                            help="使用已审阅的通用生成指令，保留分支当前开发版配置")
     submit.add_argument("--development-pack")
     submit.add_argument("--validation-pack")
@@ -37,7 +61,7 @@ def main():
     submit.add_argument("--revalidate", action="store_true",
                         help="重跑固定验收：仅限已通过开发晋级且候选未变（执行器演进后以当前代码验收）")
     submit.add_argument("--from-branch", help="继承同条件下已通过的分支开发版作为对照和改动起点")
-    run = sub.add_parser("run", help="启动调度；分支通过固定验收后自动推全")
+    run = sub.add_parser("run", help="调度分支已启用的阶段")
     run.add_argument("--max-experiments", type=int, default=2)
     run.add_argument("--workers", type=int, default=4)
     run.add_argument("--max-attempts", type=int, default=3)
@@ -47,9 +71,13 @@ def main():
     run.add_argument("--once", action="store_true", help="只推进/调度一次，已启动的子进程继续运行")
     run.add_argument('--wait', action='store_true', help='配合 --once 等待本轮子进程落盘并回收，不启动下一轮')
     sub.add_parser("status", help="只读查看各分支及任务状态")
-    limit = sub.add_parser('limit', help='持久设置分支自动推进的阶段上限')
+    limit = sub.add_parser('limit', help='修改当前提案的阶段、冒烟和自动采用开关')
     limit.add_argument('--name', required=True)
-    limit.add_argument('--stage', choices=['development', 'fixed_test'], required=True)
+    for command in (submit, limit):
+        command.add_argument('--stage', choices=['development', 'fixed_test'], help='允许推进到的评测阶段')
+        command.add_argument('--smoke', action=argparse.BooleanOptionalAction, help='启用开发前冒烟')
+        command.add_argument('--auto-adopt', action=argparse.BooleanOptionalAction,
+                             help='允许采用达到门槛的开发版及已授权的固定验收通过版')
     for command in ("pause", "resume"):
         sub.add_parser(command).add_argument("--name", required=True)
     retry = sub.add_parser("retry", help="重置耗尽的调度重试次数，逐题断点保留")
@@ -62,20 +90,82 @@ def main():
     worker.add_argument("--job", required=True)
     worker.add_argument("--workers", type=int, default=4)
     worker.add_argument("--timeout-seconds", type=float, help="仅提高请求等待上限，保留冻结代码与已有结果")
+    worker.add_argument("--time-slice-seconds", type=float, help="实验运行预算；到期排空在途结果后安全停止")
+    worker.add_argument("--preflight-cases", type=int, help="时间片内分层测速题数上限，至少四题")
+    worker.add_argument('--training-preflight-only', action='store_true', help='仅完成冻结训练预检，不拟合或生成开发材料')
+    worker.add_argument("--resume", action="store_true", help="显式解除该实验取消标记，保留冻结条件与断点")
+    worker.add_argument('--service-retry-seconds', type=float,
+                        help='仅续接本实验；服务限流后按此间隔退避，持久保留最多三次恢复重试')
     cancel = sub.add_parser("cancel", help="取消指定任务并保留历史结果；固定题仍可复用")
     cancel.add_argument("--kind", choices=list(jobs.FOLDERS), required=True)
     cancel.add_argument("--job", required=True)
     train = sub.add_parser("train", help="提交人工配置的训练流程 JSON")
     train.add_argument("--name", required=True)
     train.add_argument("--plan", required=True)
+    train.add_argument('--frozen-study', help='在所绑定父训练的认证归档中提交补样，保留冻结通道')
+    selection = sub.add_parser('accept-training-failures', help='显式批准使用已有成功配对训练，保留原清单和失败记录')
+    selection.add_argument('--job', required=True)
+    selection.add_argument('--case-id', action='append', required=True)
+    selection.add_argument('--reason', required=True)
     sealed = sub.add_parser("seal", help="在任何固定验收前封存批次")
     sealed.add_argument("--data", required=True)
     sealed.add_argument("--batch-size", type=int, required=True)
+    sealed.add_argument('--reuse-original', action='store_true', help='绑定认证的原固定全集，保留原题和原顺序')
     args = parser.parse_args()
+    if args.command == 'worker':
+        if args.service_retry_seconds is not None:
+            if (args.kind != 'experiment' or args.timeout_seconds is None
+                    or args.time_slice_seconds is not None or args.preflight_cases is not None
+                    or args.training_preflight_only):
+                parser.error('服务等待仅用于带 --timeout-seconds 的独立 experiment worker')
+            from src.iteration.pack_transport import time_slice_value, timeout_value
+            try:
+                time_slice_value(args.service_retry_seconds)
+                timeout_value(args.timeout_seconds)
+            except ValueError as exc:
+                parser.error(str(exc))
+        if args.training_preflight_only and (args.kind != 'training' or args.time_slice_seconds is not None
+                                            or args.preflight_cases is not None or args.resume):
+            parser.error('训练预检仅用于 training worker，不兼容实验测速或恢复标记')
+        if (args.time_slice_seconds is not None or args.preflight_cases is not None or args.resume) and args.kind != 'experiment':
+            parser.error('时间片、测速及显式恢复仅用于 experiment worker')
+        if args.time_slice_seconds is not None or args.preflight_cases is not None:
+            if args.timeout_seconds is None:
+                parser.error('时间片及测速需要显式 --timeout-seconds')
+            from src.iteration.pack_transport import time_slice_value, timeout_value
+            try:
+                timeout_value(args.timeout_seconds)
+                time_slice_value(args.time_slice_seconds)
+                if args.preflight_cases is not None and args.preflight_cases < 4:
+                    raise ValueError('测速题数至少为四题')
+                if args.workers < 1:
+                    raise ValueError('workers 必须为正整数')
+            except (TypeError, ValueError) as exc:
+                parser.error(str(exc))
+        elif args.resume and args.timeout_seconds is not None:
+            from src.iteration.pack_transport import timeout_value
+            try:
+                timeout_value(args.timeout_seconds)
+            except ValueError as exc:
+                parser.error(str(exc))
     if args.instance:
         branches._name(args.instance)
         versions.switch_instance(args.instance)
-    if args.command == "submit":
+    if args.command == 'freeze-gen':
+        overrides = json.loads(args.overrides)
+        if not isinstance(overrides, dict):
+            parser.error('--overrides 必须是 JSON 对象')
+        if set(overrides) & {'data_version', 'persona_sha256', 'behavior_sha256', 'assets',
+                             'baseline_id', 'adopted_from_run', 'adopted_via'}:
+            parser.error('--overrides 只能修改行为配置')
+        base = versions.load_generator(args.base)
+        config = {key: value for key, value in base['config'].items()
+                  if key not in {'data_version', 'persona_sha256', 'behavior_sha256', 'assets',
+                                 'baseline_id', 'adopted_from_run', 'adopted_via'}}
+        ref = versions.create_generator_version(experiment._merge(config, overrides),
+            base['config']['data_version'], source_dir=base['dir'])
+        print(json.dumps(dict(base=args.base, generator=ref), ensure_ascii=False))
+    elif args.command == "submit":
         overrides = json.loads(args.overrides) if args.overrides else None
         if overrides is not None and not isinstance(overrides, dict):
             parser.error("--overrides 必须是 JSON 对象")
@@ -84,14 +174,15 @@ def main():
                                  validation_pack=args.validation_pack,
                                  saved_draw_manifest=args.saved_draw_manifest,
                                  prompt_recipe=args.prompt_recipe, from_branch=args.from_branch,
-                                 revalidate=args.revalidate)
+                                 revalidate=args.revalidate, stage=args.stage,
+                                 smoke=bool(args.smoke), auto_adopt=bool(args.auto_adopt))
         print(json.dumps(result, ensure_ascii=False, indent=2))
     elif args.command == "run":
         scheduler.Scheduler(max_experiments=args.max_experiments, workers=args.workers,
                             max_attempts=args.max_attempts, timeout_seconds=args.timeout_seconds,
                             branch_names=args.branch, time_slice_seconds=args.time_slice_seconds).run(once=args.once, wait=args.wait)
     elif args.command == 'limit':
-        branches.set_stage_limit(args.name, args.stage)
+        branches.set_stage_limit(args.name, args.stage, smoke=args.smoke, auto_adopt=args.auto_adopt)
     elif args.command == "status":
         print(json.dumps({"production": branches.basis(), "branches": branches.status(),
                           "jobs": scheduler.jobs_status()}, ensure_ascii=False, indent=2))
@@ -107,19 +198,35 @@ def main():
         branches._name(args.job)
         control.cancel(jobs.directory({'kind': args.kind, 'id': args.job}))
     elif args.command == 'train':
+        if args.frozen_study:
+            from src.iteration.study_transport import launch
+            raise SystemExit(launch(args.frozen_study, 'train',
+                dict(name=args.name, plan=str(Path(args.plan).resolve()))))
         from src.iteration import training
         print(training.submit(args.name, json.loads(Path(args.plan).read_text())))
+    elif args.command == 'accept-training-failures':
+        from src.iteration.training_selection import accept
+        value = accept(args.job, args.case_id, args.reason)
+        print(json.dumps(dict(planned=value['planned_cases'], actual=len(value['training_case_ids']),
+                             excluded=list(value['excluded'])), ensure_ascii=False))
     elif args.command == 'seal':
         from src.iteration import acceptance
-        print(json.dumps(acceptance.seal(args.data, args.batch_size)))
+        print(json.dumps(acceptance.seal(args.data, args.batch_size, reuse_original=args.reuse_original)))
     else:
         from src.iteration import control, runtime
         branches._name(args.job)
         directory = jobs.directory({'kind': args.kind, 'id': args.job})
+        if args.service_retry_seconds is not None:
+            raise SystemExit(scheduler.wait_for_service(args.job, workers=args.workers,
+                seconds=args.timeout_seconds, retry_seconds=args.service_retry_seconds, resume=args.resume))
+        if args.resume:
+            control.resume(directory)
         if args.timeout_seconds is not None:
             from src.iteration.pack_transport import launch
             raise SystemExit(launch(directory, instance=versions.PRIVATE.name, job=args.job,
-                                    workers=args.workers, seconds=args.timeout_seconds, kind=args.kind))
+                                    workers=args.workers, seconds=args.timeout_seconds, kind=args.kind,
+                                    time_slice_seconds=args.time_slice_seconds, preflight_cases=args.preflight_cases,
+                                    training_preflight_only=args.training_preflight_only))
         runtime.require_current(directory)
         with control.job(directory):
             work(args)
@@ -128,7 +235,7 @@ def main():
 def work(args):
     if args.kind == 'training':
         from src.iteration import training
-        training.run(args.job, args.workers)
+        training.run(args.job, args.workers, preflight_only=args.training_preflight_only)
     elif args.kind == "pack":
         from src.iteration.branch_packs import build
         build(args.job, args.workers)

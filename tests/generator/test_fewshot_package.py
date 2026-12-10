@@ -1,10 +1,4 @@
-"""fewshot.rank 纯函数层搬迁 parity：与旧 few_shot 模块零行为变化。
-
-活树 src/generator/few_shot.py 已删除（模块化重构收尾）；旧行为参照改由
-认证归档 a5118947… 的副本提供（tests/_reference_few_shot.py 按路径加载，
-字节 pin 强校验）。新包 src.generator.fewshot.rank 是同一批纯函数的逐字
-副本。本文件锁住两者在任何输入下结果完全相等。
-"""
+"""Lexical recall, source isolation, and indexed/in-memory equivalence."""
 import inspect
 from collections import Counter
 
@@ -13,158 +7,6 @@ import pytest
 from _reference_few_shot import few_shot
 from leakage_support import historical
 from src.generator.fewshot import rank
-
-MOVED_NAMES = ['_SKILL_SITUATIONS', '_PROFILE_SITUATIONS', '_chat_id', '_terms', '_is_sparse_turn',
-               '_is_brief_exclamation', '_latest_turn_form', '_group_participant_profile',
-               '_has_strong_concrete_payload', '_has_context_bound_reply', '_has_portable_sparse_reply',
-               '_needs_clarification', '_situation_tags', '_precise_situation', '_situation_profile',
-               '_is_clarification_reply', '_has_information_gap', '_is_information_gap_reply',
-               '_row_situation_profile', '_profile_compatibility', '_row_situation_tags']
-
-QUERY_TEXTS = [
-    "在吗",
-    "卧槽",
-    "有些词我不知道该怎么回",
-    "你今天怎么这么牛逼",
-    "周末一起出来玩吗？",
-    "帮我带杯咖啡",
-    "烦死了今天又被领导批了",
-    "https://example.com 看这个",
-    "你可真行，又装起来了",
-    "人呢？到哪了",
-    "我昨天刚面的，太坑了",
-    "听朋友说他人品不太行",
-    "到底是吃火锅还是吃烧烤？",
-    "为什么你每次都这样啊",
-    "羡慕你们这些大佬",
-    "我到了，是3号楼吗？",
-    "还行",
-    "好的",
-    "在忙，先撤了去睡觉",
-    "建立上下文的铺垫句要超过三十个字符才行，这里再补一句\n人呢",
-    "",
-    "？？？",
-]
-
-INTERACTION_CONTEXTS = ["", "handling_praise", "answering_questions", "receiving_share", "unknown_skill"]
-
-MESSAGE_LISTS = [
-    [],
-    [{"sender": "我", "text": "在吗"}, {"sender": "小明", "text": "在"}],
-    [{"sender": "小明", "text": "周末出来玩"}, {"sender": "小红", "text": "@小李 来吗"}],
-    [{"sender": "我", "text": "走吧"}, {"sender": "小明", "text": "来了"}, {"sender": "小红", "text": "等等我"}],
-    [{"sender": "", "text": ""}, {"sender": "我", "text": "ok"}, {"sender": "小李", "text": "收到"}],
-    [{"text": "没 sender 的消息"}, {"sender": "我", "text": "嗯"}],
-]
-
-SYNTHETIC_ROWS = [
-    {"id": "explicit-tags", "context": ["在吗"], "reply": ["在呢"],
-     "situation_tags": ["praise", "teasing"]},
-    {"id": "explicit-profile", "context": ["问个问题"], "reply": ["比如说？"],
-     "situation_profile": {"expected_response_move": "direct_answer", "praise_target": "listener"}},
-    {"id": "semantic-act", "context": ["吐槽一下"], "reply": ["抱抱"],
-     "semantic_profile": {"incoming_act": "handling_vent"}},
-    {"id": "clarify-reply", "context": ["有些词我不知道怎么回"], "reply": ["比如哪个？"]},
-    {"id": "gap-reply", "context": ["听朋友说他技术不太行"], "reply": ["真的假的？谁说的"]},
-    {"id": "multi-context", "context": ["第一句建立上下文", "第二句补充信息达到三十个字符以上才行哦",
-                                        "周末一起出来吃吗"], "reply": ["好啊"]},
-    {"id": "empty", "context": [], "reply": []},
-    {"id": "non-string", "context": ["看电影", 123, None], "reply": [456, "嗯"]},
-]
-
-
-@pytest.mark.parametrize('name', MOVED_NAMES)
-def test_moved_names_source_identical(name):
-    old_value = getattr(few_shot, name)
-    new_value = getattr(rank, name)
-    if inspect.isfunction(old_value):
-        assert inspect.getsource(new_value) == inspect.getsource(old_value)
-    else:
-        assert new_value == old_value
-
-
-@pytest.mark.parametrize('text', QUERY_TEXTS)
-@pytest.mark.parametrize('interaction_context', INTERACTION_CONTEXTS)
-@pytest.mark.parametrize('enable_clarification', [False, True])
-def test_query_level_parity(text, interaction_context, enable_clarification):
-    assert rank._situation_tags(text, interaction_context, enable_clarification) == \
-        few_shot._situation_tags(text, interaction_context, enable_clarification)
-    for gap_move in (False, True):
-        assert rank._situation_profile(text, interaction_context, enable_clarification, gap_move) == \
-            few_shot._situation_profile(text, interaction_context, enable_clarification, gap_move)
-    assert rank._precise_situation(text) == few_shot._precise_situation(text)
-    assert rank._terms(text) == few_shot._terms(text)
-    assert rank._latest_turn_form(text) == few_shot._latest_turn_form(text)
-
-
-@pytest.mark.parametrize('messages', MESSAGE_LISTS)
-def test_group_participant_profile_parity(messages):
-    assert rank._group_participant_profile(messages) == few_shot._group_participant_profile(messages)
-
-
-@pytest.mark.parametrize('chat_name', ["", "例子", "某群聊", "chat with spaces"])
-def test_chat_id_parity(chat_name):
-    assert rank._chat_id(chat_name) == few_shot._chat_id(chat_name)
-
-
-@pytest.mark.parametrize('row', SYNTHETIC_ROWS)
-@pytest.mark.parametrize('enable_clarification', [False, True])
-def test_row_level_parity(row, enable_clarification):
-    assert rank._row_situation_tags(dict(row), enable_clarification) == \
-        few_shot._row_situation_tags(dict(row), enable_clarification)
-    for gap_move in (False, True):
-        query_profile = few_shot._situation_profile("\n".join(str(value) for value in row.get("context") or []),
-                                                    enable_clarification=enable_clarification,
-                                                    enable_information_gap_response_move=gap_move)
-        new_profile = rank._row_situation_profile(dict(row), enable_clarification, gap_move)
-        old_profile = few_shot._row_situation_profile(dict(row), enable_clarification, gap_move)
-        assert new_profile == old_profile
-        assert rank._profile_compatibility(query_profile, new_profile) == \
-            few_shot._profile_compatibility(query_profile, old_profile)
-
-
-def _pool_rows(tmp_path):
-    return historical(tmp_path / 'data').examples
-
-
-def test_pool_row_level_parity(tmp_path):
-    for row in _pool_rows(tmp_path) + SYNTHETIC_ROWS:
-        assert rank._row_situation_tags(row, False) == few_shot._row_situation_tags(row, False)
-        assert rank._row_situation_tags(row, True) == few_shot._row_situation_tags(row, True)
-        assert rank._precise_situation("\n".join(str(value) for value in row.get("context") or [])) == \
-            few_shot._precise_situation("\n".join(str(value) for value in row.get("context") or []))
-        for gap_move in (False, True):
-            assert rank._row_situation_profile(row, False, gap_move) == \
-                few_shot._row_situation_profile(row, False, gap_move)
-
-
-def test_retriever_materialized_values_match_rank(tmp_path):
-    """旧类 _load() 物化的逐行画像必须与 rank 纯函数直接计算结果一致。"""
-    source = historical(tmp_path / 'data')
-    retriever = few_shot.PersonaFewShotRetriever(source.directory / 'fewshot_pool.jsonl')
-    rows = retriever._load()
-    assert rows
-    for row in rows:
-        identity = str(row["id"])
-        context = [str(value) for value in row.get("context") or []]
-        latest_text = context[-1] if context else ""
-        assert Counter(rank._terms(" ".join(context))) == retriever._terms_by_id[identity]
-        assert rank._latest_turn_form(latest_text) == retriever._latest_turn_forms_by_id[identity]
-        assert rank._situation_tags(latest_text, enable_clarification=retriever.enable_clarification) == \
-            retriever._latest_situations_by_id[identity]
-        assert rank._situation_profile(
-            latest_text,
-            enable_clarification=retriever.enable_clarification,
-            enable_information_gap_response_move=retriever.enable_information_gap_response_move,
-        ) == retriever._latest_profiles_by_id[identity]
-        assert rank._group_participant_profile(list(row.get("context_messages") or [])) == \
-            retriever._group_participant_profiles_by_id[identity]
-
-
-# ---------------------------------------------------------------------------
-# RecallSession parity：新会话（内存/索引双引擎）vs 旧 PersonaFewShotRetriever
-# 输出逐字节一致（retrieve 全参数矩阵 / render_selected / is_approved）。
-# ---------------------------------------------------------------------------
 
 import json
 from pathlib import Path
@@ -241,23 +83,6 @@ PARITY_QUERIES = [
     '',
 ]
 
-# (use_situation, prioritize_latest_turn, include_retrieval_features,
-#  diversity_prefix_size, exclude_ids, limit)
-PARITY_COMBOS = [
-    (True, False, False, None, None, 8),
-    (True, False, True, None, None, 8),
-    (False, False, False, None, None, 8),
-    (True, True, False, None, None, 8),
-    (True, True, True, None, None, 8),
-    (False, True, False, None, None, 5),
-    (True, False, False, 1, None, 8),
-    (True, False, False, 2, None, 3),
-    (True, False, True, 2, {'praise-1', 'presence-1'}, 8),
-    (True, True, False, None, {'question-1'}, 4),
-    (True, False, False, None, {'gap-1', 'loc-1', 'dup-1'}, 8),
-]
-
-
 def _write_jsonl(path, rows):
     path.parent.mkdir(parents=True, exist_ok=True)
     with Path(path).open('w', encoding='utf-8') as stream:
@@ -285,30 +110,53 @@ def _new_session(pool_path, *, render_path=None, prioritize_latest_turn=False):
 
 @pytest.mark.parametrize('query', PARITY_QUERIES)
 @pytest.mark.parametrize('is_group', [False, True])
-@pytest.mark.parametrize('combo', PARITY_COMBOS)
-def test_recall_session_retrieve_parity(synthetic_pool, query, is_group, combo):
-    use_situation, prioritize, with_features, prefix, excluded, limit = combo
-    old = _old_retriever(synthetic_pool, prioritize_latest_turn=prioritize)
-    new = _new_session(synthetic_pool, prioritize_latest_turn=prioritize)
-    kwargs = dict(
-        chat_name='某群' if is_group else '某友', is_group=is_group, limit=limit,
-        relationship='group' if is_group else 'private',
-        exclude_ids=set(excluded) if excluded else None,
-        use_situation=use_situation, diversity_prefix_size=prefix,
-        include_retrieval_features=with_features,
-        current_context_messages=[{'sender': '我', 'text': '走吧'}, {'sender': '朋友', 'text': '来了'}],
-    )
-    expected = old.retrieve(query=query, **kwargs)
-    actual = new.retrieve(query=query, **kwargs)
-    assert actual == expected
-    if with_features:
-        assert all('retrieval_features' in row for row in actual) == \
-            all('retrieval_features' in row for row in expected)
-    # 返回边界（设计 §4）：嵌套修改不污染后续召回。
-    if actual:
-        actual[0].setdefault('context', []).append('污染')
-        again = new.retrieve(query=query, **kwargs)
-        assert again == expected
+def test_recall_keeps_candidates_without_conversation_rules(synthetic_pool, query, is_group):
+    session = _new_session(synthetic_pool)
+    options = dict(query=query, chat_name='某群' if is_group else '某友',
+                   is_group=is_group, limit=100, include_retrieval_features=True)
+    expected = session.retrieve(**options)
+    eligible_rows = [row for row in session.pool.rows
+                     if (row.get('relationship') == 'group') == is_group]
+    assert Counter(row['id'] for row in expected) == Counter(row['id'] for row in eligible_rows)
+    for row in expected:
+        trace = row['retrieval_features']
+        assert trace['production_profile_compatibility'] == 0
+        assert not trace['production_diversity_filter_active']
+        assert not trace['production_candidate_pool_sparse_portable']
+    assert session.retrieve(**options, use_situation=False, diversity_prefix_size=1,
+                            interaction_context='handling_praise') == expected
+    excluded = {expected[0]['id']} if expected else set()
+    actual_ids = [row['id'] for row in session.retrieve(**options, exclude_ids=excluded)]
+    assert actual_ids == [row['id'] for row in expected if row['id'] not in excluded]
+    if expected:
+        modified = session.retrieve(**options)
+        modified[0]['context'].append('污染')
+        assert session.retrieve(**options) == expected
+
+
+@pytest.mark.parametrize('flag', [
+    'enable_clarification', 'enable_precise_situation',
+    'prioritize_latest_turn', 'prefer_response_move_before_relevance',
+    'prefer_same_chat_after_situation', 'avoid_concrete_examples_for_sparse_query',
+])
+def test_retired_heuristics_require_frozen_runtime(synthetic_pool, flag):
+    with pytest.raises(ValueError, match='Retired heuristic flags'):
+        open_session(synthetic_pool, flags={flag: True})
+
+
+def test_lexical_ranking_keeps_reply_shapes_and_exclusions(tmp_path):
+    rows = [_example(f'id-{position:03}', ['相同上下文'], ['相同回复'],
+                     reply_shape='laugh' if position < 12 else 'multi',
+                     semantic_profile={'incoming_act': 'praise',
+                                       'response_move': 'deflect'})
+            for position in range(20)]
+    session = _new_session(_write_jsonl(tmp_path / 'pool.jsonl', list(reversed(rows))))
+    options = dict(query='相同上下文', chat_name='', is_group=False, limit=12)
+    assert [row['id'] for row in session.retrieve(**options)] == [
+        row['id'] for row in rows[:12]]
+    assert [row['id'] for row in session.retrieve(**options, exclude_ids={'id-000'})] == [
+        row['id'] for row in rows[1:13]]
+    assert session.retrieve(**{**options, 'limit': 0}) == []
 
 
 def test_ranked_candidates_preserve_full_stable_order_and_compute_keys_once():
@@ -346,35 +194,6 @@ def test_ranked_candidates_keep_sort_semantics_for_nonfinite_scores(score):
 
     actual = list(rank._ranked_candidates(scored, lambda item: item[:2]))
     assert all(selected is original for selected, original in zip(actual, expected))
-
-
-@pytest.mark.parametrize('prefix,limit', [(None, 12), (0, 12), (2, 12), (None, 600)])
-@pytest.mark.parametrize('flags', [
-    {},
-    {'prioritize_latest_turn': True, 'prefer_same_chat_after_situation': True},
-    {'prefer_response_move_before_relevance': True, 'prefer_same_chat_after_exact_move': True},
-])
-def test_large_candidate_pool_stable_ranking_and_diversity_match_archive(tmp_path, prefix, limit, flags):
-    rows = [
-        _example(f'id-{position // 2:04}', ['这件事情你怎么看呢？'], [f'回复-{position}'],
-                 chat_id=rank._chat_id('某友') if position % 3 else 'chat-other',
-                 reply_shape='laugh' if position < 400 else 'single',
-                 semantic_profile={'incoming_act': 'question',
-                                   'response_move': 'answer' if position < 440 else f'move-{position // 8}'})
-        for position in range(512)
-    ]
-    pool_path = _write_jsonl(tmp_path / 'plain' / 'pool.jsonl', list(reversed(rows)))
-    old = _old_retriever(pool_path)
-    for name, value in flags.items():
-        setattr(old, name, value)
-    new = open_session(pool_path, flags=flags)
-    for query in ('这件事情你怎么看呢？', '今天周末一起出去吗？'):
-        request = dict(query=query, chat_name='某友', is_group=False, limit=limit,
-                       diversity_prefix_size=prefix, include_retrieval_features=True)
-        expected = old.retrieve(**request)
-        actual = new.retrieve(**request)
-        assert actual == expected
-        assert new.render_selected(actual) == old.render_selected(expected)
 
 
 def test_recall_session_is_approved_parity(tmp_path):
@@ -427,6 +246,104 @@ def test_recall_session_render_selected_parity(tmp_path):
 
 def _history_fixture(tmp_path):
     return historical(tmp_path / 'data')
+
+
+@pytest.mark.parametrize('indexed', [False, True])
+@pytest.mark.parametrize('changed', ['messages.jsonl', 'purposes.json', 'fewshot_pool.jsonl', 'report.json'])
+def test_history_approval_reuses_validated_pool_and_rejects_source_changes(tmp_path, monkeypatch, indexed, changed):
+    from src.generator.history import HistoryError
+
+    fixture = _history_fixture(tmp_path)
+    path = fixture.directory / 'fewshot_pool.jsonl'
+    if indexed:
+        open_session(path, index_policy='build').close()
+    sources = prepare.load_history_sources(fixture.directory)
+    calls = []
+    original = sources.validate
+
+    def validate(row, *, example=False):
+        calls.append(example)
+        return original(row, example=example)
+
+    monkeypatch.setattr(sources, 'validate', validate)
+    session = open_session(path, index_policy='use_if_present')
+    try:
+        expected = [] if indexed else [True] * len(fixture.examples)
+        assert calls == expected
+        assert session.is_approved() is True
+        assert session.is_approved() is True
+        assert calls == expected
+        source = fixture.directory / changed
+        source.write_text(source.read_text() + '\n')
+        with pytest.raises(HistoryError, match='运行中历史输入发生变化'):
+            session.is_approved()
+        assert calls == expected
+    finally:
+        session.close()
+
+
+@pytest.mark.parametrize('indexed', [False, True])
+def test_prepared_render_reuses_certification_but_rejects_mutations(tmp_path, monkeypatch, indexed):
+    from copy import deepcopy
+    from src.generator.history import HistoryError
+
+    fixture = _history_fixture(tmp_path)
+    path = fixture.directory / 'fewshot_pool.jsonl'
+    if indexed:
+        open_session(path, index_policy='build').close()
+    session = open_session(path, index_policy='use_if_present')
+    try:
+        rows = session.retrieve(**_history_kwargs(fixture.cases[-1], 3),
+                                include_retrieval_features=True)
+        assert rows
+        source = session.pool.history_sources
+        original = source.validate
+        validations, queries = [], []
+
+        def validate(row, *, example=False):
+            validations.append(row)
+            return original(row, example=example)
+
+        monkeypatch.setattr(source, 'validate', validate)
+        if indexed:
+            session._engine._reader.connection.set_trace_callback(queries.append)
+        expected = session.render(rows)
+        assert session.render_selected(rows) == expected
+        assert session.render_selected(deepcopy(rows)) == expected
+        assert not validations and not queries
+        assert session.pool._render_examples.stats['hits'] >= len(rows)
+
+        changed = deepcopy(rows)
+        changed[0]['context_messages'][0]['text'] += 'changed'
+        with pytest.raises(HistoryError, match='来源'):
+            session.render_selected(changed)
+        assert len(validations) == 1
+        foreign = {**rows[0], 'id': 'outside-this-pool'}
+        with pytest.raises(HistoryError, match='样本编号'):
+            session.render_selected([foreign])
+        assert len(validations) == 2
+        source_file = fixture.directory / 'messages.jsonl'
+        source_file.write_text(source_file.read_text() + '\n')
+        with pytest.raises(HistoryError, match='运行中历史输入发生变化'):
+            session.render_selected(rows)
+        assert len(validations) == 2
+    finally:
+        session.close()
+
+
+def test_history_pool_initial_load_rejects_tampered_reply_with_rebound_hash(tmp_path):
+    import hashlib
+    from src.generator.history import HistoryError
+
+    fixture = _history_fixture(tmp_path)
+    fixture.examples[0]['reply'] = ['篡改的回复']
+    path = _write_jsonl(fixture.directory / 'fewshot_pool.jsonl', fixture.examples)
+    report_path = path.with_name('report.json')
+    report = json.loads(report_path.read_text())
+    report['examples_sha256'] = hashlib.sha256(path.read_bytes()).hexdigest()
+    report_path.write_text(json.dumps(report))
+    with pytest.raises(HistoryError, match='历史文本、说话人或答案与来源不符'):
+        open_session(path, index_policy='use_if_present')
 
 
 def _eligibility_engine(tmp_path, **limits):
@@ -740,7 +657,7 @@ def test_indexed_eligibility_cache_hit_does_not_bypass_session_source_validation
         session.close()
 
 
-def _visible_overlap_fixture(tmp_path):
+def _visible_overlap_fixture(tmp_path, *, group=False):
     """真实数据形态夹具：后一例的上文包含前一例的回复消息 ID。
 
     真实 d-0015 数据 30 题等价对比的 10 题“少选”差异根因是 recall 配方两侧
@@ -760,7 +677,7 @@ def _visible_overlap_fixture(tmp_path):
     write_json(directory / 'manifest.json', {'id': directory.name})
 
     def message(offset, self_, text):
-        return {'chat_id': 'chat-0', 'chat_type': 'private', 'source_chat_id': 'source-0',
+        return {'chat_id': 'chat-0', 'chat_type': 'group' if group else 'private', 'source_chat_id': 'source-0',
                 'chat_name': '例子', 'sender': '本人' if self_ else '朋友', 'is_self': self_,
                 'text': text, 'timestamp': 100000 + offset}
 
@@ -804,102 +721,68 @@ def _history_kwargs(case, size):
     )
 
 
-def _assert_history_parity(old, new, fixture):
-    assert old.is_approved() == new.is_approved() is True
-    for case in fixture.cases:
-        for size in (3, 1):
-            kwargs = _history_kwargs(case, size)
-            expected = old.retrieve(**kwargs)
-            actual = new.retrieve(**kwargs)
-            assert actual == expected
-            traced = new.retrieve(**{**kwargs, 'include_retrieval_features': True})
-            traced_old = old.retrieve(**{**kwargs, 'include_retrieval_features': True})
-            assert traced == traced_old
-    # 无 history_case 的历史召回必须失败关闭（两侧一致）。
-    from src.generator.history import HistoryError
-    with pytest.raises(HistoryError):
-        old.retrieve(query='问题', chat_name='例子', is_group=False)
-    with pytest.raises(HistoryError):
-        new.retrieve(query='问题', chat_name='例子', is_group=False)
+@pytest.mark.parametrize('recall_context', [None, 'incoming_turn_v1'])
+def test_recall_session_history_pool_indexed_parity(tmp_path, recall_context):
+    from src.generator.history import HistoryError, eligible
 
-
-def test_recall_session_history_pool_in_memory_parity(tmp_path):
     fixture = _history_fixture(tmp_path)
-    pool = fixture.directory / 'fewshot_pool.jsonl'
-    old = few_shot.PersonaFewShotRetriever(pool)
-    old.is_approved()
-    new = open_session(pool, index_policy='use_if_present')
-    assert isinstance(new._engine, InMemoryRecallEngine)
-    _assert_history_parity(old, new, fixture)
-
-
-def test_recall_session_history_pool_indexed_parity(tmp_path):
-    fixture = _history_fixture(tmp_path)
-    pool = fixture.directory / 'fewshot_pool.jsonl'
-    # 索引干净缺失时 use_if_present → 内存引擎；同一池随后构建索引。
-    in_memory = open_session(pool, index_policy='use_if_present')
-    assert isinstance(in_memory._engine, InMemoryRecallEngine)
-    indexed = open_session(pool, index_policy='build')
-    assert isinstance(indexed._engine, SqliteIndexedRecallEngine)
-    # 索引引擎与内存引擎逐题输出一致。
-    for case in fixture.cases:
-        for size in (3, 1):
-            kwargs = _history_kwargs(case, size)
-            assert indexed.retrieve(**kwargs) == in_memory.retrieve(**kwargs)
-            assert indexed.retrieve(**{**kwargs, 'include_retrieval_features': True}) == \
-                in_memory.retrieve(**{**kwargs, 'include_retrieval_features': True})
-    # 旧 AST 补丁路径（disk_storage）与两个新引擎一致。
-    with disk_history.disk_storage(few_shot):
-        old = few_shot.PersonaFewShotRetriever(pool)
-        old.is_approved()
-        for case in fixture.cases[:3]:
-            for size in (3, 1):
-                kwargs = _history_kwargs(case, size)
-                assert indexed.retrieve(**kwargs) == [dict(row) for row in old.retrieve(**kwargs)]
-    indexed.close()
-
-
-def _assert_recipe_parity(old, new, case, overlapped_id):
-    """learned_selection.recall 两路策略：旧类与新包逐字节一致，且
-    exclude_reply_in_context_v1 只从同一份无策略选择集中去掉可见回复示例。"""
-    from src.generator.fewshot.learned_selection import SOURCE_OVERLAP_POLICY
-    from src.generator.fewshot.learned_selection import recall
-
-    for policy in (None, SOURCE_OVERLAP_POLICY):
-        expected = [dict(row) for row in recall(old, case, source_overlap_policy=policy)]
-        actual = recall(new, case, source_overlap_policy=policy)
-        assert actual == expected
-    plain = recall(old, case)
-    overlapped = recall(old, case, source_overlap_policy=SOURCE_OVERLAP_POLICY)
-    assert overlapped_id in {str(row['id']) for row in plain}
-    assert overlapped_id not in {str(row['id']) for row in overlapped}
-    assert [str(row['id']) for row in overlapped] == \
-        [i for i in (str(row['id']) for row in plain) if i != overlapped_id]
-
-
-def test_learned_recall_recipe_parity_visible_overlap_in_memory(tmp_path):
-    """recall 配方等价（内存引擎）：visible 过滤咬到的真实数据形态。"""
-    fixture = _visible_overlap_fixture(tmp_path)
-    pool = fixture.directory / 'fewshot_pool.jsonl'
-    old = few_shot.PersonaFewShotRetriever(pool)
-    old.is_approved()
-    new = open_session(pool, index_policy='use_if_present')
-    assert isinstance(new._engine, InMemoryRecallEngine)
-    _assert_recipe_parity(old, new, fixture.target, fixture.overlapped_id)
-
-
-def test_learned_recall_recipe_parity_visible_overlap_indexed(tmp_path):
-    """recall 配方等价（索引引擎）：同一夹具构建索引后逐字节一致。"""
-    fixture = _visible_overlap_fixture(tmp_path)
-    pool = fixture.directory / 'fewshot_pool.jsonl'
-    old = few_shot.PersonaFewShotRetriever(pool)
-    old.is_approved()
-    indexed = open_session(pool, index_policy='build')
+    path = fixture.directory / 'fewshot_pool.jsonl'
+    memory = open_session(path, index_policy='use_if_present', recall_context=recall_context)
+    indexed = open_session(path, index_policy='build', recall_context=recall_context)
+    assert isinstance(memory._engine, InMemoryRecallEngine)
     assert isinstance(indexed._engine, SqliteIndexedRecallEngine)
     try:
-        _assert_recipe_parity(old, indexed, fixture.target, fixture.overlapped_id)
+        assert memory.is_approved() and indexed.is_approved()
+        for case in fixture.cases:
+            for size in (3, 1):
+                options = _history_kwargs(case, size)
+                for traced in (False, True):
+                    actual = indexed.retrieve(**options, include_retrieval_features=traced)
+                    assert actual == memory.retrieve(**options, include_retrieval_features=traced)
+                    assert all(eligible(row, case) for row in actual)
+        for session in (memory, indexed):
+            with pytest.raises(HistoryError):
+                session.retrieve(query='问题', chat_name='例子', is_group=False)
     finally:
+        memory.close()
         indexed.close()
+
+
+@pytest.mark.parametrize('index_policy', ['use_if_present', 'build'])
+@pytest.mark.parametrize('sender_policy', [None, 'same_chat_latest_sender_v1'])
+def test_learned_recall_keeps_visible_reply_isolation(tmp_path, index_policy, sender_policy):
+    from src.generator.fewshot.learned_selection import SOURCE_OVERLAP_POLICY, recall
+
+    fixture = _visible_overlap_fixture(tmp_path, group=True)
+    session = open_session(fixture.directory / 'fewshot_pool.jsonl', index_policy=index_policy)
+    try:
+        plain = recall(session, fixture.target, same_sender_recall=sender_policy)
+        excluded = recall(session, fixture.target, source_overlap_policy=SOURCE_OVERLAP_POLICY,
+                          same_sender_recall=sender_policy)
+        assert fixture.overlapped_id in {str(row['id']) for row in plain}
+        assert fixture.overlapped_id not in {str(row['id']) for row in excluded}
+        assert [str(row['id']) for row in excluded] == [
+            str(row['id']) for row in plain if str(row['id']) != fixture.overlapped_id]
+    finally:
+        session.close()
+
+
+def test_sender_scope_filters_before_top_k_and_keeps_canonical_chat_boundary(tmp_path):
+    rows = []
+    for i in range(30):
+        row = _example(str(i), ['晚上吃饭吗' if i else '改天聚聚'], ['行'], group=True)
+        row['source_span'] = {'chat_id': 'other-group' if i > 13 else 'current-group'}
+        row['context_messages'][-1].update(is_self=False, sender='甲' if i == 0 or i > 13 else '乙')
+        rows.append(row)
+    session = open_session(_write_jsonl(tmp_path / 'plain' / 'pool.jsonl', rows))
+    options = dict(query='晚上吃饭吗', chat_name='某群', is_group=True, limit=12)
+    try:
+        assert '0' not in {row['id'] for row in session.retrieve(**options)}
+        assert [row['id'] for row in session.retrieve(**options,
+            sender_scope=('current-group', '甲'))] == ['0']
+        assert session.retrieve(**options, sender_scope=('unknown-group', '甲')) == []
+    finally:
+        session.close()
 
 
 def test_open_session_index_policy_matrix(tmp_path):
@@ -942,7 +825,7 @@ def test_session_exposes_controlled_identity_attributes_for_adapter_cache_key(tm
     """vars() 公共身份面与旧 PersonaFewShotRetriever 一致：适配器层 retrieval_cache
     的 vars(retriever._original) 键扫描对 open_session 产物继续显式稳定（设计 §6）。"""
     pool_path = _write_jsonl(tmp_path / 'plain' / 'pool.jsonl', _synthetic_rows())
-    session = open_session(pool_path, flags=dict(enable_clarification=True),
+    session = open_session(pool_path, flags=dict(enable_clarification=False),
                            index_policy='use_if_present')
     try:
         old = {name for name in vars(few_shot.PersonaFewShotRetriever(pool_path))
@@ -952,8 +835,8 @@ def test_session_exposes_controlled_identity_attributes_for_adapter_cache_key(tm
         assert set(public) == old
         assert public['path'] == Path(pool_path) and public['render_path'] is None
         assert public['history_policy'] is None and session._history_sources is None
-        assert public['enable_clarification'] is True
-        assert public['enable_information_gap_response_move'] is True
+        assert public['enable_clarification'] is False
+        assert public['enable_information_gap_response_move'] is False
     finally:
         session.close()
 
@@ -999,26 +882,24 @@ def test_prepared_group_ids_are_normalized_unique_and_read_only(tmp_path, with_r
         pool._row_ids_by_group.get(False, frozenset()).add('injected')
 
 
-def test_retrieval_features_do_not_rescan_full_group_ids(tmp_path, monkeypatch):
-    pool_path = _write_jsonl(tmp_path / 'pool.jsonl', _duplicate_id_rows())
-    old = _old_retriever(pool_path)
-    new = _new_session(pool_path)
-    group_rows = new.pool._rows_by_group[False]
-    full_group_scans = []
+def test_retrieval_features_do_not_add_group_scans(tmp_path, monkeypatch):
+    session = _new_session(_write_jsonl(tmp_path / 'pool.jsonl', _duplicate_id_rows()))
+    group_rows = session.pool._rows_by_group[False]
+    scans = []
 
     def track_iteration(rows):
         if rows is group_rows:
-            full_group_scans.append(None)
+            scans.append(None)
         return list.__iter__(rows)
 
     monkeypatch.setattr(prepare.FrozenList, '__iter__', track_iteration)
-    for query in ('这是为什么啊', '到底怎么弄呢？'):
-        request = dict(query=query, chat_name='某友', is_group=False, limit=4,
-                       include_retrieval_features=True)
-        actual = new.retrieve(**request)
-        assert actual == old.retrieve(**request)
-        assert actual
-    assert full_group_scans == []
+    options = dict(query='这是为什么啊', chat_name='某友', is_group=False, limit=4)
+    plain = session.retrieve(**options)
+    count = len(scans)
+    scans.clear()
+    traced = session.retrieve(**options, include_retrieval_features=True)
+    assert [row['id'] for row in traced] == [row['id'] for row in plain]
+    assert len(scans) == count == 1
 
 
 @pytest.mark.parametrize('query', ['', '你今天怎么这么牛逼'])
@@ -1026,8 +907,9 @@ def test_retrieval_features_do_not_rescan_full_group_ids(tmp_path, monkeypatch):
 def test_score_counts_query_terms_once_without_changing_order(tmp_path, monkeypatch, query, indexed):
     rows = [_example(identity, ['普通陈述'], ['嗯']) for identity in ('id-3', 'id-1', 'id-2')]
     pool_path = _write_jsonl(tmp_path / 'pool.jsonl', rows)
-    old = _old_retriever(pool_path)
     new = _new_session(pool_path)
+    expected = new.retrieve(query=query, chat_name='某友', is_group=False, use_situation=False,
+                            include_retrieval_features=True)
     value_calls = []
     original = rank.score_and_select
 
@@ -1054,383 +936,41 @@ def test_score_counts_query_terms_once_without_changing_order(tmp_path, monkeypa
         monkeypatch.setattr(new._engine, 'term_features', features)
     request = dict(query=query, chat_name='某友', is_group=False, use_situation=False,
                    include_retrieval_features=True)
-    assert new.retrieve(**request) == old.retrieve(**request)
+    assert new.retrieve(**request) == expected
     assert value_calls == [None]
 
 
-def test_latest_profiles_cache_each_duplicate_row_and_preserve_gap_switch(tmp_path, monkeypatch):
-    rows = [
-        _example('duplicate', ['你今天太厉害了'], ['哪里哪里']),
-        _example('duplicate', ['这是为什么啊'], ['因为如此']),
-        _example('other', ['看这个 https://example.com'], ['收到']),
-    ]
+def test_pool_streams_and_freezes_each_row_once(tmp_path, monkeypatch):
+    from pathlib import Path
+    from src.generator.fewshot import prepare
+
+    rows = [_example('first', ['在吗'], ['在']), _example('second', ['去哪'], ['家里'])]
     pool_path = _write_jsonl(tmp_path / 'pool.jsonl', rows)
-    old = _old_retriever(pool_path, prioritize_latest_turn=True)
-    old.is_approved()
-    new = _new_session(pool_path, prioritize_latest_turn=True)
-    original = rank._situation_profile
-    row_calls = []
-    query_calls = []
+    read_text, loads, freeze = Path.read_text, prepare.json.loads, prepare._freeze_value
+    events = []
 
-    def profile(text, *args, **kwargs):
-        (query_calls if args else row_calls).append(text)
-        return original(text, *args, **kwargs)
+    def guarded_read(path, *args, **kwargs):
+        assert path != pool_path, '池正文不得整文件读入'
+        return read_text(path, *args, **kwargs)
 
-    gap_query = '听朋友说他技术不太行'
-    assert original(gap_query, enable_information_gap_response_move=True)[
-        'expected_response_move'] == 'verify_or_request_detail'
-    monkeypatch.setattr(rank, '_situation_profile', profile)
-    queries = ('普通输入一句', '另一段普通输入', gap_query, '普通输入一句')
-    try:
-        for index, query in enumerate(queries):
-            request = dict(query=query, chat_name='某友', is_group=False, limit=8,
-                           include_retrieval_features=True)
-            actual = new.retrieve(**request)
-            expected = old.retrieve(**request)
-            assert actual == expected
-            assert new.render_selected(actual) == old.render_selected(expected)
-            assert Counter(row_calls) == Counter(row['context'][-1] for row in rows)
-            assert len(query_calls) == index + 1
-        first, second = new.pool.rows[:2]
-        assert first['id'] == second['id']
-        assert new._row_latest_profile_cache[id(first)] != new._row_latest_profile_cache[id(second)]
-        assert len(new._row_latest_profile_cache) == len(rows)
+    def decode(line, *args, **kwargs):
+        value = loads(line, *args, **kwargs)
+        if isinstance(value, dict) and 'id' in value:
+            events.append(('decode', value['id']))
+        return value
 
-        independent = RecallSession(new.pool, InMemoryRecallEngine())
-        try:
-            assert independent._row_latest_profile_cache == {}
-            request = dict(query=queries[0], chat_name='某友', is_group=False, limit=8,
-                           include_retrieval_features=True)
-            assert independent.retrieve(**request) == new.retrieve(**request)
-            assert len(row_calls) == len(rows) * 2
-            assert independent._row_latest_profile_cache is not new._row_latest_profile_cache
-        finally:
-            independent.close()
-    finally:
-        new.close()
+    def frozen(value):
+        if type(value) is dict and 'id' in value:
+            events.append(('freeze', value['id']))
+        return freeze(value)
 
-
-@pytest.mark.parametrize('prioritize,gap_move', [(False, False), (False, True), (True, False)])
-def test_latest_profile_cache_is_unused_when_flags_disable_it(tmp_path, prioritize, gap_move):
-    pool_path = _write_jsonl(tmp_path / 'pool.jsonl', _duplicate_id_rows())
-    old = _old_retriever(pool_path, prioritize_latest_turn=prioritize)
-    old.enable_information_gap_response_move = gap_move
-    new = open_session(pool_path, flags=dict(prioritize_latest_turn=prioritize,
-                                            enable_information_gap_response_move=gap_move))
-    try:
-        for query in ('普通输入一句', '听朋友说他技术不太行', '另一段普通输入'):
-            request = dict(query=query, chat_name='某友', is_group=False,
-                           include_retrieval_features=True)
-            assert new.retrieve(**request) == old.retrieve(**request)
-        assert new._row_latest_profile_cache == {}
-    finally:
-        new.close()
-
-
-@pytest.mark.parametrize('engine', ['memory', 'indexed', 'hydrated'])
-def test_latest_profile_cache_reuses_rows_in_each_history_engine(tmp_path, monkeypatch, engine):
-    fixture = _history_fixture(tmp_path)
-    pool_path = fixture.directory / 'fewshot_pool.jsonl'
-    flags = dict(prioritize_latest_turn=True)
-    if engine == 'hydrated':
-        open_session(pool_path, flags=flags, index_policy='build').close()
-    new = open_session(pool_path, flags=flags,
-                       index_policy='build' if engine == 'indexed' else 'use_if_present')
-    expected_engine = InMemoryRecallEngine if engine == 'memory' else SqliteIndexedRecallEngine
-    assert isinstance(new._engine, expected_engine)
-    old = _old_retriever(pool_path, prioritize_latest_turn=True)
-    old.is_approved()
-    original = rank._situation_profile
-    row_calls = []
-
-    def profile(text, *args, **kwargs):
-        if not args:
-            row_calls.append(text)
-        return original(text, *args, **kwargs)
-
-    monkeypatch.setattr(rank, '_situation_profile', profile)
-    try:
-        request = {**_history_kwargs(fixture.cases[-1], 1), 'use_situation': False,
-                   'include_retrieval_features': True}
-        first = new.retrieve(**request)
-        assert first == old.retrieve(**request)
-        assert first
-        initial_calls = list(row_calls)
-        assert initial_calls
-        assert len(new._row_latest_profile_cache) == len(initial_calls)
-        request['query'] = '另一段普通检索输入'
-        second = new.retrieve(**request)
-        expected = old.retrieve(**request)
-        assert second == expected
-        assert new.render_selected(second) == old.render_selected(expected)
-        assert row_calls == initial_calls
-    finally:
-        new.close()
-
-
-def _sparse_rows(*, group=False):
-    return [
-        _example('duplicate', ['嗯'], ['哈哈'], group=group),
-        _example('duplicate', ['嗯'], ['嗯'], group=group),
-        _example('bound', ['嗯'], ['这段回复需要上文'], group=group),
-        _example('concrete', ['这个具体情况还需要详细讨论'], ['哈哈'], group=group),
-        _example('empty', ['嗯'], [], group=group),
-    ]
-
-
-@pytest.mark.parametrize('queries', [('卧槽', '还行'), ('还行', '卧槽')])
-@pytest.mark.parametrize('group', [False, True])
-def test_sparse_cache_preserves_archive_output_and_short_circuit(tmp_path, monkeypatch, queries, group):
-    pool_path = _write_jsonl(tmp_path / 'pool.jsonl', _sparse_rows(group=group))
-    old = _old_retriever(pool_path)
-    old.avoid_concrete_examples_for_sparse_query = True
-    new = open_session(pool_path, flags=dict(avoid_concrete_examples_for_sparse_query=True))
-    calls = {name: [] for name in ('concrete', 'bound', 'portable')}
-
-    def track(name, original):
-        def predicate(row):
-            calls[name].append(id(row))
-            return original(row)
-        return predicate
-
-    monkeypatch.setattr(rank, '_has_strong_concrete_payload', track('concrete', rank._has_strong_concrete_payload))
-    monkeypatch.setattr(rank, '_has_context_bound_reply', track('bound', rank._has_context_bound_reply))
-    monkeypatch.setattr(rank, '_has_portable_sparse_reply', track('portable', rank._has_portable_sparse_reply))
-    try:
-        assert new._row_sparse_eligibility_cache == {}
-        first, second, bound, concrete, empty = new.pool.rows
-        for index, query in enumerate(queries * 2):
-            request = dict(query=query, chat_name='某群' if group else '某友', is_group=group,
-                           limit=8, include_retrieval_features=True)
-            actual = new.retrieve(**request)
-            expected = old.retrieve(**request)
-            assert actual == expected
-            assert new.render_selected(actual) == old.render_selected(expected)
-            assert Counter(calls['concrete']) == Counter(id(row) for row in new.pool.rows)
-            if index == 0 and query == '卧槽':
-                assert calls['bound'] == calls['portable'] == []
-                assert new._row_sparse_eligibility_cache[id(first)] == (True, None)
-                assert new._row_sparse_eligibility_cache[id(concrete)] == (False, False)
-            else:
-                assert Counter(calls['bound']) == Counter(id(row) for row in (first, second, bound, empty))
-                assert Counter(calls['portable']) == Counter(id(row) for row in (first, second, empty))
-                assert first['id'] == second['id']
-                assert new._row_sparse_eligibility_cache[id(first)] == (True, True)
-                assert new._row_sparse_eligibility_cache[id(second)] == (True, False)
-                assert new._row_sparse_eligibility_cache[id(bound)] == (True, False)
-                assert new._row_sparse_eligibility_cache[id(empty)] == (True, False)
-    finally:
-        new.close()
-
-
-def test_sparse_cache_reuses_rejected_bucket_rows_in_fallback(tmp_path, monkeypatch):
-    rows = [
-        _example('concrete', ['在吗，这件具体事情需要详细讨论'], ['哈哈'],
-                 situation_tags=['calling_presence']),
-        _example('bound', ['在吗'], ['这段回复需要上文'], situation_tags=['calling_presence']),
-        _example('portable', ['嗯'], ['哈哈']),
-    ]
-    pool_path = _write_jsonl(tmp_path / 'pool.jsonl', rows)
-    old = _old_retriever(pool_path)
-    old.avoid_concrete_examples_for_sparse_query = True
-    new = open_session(pool_path, flags=dict(avoid_concrete_examples_for_sparse_query=True))
-    calls = []
-    original = rank._has_strong_concrete_payload
-
-    def concrete(row):
-        calls.append(id(row))
-        return original(row)
-
-    monkeypatch.setattr(rank, '_has_strong_concrete_payload', concrete)
-    try:
-        assert [row['id'] for row in new._candidate_rows(False, {'calling_presence'})] == ['concrete', 'bound']
-        request = dict(query='在吗', chat_name='某友', is_group=False, limit=8,
-                       include_retrieval_features=True)
-        actual = new.retrieve(**request)
-        expected = old.retrieve(**request)
-        assert actual == expected
-        assert [row['id'] for row in actual] == ['portable']
-        assert new.render_selected(actual) == old.render_selected(expected)
-        assert Counter(calls) == Counter(id(row) for row in new.pool.rows)
-        request['query'] = '在吗！'
-        assert new.retrieve(**request) == old.retrieve(**request)
-        assert Counter(calls) == Counter(id(row) for row in new.pool.rows)
-    finally:
-        new.close()
-
-
-@pytest.mark.parametrize('enabled,query', [(False, '卧槽'), (False, '还行'), (True, '这是一段普通的完整输入')])
-def test_sparse_cache_is_unused_outside_sparse_filter(tmp_path, enabled, query):
-    pool_path = _write_jsonl(tmp_path / 'pool.jsonl', _sparse_rows())
-    old = _old_retriever(pool_path)
-    old.avoid_concrete_examples_for_sparse_query = enabled
-    new = open_session(pool_path, flags=dict(avoid_concrete_examples_for_sparse_query=enabled))
-    try:
-        request = dict(query=query, chat_name='某友', is_group=False, include_retrieval_features=True)
-        assert new.retrieve(**request) == old.retrieve(**request)
-        assert new._row_sparse_eligibility_cache == {}
-    finally:
-        new.close()
-
-
-def test_sparse_cache_is_session_local(tmp_path, monkeypatch):
-    pool_path = _write_jsonl(tmp_path / 'pool.jsonl', _sparse_rows())
-    new = open_session(pool_path, flags=dict(avoid_concrete_examples_for_sparse_query=True))
-    independent = RecallSession(new.pool, InMemoryRecallEngine())
-    calls = []
-    original = rank._has_strong_concrete_payload
-
-    def concrete(row):
-        calls.append(id(row))
-        return original(row)
-
-    monkeypatch.setattr(rank, '_has_strong_concrete_payload', concrete)
-    try:
-        request = dict(query='还行', chat_name='某友', is_group=False, include_retrieval_features=True)
-        expected = new.retrieve(**request)
-        assert independent._row_sparse_eligibility_cache == {}
-        assert independent.retrieve(**request) == expected
-        assert Counter(calls) == Counter({id(row): 2 for row in new.pool.rows})
-        assert new._row_sparse_eligibility_cache == independent._row_sparse_eligibility_cache
-        assert new._row_sparse_eligibility_cache is not independent._row_sparse_eligibility_cache
-    finally:
-        independent.close()
-        new.close()
-
-
-@pytest.mark.parametrize('engine', ['memory', 'indexed', 'hydrated'])
-def test_sparse_cache_preserves_history_exclusion_in_each_engine(tmp_path, monkeypatch, engine):
-    fixture = _history_fixture(tmp_path)
-    pool_path = fixture.directory / 'fewshot_pool.jsonl'
-    flags = dict(avoid_concrete_examples_for_sparse_query=True, prioritize_latest_turn=True)
-    if engine == 'hydrated':
-        open_session(pool_path, flags=flags, index_policy='build').close()
-    new = open_session(pool_path, flags=flags,
-                       index_policy='build' if engine == 'indexed' else 'use_if_present')
-    expected_engine = InMemoryRecallEngine if engine == 'memory' else SqliteIndexedRecallEngine
-    assert isinstance(new._engine, expected_engine)
-    assert new._row_sparse_eligibility_cache == {}
-    old = _old_retriever(pool_path, prioritize_latest_turn=True)
-    old.avoid_concrete_examples_for_sparse_query = True
-    assert old.is_approved()
-    assert old.history_policy == new.history_policy == 'complete_before_input_v1'
-    calls = []
-    body_reads = []
-    original = rank._has_strong_concrete_payload
-    original_getitem = disk_history.Row.__getitem__
-
-    def concrete(row):
-        calls.append(str(row['id']))
-        return original(row)
-
-    def getitem(row, key):
-        if key in ('context', 'reply'):
-            body_reads.append(str(row.header['id']))
-        return original_getitem(row, key)
-
-    monkeypatch.setattr(rank, '_has_strong_concrete_payload', concrete)
-    monkeypatch.setattr(disk_history.Row, '__getitem__', getitem)
-    try:
-        allowed_ids = {str(row['id']) for row in fixture.examples[:-1]}
-        excluded_id = str(fixture.examples[-1]['id'])
-        for query in ('卧槽', '还行', '好吧'):
-            request = {**_history_kwargs(fixture.cases[-1], 1), 'query': query,
-                       'include_retrieval_features': True}
-            actual = new.retrieve(**request)
-            assert actual == old.retrieve(**request) == []
-            assert Counter(calls) == Counter(allowed_ids)
-            assert excluded_id not in body_reads
-            assert set(new._row_sparse_eligibility_cache) == {
-                id(row) for row in new.pool.rows if str(row['id']) in allowed_ids
-            }
-    finally:
-        new.close()
-
-
-@pytest.mark.parametrize('engine', ['memory', 'indexed', 'hydrated'])
-def test_sparse_cache_keeps_portable_rows_with_changing_history_boundary(tmp_path, monkeypatch, engine):
-    from src.data import history_build as history
-    from src.infrastructure.config import sha256_file
-    from src.infrastructure.storage import write_json
-
-    directory = tmp_path / 'data'
-    directory.mkdir()
-    write_json(directory / 'manifest.json', {'id': directory.name})
-    messages = []
-    for index, reply in enumerate(('哈哈', '嗯', '这段回复需要上文', '哈哈')):
-        for offset, self_, text in ((0, False, '嗯'), (60, True, reply)):
-            messages.append(dict(chat_id='chat-0', chat_type='private', source_chat_id='source-0',
-                                 chat_name='例子', sender='本人' if self_ else '朋友', is_self=self_,
-                                 text=text, timestamp=100000 + index * 10000 + offset))
-    examples = history.examples(messages)
-    cases = [history.as_case(row) for row in examples]
-    history.write_rows(directory / 'messages.jsonl', messages)
-    pool_path = directory / 'fewshot_pool.jsonl'
-    history.write_rows(pool_path, examples)
-    write_json(directory / 'purposes.json', dict(history_policy='complete_before_input_v1', roles={},
-               protocol=dict(development_start=150000, acceptance_start=160000, unseen_chat_ids=[])))
-    write_json(directory / 'report.json', dict(review_status='approved',
-               history_policy='complete_before_input_v1', examples_sha256=sha256_file(pool_path)))
-    flags = dict(avoid_concrete_examples_for_sparse_query=True, prioritize_latest_turn=True)
-    if engine == 'hydrated':
-        open_session(pool_path, flags=flags, index_policy='build').close()
-    new = open_session(pool_path, flags=flags,
-                       index_policy='build' if engine == 'indexed' else 'use_if_present')
-    old = _old_retriever(pool_path, prioritize_latest_turn=True)
-    old.avoid_concrete_examples_for_sparse_query = True
-    assert old.is_approved()
-    assert old.history_policy == new.history_policy == 'complete_before_input_v1'
-    body_reads = []
-    original_getitem = disk_history.Row.__getitem__
-
-    def getitem(row, key):
-        if key in ('context', 'reply'):
-            body_reads.append(str(row.header['id']))
-        return original_getitem(row, key)
-
-    monkeypatch.setattr(disk_history.Row, '__getitem__', getitem)
-    try:
-        for case, query, expected_count in ((cases[1], '卧槽', 1), (cases[-1], '卧槽', 3),
-                                           (cases[-1], '还行', 1), (cases[1], '卧槽', 1)):
-            body_reads.clear()
-            request = {**_history_kwargs(case, 1), 'query': query, 'include_retrieval_features': True}
-            actual = new.retrieve(**request)
-            expected = old.retrieve(**request)
-            assert actual == expected
-            assert len(actual) == expected_count
-            assert new.render_selected(actual) == old.render_selected(expected)
-            boundary = cases.index(case)
-            assert set(body_reads) <= {str(row['id']) for row in examples[:boundary]}
-        assert len(new._row_sparse_eligibility_cache) == 3
-        assert id(new.pool.rows[-1]) not in new._row_sparse_eligibility_cache
-    finally:
-        new.close()
-
-
-def test_duplicate_id_lazy_cache_matches_archive_second_row_bucket(tmp_path):
-    """I4：情境桶只选中第二条同 ID 行时，惰性缓存（按“第一次进入循环的行”
-    计算并驻留、跨查询）与归档旧类逐一相等；连续 retrieve 驻留生效后仍相等。"""
-    pool_path = _write_jsonl(tmp_path / 'plain' / 'pool.jsonl', _duplicate_id_rows())
-    old = _old_retriever(pool_path)
-    new = _new_session(pool_path)
-    # 两个 question 查询 + 两个带信息缺口的 question 查询（覆盖 gap_move
-    # 两版画像键 (id, False)/(id, True) 的首次计算与二次驻留）。
-    requests = [
-        dict(query='这是为什么啊', chat_name='某友', is_group=False, limit=4),
-        dict(query='到底怎么弄呢？', chat_name='某友', is_group=False, limit=4),
-        dict(query='听同学说他水平不太行，为什么啊', chat_name='某友', is_group=False, limit=4),
-        dict(query='听朋友说他技术不太行，到底为什么', chat_name='某友', is_group=False, limit=4),
-    ]
-    for request in requests:
-        expected = old.retrieve(**request)
-        actual = new.retrieve(**request)
-        assert actual == expected
-        dup_rows = [row for row in actual if row['id'] == 'dup-i4']
-        assert len(dup_rows) == 1 and dup_rows[0]['reply'] == ['好吧']  # 桶只命中第二行
-    # 驻留确实生效：标签键 id、画像键 (id, gap_move) 均已缓存。
-    assert 'dup-i4' in new._row_situation_tag_cache
-    assert ('dup-i4', False) in new._row_situation_profile_cache
-    assert ('dup-i4', True) in new._row_situation_profile_cache
+    monkeypatch.setattr(Path, 'read_text', guarded_read)
+    monkeypatch.setattr(prepare.json, 'loads', decode)
+    monkeypatch.setattr(prepare, '_freeze_value', frozen)
+    pool = prepare.PreparedPool.load(pool_path)
+    assert events == [('decode', 'first'), ('freeze', 'first'),
+                      ('decode', 'second'), ('freeze', 'second')]
+    assert pool.rows[0] is pool._rows_by_group[False][0]
 
 
 def test_prepared_pool_is_deep_read_only(tmp_path):
@@ -1494,7 +1034,7 @@ def test_prepared_pool_nested_structures_are_deep_read_only(tmp_path):
     with pytest.raises(TypeError, match='冻结列表'):
         pool._rows_by_group[False].append({'id': '注入'})
     with pytest.raises(TypeError, match='冻结列表'):
-        pool._rows_by_group_situation[next(iter(pool._rows_by_group_situation))].pop()
+        pool._rows_by_group[False].pop()
     # 特征 Counter（只读映射视图）：外层与内层写入均拒绝。
     terms = pool._terms_by_id[str(row['id'])]
     with pytest.raises(TypeError):
@@ -1644,3 +1184,265 @@ def test_reference_fallback_materializes_real_file(tmp_path, monkeypatch):
         assert 'class PersonaFewShotRetriever' in inspect.getsource(module)
     finally:
         sys.modules['src.generator.few_shot'] = reference.few_shot
+
+
+def test_incoming_turn_recall_ignores_old_topic_and_keeps_complete_context(tmp_path):
+    from src.generator.fewshot.prepare import PreparedPool
+
+    old_topic = _example('old-topic', ['今天累了想聊两句', '好', '地址发我'], ['稍等'])
+    old_topic['context_messages'] = [
+        {'text': '今天累了想聊两句', 'is_self': False},
+        {'text': '好', 'is_self': True}, {'text': '地址发我', 'is_self': False}]
+    relevant = _example('relevant', ['别的事', '嗯', '有点累', '想聊两句'], ['咋啦'])
+    relevant['context_messages'] = [
+        {'text': '别的事', 'is_self': False}, {'text': '嗯', 'is_self': True},
+        {'text': '有点累', 'is_self': False}, {'text': '想聊两句', 'is_self': False}]
+    path = _write_jsonl(tmp_path / 'pool.jsonl', [old_topic, relevant])
+    baseline = open_session(path, index_policy='use_if_present')
+    candidate = open_session(path, index_policy='use_if_present', recall_context='incoming_turn_v1')
+    options = dict(query='今天累了想聊两句', chat_name='', is_group=False, limit=1)
+    assert baseline.retrieve(**options)[0]['id'] == 'old-topic'
+    assert candidate.retrieve(**options)[0] == relevant
+    assert candidate.pool._terms_by_id['relevant'] == Counter(rank._terms('有点累 想聊两句'))
+    assert candidate.pool._recall_lengths_by_id['relevant'] == len('有点累 想聊两句')
+    with pytest.raises(TypeError):
+        candidate.pool._recall_lengths_by_id['relevant'] = 0
+    assert candidate.pool._recall_text({'context_messages': [{'text': '不明身份'}]}) == ''
+    assert candidate.pool._recall_text({'context_messages': [{'text': '本人话', 'is_self': True}]}) == ''
+    with pytest.raises(ValueError, match='recall_context'):
+        PreparedPool(path, recall_context='unknown')
+
+
+def test_incoming_turn_index_binding_and_hydration(tmp_path):
+    from src.generator.fewshot.recall_engines import index_binding
+
+    fixture = _visible_overlap_fixture(tmp_path)
+    path = fixture.directory / 'fewshot_pool.jsonl'
+    baseline = open_session(path, index_policy='use_if_present')
+    memory = open_session(path, index_policy='use_if_present', recall_context='incoming_turn_v1')
+    built = open_session(path, index_policy='build', recall_context='incoming_turn_v1')
+    built.close()
+    indexed = open_session(path, index_policy='use_if_present', recall_context='incoming_turn_v1')
+    try:
+        assert index_binding(memory.pool) != index_binding(baseline.pool)
+        assert isinstance(indexed._engine, SqliteIndexedRecallEngine)
+        assert indexed.pool._recall_lengths_by_id == memory.pool._recall_lengths_by_id
+        assert indexed.retrieve(**_history_kwargs(fixture.target, 1)) == memory.retrieve(**_history_kwargs(fixture.target, 1))
+        target = next(row for row in indexed.pool.rows if row['id'] == fixture.target['case_id'])
+        assert indexed.pool._recall_lengths_by_id[str(target['id'])] == len('最近忙吗 项目上线了吧 周末打球吗')
+    finally:
+        baseline.close()
+        memory.close()
+        indexed.close()
+
+
+@pytest.mark.parametrize('policy', ['paired_bge_v1', 'paired_same_chat_bge_v1',
+                                    'paired_same_chat_rank_union_bge_v1', 'paired_rank_union_bge_v1'])
+def test_paired_dense_same_chat_scope_precedes_scoring(tmp_path, monkeypatch, policy):
+    import numpy as np
+    from src.generator.fewshot import dense_recall
+
+    rows = [_example('same', ['甲'], ['乙']),
+            _example('other', ['丙'], ['丁'], chat_id='chat-b'),
+            _example('uncovered', ['戊'], ['己'])]
+    for row in rows:
+        row['context_messages'] = [{'text': text, 'is_self': False} for text in row['context']]
+    calls = []
+    class Backend:
+        def identity(self):
+            return {'assets': 'frozen'}
+        def score(self, query, texts):
+            calls.append(list(texts))
+            return np.array([{'朋友: 甲': .5, '乙': .5, '朋友: 丙': .99, '丁': .99,
+                              '朋友: 戊': .9}.get(text, np.nan) for text in texts]), {}
+    monkeypatch.setattr(dense_recall, 'configured', lambda *args: Backend())
+    session = open_session(_write_jsonl(tmp_path / 'pool.jsonl', rows),
+        recall_context='incoming_turn_v1', dense_recall={
+            'policy': policy, 'index': 'local', 'model': 'local', 'identity': {'assets': 'frozen'}})
+    options = dict(query='来话', response_query='接话', chat_name='', chat_id='chat-a',
+                   is_group=False, limit=1)
+    try:
+        result = session.retrieve(**options)
+        cross_chat = policy in ('paired_bge_v1', 'paired_rank_union_bge_v1')
+        assert result == [rows[1] if cross_chat else rows[0]]
+        if not cross_chat:
+            assert calls == [['朋友: 甲', '朋友: 戊'], ['乙', '己']]
+            assert session.retrieve(**options, exclude_ids={'same'}) == []
+            calls.clear()
+            assert session.retrieve(**{**options, 'chat_id': 'absent'}) == []
+            assert session.retrieve(**{**options, 'chat_id': ''}) == []
+            assert calls == []
+    finally:
+        session.close()
+
+
+def test_dense_incoming_recall_uses_semantics_and_excludes_uncovered_turns(tmp_path, monkeypatch):
+    import numpy as np
+    from src.generator.fewshot import dense_recall
+    from src.infrastructure.config import ConfigError
+
+    rows = [_example('semantic', ['难搞哦'], ['咋啦']),
+            _example('lexical', ['今天有点烦'], ['晚安']),
+            _example('partial', ['难搞哦', '未覆盖'], ['说说']),
+            _example('unknown-role', ['难搞哦'], ['哦'])]
+    for row in rows[:-1]:
+        row['context_messages'] = [{'text': text, 'is_self': False} for text in row['context']]
+    # Texts in this fixture are opaque model inputs; scores stand in for a local encoder.
+    calls = []
+    class Backend:
+        def identity(self):
+            return {'assets': 'frozen'}
+        def score(self, query, texts):
+            calls.append(list(texts))
+            return np.array([{'朋友: 难搞哦': .9, '朋友: 今天有点烦': .1}.get(text, np.nan)
+                             for text in texts]), {}
+    monkeypatch.setattr(dense_recall, 'configured', lambda *args: Backend())
+    path = _write_jsonl(tmp_path / 'pool.jsonl', rows)
+    config = {'policy': 'incoming_bge_v1', 'index': 'local', 'model': 'local',
+              'identity': {'assets': 'frozen'}}
+    session = open_session(path, index_policy='use_if_present',
+                           recall_context='incoming_turn_v1', dense_recall=config)
+    options = dict(query='今天有点烦', chat_name='', is_group=False, limit=3)
+    result = session.retrieve(**options)
+    assert [row['id'] for row in result] == ['semantic', 'lexical']
+    assert result[0] == rows[0]  # Complete source context, not a rewritten excerpt.
+    result[0]['context'].append('污染')
+    assert [row['id'] for row in session.retrieve(**options, exclude_ids={'semantic', 'partial'})] == ['lexical']
+    assert calls[-1] == ['朋友: 今天有点烦']
+    assert session.retrieve(**{**options, 'limit': 0}) == []
+    assert len(calls) == 2
+    with pytest.raises(ConfigError, match='assets differ'):
+        open_session(path, index_policy='use_if_present', recall_context='incoming_turn_v1',
+                     dense_recall={**config, 'identity': {}})
+
+
+
+def test_paired_dense_recall_compares_both_sides_and_keeps_complete_examples(tmp_path, monkeypatch):
+    import numpy as np
+    from src.generator.fewshot import dense_recall
+    from src.infrastructure.config import ConfigError
+
+    rows = [_example('fit', ['甲', '乙'], ['丙', '丁']),
+            _example('wrong-action', ['戊'], ['己']),
+            _example('uncovered-reply', ['庚'], ['辛']),
+            _example('uncovered-incoming', ['壬'], ['癸'])]
+    for row in rows:
+        row['context_messages'] = [{'text': text, 'is_self': False} for text in row['context']]
+    calls = []
+    class Backend:
+        def identity(self):
+            return {'assets': 'frozen'}
+        def score(self, query, texts):
+            calls.append((query, list(texts)))
+            scores = ({'朋友: 甲': .8, '朋友: 乙': .6, '朋友: 戊': .99, '朋友: 庚': .95}
+                      if query == '来话' else {'丙': .9, '丁': .9, '己': .1, '癸': .9})
+            return np.array([scores.get(text, np.nan) for text in texts]), {}
+    monkeypatch.setattr(dense_recall, 'configured', lambda *args: Backend())
+    config = {'policy': 'paired_bge_v1', 'index': 'local', 'model': 'local',
+              'identity': {'assets': 'frozen'}}
+    session = open_session(_write_jsonl(tmp_path / 'pool.jsonl', rows),
+                           recall_context='incoming_turn_v1', dense_recall=config)
+    options = dict(query='来话', response_query='接话', chat_name='', is_group=False, limit=4)
+    result = session.retrieve(**options)
+    assert [row['id'] for row in result] == ['fit', 'wrong-action']
+    assert result[0] == rows[0]
+    assert calls == [('来话', ['朋友: 甲', '朋友: 乙', '朋友: 戊', '朋友: 庚', '朋友: 壬']),
+                     ('接话', ['丙', '丁', '己', '辛', '癸'])]
+    features = session.retrieve(**options, include_retrieval_features=True)[0]['retrieval_features']
+    assert features['production_final_score'] == pytest.approx(.8)
+    events = {}
+    monkeypatch.setattr(dense_recall.tracing, 'note', lambda kind, data: events.update({kind: data}))
+    targets = tuple(row['id'] for row in rows) + ('absent',)
+    diagnosed = session.retrieve(**{**options, 'limit': 1}, diagnostic_ids=targets)
+    assert diagnosed == result[:1]
+    details = events['fewshot_dense_diagnostics']
+    assert details['fit']['rank'] == 1 and details['fit']['within_limit']
+    assert details['wrong-action']['rank'] == 2 and not details['wrong-action']['within_limit']
+    assert not details['uncovered-reply']['reply_covered']
+    assert not details['uncovered-incoming']['incoming_covered']
+    assert 'rank' not in details['uncovered-incoming']
+    assert not events['fewshot_recall_diagnostics']['absent']['source_qualified']
+    assert events['fewshot_recall_diagnostics']['fit']['candidate']
+    session.retrieve(**options, exclude_ids={'fit'}, diagnostic_ids=targets)
+    assert events['fewshot_recall_diagnostics']['fit']['excluded']
+    assert 'fit' not in events['fewshot_dense_diagnostics']
+    assert [row['id'] for row in session.retrieve(**options, exclude_ids={'fit'})] == ['wrong-action']
+    assert session.retrieve(**{**options, 'limit': 0}) == []
+    with pytest.raises(ConfigError, match='response_query'):
+        session.retrieve(**{**options, 'response_query': None})
+
+
+@pytest.mark.parametrize('policy', ['paired_same_chat_rank_union_bge_v1', 'paired_rank_union_bge_v1'])
+def test_paired_rank_union_recovers_each_channel_without_cutting_replies(tmp_path, monkeypatch, policy):
+    import numpy as np
+    from src.generator.fewshot import dense_recall
+
+    rows = [_example('incoming', ['甲'], ['乙']),
+            _example('reply', ['丙'], ['丁', '戊']),
+            _example('balanced-a', ['己'], ['庚']),
+            _example('balanced-b', ['辛'], ['壬'])]
+    for row in rows:
+        if policy == 'paired_rank_union_bge_v1' and row['id'] == 'reply':
+            row['chat_id'] = 'chat-b'
+        row['context_messages'] = [{'text': text, 'is_self': False} for text in row['context']]
+    class Backend:
+        def identity(self):
+            return {'assets': 'frozen'}
+        def score(self, query, texts):
+            values = {'朋友: 甲': .99, '乙': .1, '朋友: 丙': .1, '丁': .99, '戊': .97,
+                      '朋友: 己': .8, '庚': .8, '朋友: 辛': .7, '壬': .7}
+            return np.array([values[text] for text in texts]), {}
+    monkeypatch.setattr(dense_recall, 'configured', lambda *args: Backend())
+    path = _write_jsonl(tmp_path / 'pool.jsonl', rows)
+    options = dict(query='来话', response_query='接话', chat_name='', chat_id='chat-a',
+                   is_group=False, limit=2)
+    config = {'index': 'local', 'model': 'local', 'identity': {'assets': 'frozen'}}
+    baseline = open_session(path, recall_context='incoming_turn_v1',
+        dense_recall={**config, 'policy': ('paired_bge_v1' if policy == 'paired_rank_union_bge_v1'
+                                         else 'paired_same_chat_bge_v1')})
+    candidate = open_session(path, recall_context='incoming_turn_v1',
+        dense_recall={**config, 'policy': policy})
+    try:
+        assert [row['id'] for row in baseline.retrieve(**options)] == ['balanced-a', 'balanced-b']
+        assert candidate.retrieve(**options) == rows[:2]
+        assert candidate.retrieve(**options) == rows[:2]  # Deterministic channel tie.
+        assert candidate.retrieve(**options, exclude_ids={'incoming'}) == [rows[2], rows[1]]
+    finally:
+        baseline.close()
+        candidate.close()
+
+
+def test_paired_incoming_max_recovers_mixed_turn_without_cropping_or_partial_coverage(tmp_path, monkeypatch):
+    import numpy as np
+    from src.generator.fewshot import dense_recall
+
+    rows = [_example('fit', ['earlier-topic', 'relevant'], ['reply']),
+            _example('other-a', ['other-a'], ['reply-a']),
+            _example('other-b', ['other-b'], ['reply-b']),
+            _example('partial', ['relevant', 'uncovered'], ['reply'])]
+    for row in rows:
+        row['context_messages'] = [{'text': text, 'is_self': False} for text in row['context']]
+    class Backend:
+        def identity(self):
+            return {'assets': 'frozen'}
+        def score(self, query, texts):
+            values = {'朋友: earlier-topic': .0, '朋友: relevant': .99,
+                      '朋友: other-a': .7, '朋友: other-b': .6,
+                      'reply': .8, 'reply-a': .9, 'reply-b': .85}
+            return np.array([values.get(text, np.nan) for text in texts]), {}
+    monkeypatch.setattr(dense_recall, 'configured', lambda *args: Backend())
+    path = _write_jsonl(tmp_path / 'pool.jsonl', rows)
+    options = dict(query='incoming', response_query='response', chat_name='', is_group=False, limit=2)
+    assets = {'index': 'local', 'model': 'local', 'identity': {'assets': 'frozen'}}
+    baseline = open_session(path, recall_context='incoming_turn_v1',
+        dense_recall={**assets, 'policy': 'paired_rank_union_bge_v1'})
+    candidate = open_session(path, recall_context='incoming_turn_v1',
+        dense_recall={**assets, 'policy': 'paired_incoming_max_rank_union_bge_v1'})
+    try:
+        assert baseline.retrieve(**options) == rows[1:3]
+        assert candidate.retrieve(**options) == [rows[1], rows[0]]
+        assert candidate.retrieve(**{**options, 'limit': 4}) == [rows[1], rows[0], rows[2]]
+        assert candidate.retrieve(**options, exclude_ids={'fit'}) == rows[1:3]
+    finally:
+        baseline.close()
+        candidate.close()

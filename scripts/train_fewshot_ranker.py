@@ -20,7 +20,7 @@ from src.infrastructure.storage import write_json
 def main(argv=None):
     argv = list(sys.argv[1:] if argv is None else argv)
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('command', choices=['run', 'status', 'compare-lr', 'compare-id', 'compare-features', 'compare-models', 'compare-grades', 'compare-actions', 'compare-concern'])
+    parser.add_argument('command', choices=['run', 'status', 'compare-lr', 'compare-id', 'compare-features', 'compare-models', 'compare-grades', 'compare-actions', 'compare-concern', 'compare-local', 'profile-local'])
     parser.add_argument('--output', type=Path, required=True)
     parser.add_argument('--inventory', type=Path)
     parser.add_argument('--source', type=Path, help='Completed training output; reuse its features and labels')
@@ -31,8 +31,27 @@ def main(argv=None):
     parser.add_argument('--instance')
     parser.add_argument('--workers', type=int, default=16)
     parser.add_argument('--passes', type=int, default=3)
+    parser.add_argument('--repeats', type=int, default=4, help='Alternating rounds for profile-local')
     parser.add_argument('--background', action='store_true')
     args = parser.parse_args(argv)
+    if args.command == 'profile-local':
+        if not args.source or not args.reference or args.background or args.repeats < 2:
+            parser.error('profile-local requires --source, --reference (compare-local output), '
+                         'and --repeats >= 2; runs locally in foreground')
+        from src.generator.fewshot.training.local_profile import run
+        result = run(args.source, args.reference, args.output, repeats=args.repeats)
+        print(json.dumps(dict(status=result['status'], output=str(args.output), timings=result['timings'],
+            speedup=result['speedup'], time_reduction_fraction=result['time_reduction_fraction'],
+            new_model_requests=result['new_model_requests']), indent=2))
+        return
+    if args.command == 'compare-local':
+        if not args.source or not args.reference or args.background:
+            parser.error('compare-local requires --source and --reference; runs locally in foreground')
+        from src.generator.fewshot.training.local_comparison import run
+        result = run(args.source, args.reference, args.output)
+        print(json.dumps(dict(status=result['status'], output=str(args.output), seconds=result['seconds'],
+                              new_model_requests=result['new_model_requests']), indent=2))
+        return
     if args.command == 'compare-grades':
         if not args.source or not args.reference or not args.stability or args.background:
             parser.error('compare-grades requires --source, --reference, --stability; runs locally in foreground')

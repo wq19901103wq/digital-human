@@ -88,24 +88,58 @@ class ChatClient:
             return LLMError(f"{self._model} 连接失败或超过 {self._timeout:g} 秒：{detail}", retryable=True)
         return LLMError(f"{self._model} 调用失败：{detail}")
 
-    def chat(self, messages: list[dict[str, str]], json_mode: bool = False) -> str:
+    def chat(self, messages: list[dict[str, Any]], json_mode: bool = False, *,
+             tools=None, tool_choice=None):
+        native = tools is not None
         body = {"model": self._model, "messages": messages,
                 "temperature": self._temperature, "max_tokens": self._max_tokens}
+        if native:
+            body['tools'] = tools
+            body['tool_choice'] = tool_choice or 'auto'
         if self._protocol == "anthropic":
             if self._thinking is not None:
                 body["thinking"] = self._thinking
             if self._output_config is not None:
                 body["output_config"] = self._output_config
             system = "\n".join(m["content"] for m in messages if m.get("role") == "system")
-            if json_mode:
+            if json_mode and not native:
                 system = (system + "\n只输出合法 JSON，不要输出任何其他文字。").strip()
-            body["messages"] = [{"role": m["role"], "content": m["content"]} for m in messages if m.get("role") != "system"]
+            body["messages"] = self._anthropic_messages(messages) if native else [
+                {"role": m["role"], "content": m["content"]} for m in messages if m.get("role") != "system"]
+            if native:
+                body['tools'] = [dict(name=t['function']['name'],
+                    description=t['function'].get('description', ''),
+                    input_schema=t['function']['parameters']) for t in tools]
+                body['tool_choice'] = dict(type=tool_choice or 'auto')
             if system:
                 body["system"] = system
-        elif json_mode:
+        elif json_mode and not native:
             body["response_format"] = {"type": "json_object"}
         return cache.memo("llm_request", {"client": self.cache_identity(), "body": body},
                           lambda: self._send(body), valid=cache.response_valid)
+
+    @staticmethod
+    def _anthropic_messages(messages):
+        turns = []
+        for message in messages:
+            role = message['role']
+            if role == 'system':
+                continue
+            if role == 'tool':
+                block = dict(type='tool_result', tool_use_id=message['tool_call_id'],
+                             content=message['content'])
+                if turns and turns[-1]['role'] == 'user' and isinstance(turns[-1]['content'], list):
+                    turns[-1]['content'].append(block)
+                else:
+                    turns.append(dict(role='user', content=[block]))
+                continue
+            content = message.get('_anthropic_content')
+            if content is None and message.get('tool_calls'):
+                content = ([dict(type='text', text=message['content'])] if message.get('content') else [])
+                content += [dict(type='tool_use', id=c['id'], name=c['function']['name'],
+                                 input=json.loads(c['function']['arguments'])) for c in message['tool_calls']]
+            turns.append(dict(role=role, content=content if content is not None else message['content']))
+        return turns
 
     def _send(self, body):
         for attempt in range(self._max_retries + 1):
@@ -124,6 +158,18 @@ class ChatClient:
                         if choice.finish_reason == "length":
                             raise LLMError(f"{self._model} 输出被 max_tokens={self._max_tokens} 截断")
                         text = choice.message.content or ""
+                        if 'tools' in body:
+                            assistant = dict(role='assistant', content=text)
+                            calls = getattr(choice.message, 'tool_calls', None)
+                            if calls:
+                                assistant['tool_calls'] = [dict(id=c.id, type=c.type,
+                                    function=dict(name=c.function.name, arguments=c.function.arguments)) for c in calls]
+                            reasoning = getattr(choice.message, 'reasoning_content', None)
+                            if reasoning is not None:
+                                assistant['reasoning_content'] = reasoning
+                            event['response']['assistant'] = assistant
+                            if text.strip() or calls:
+                                return assistant
                         if not text.strip():
                             raise LLMError(f"{self._model} 返回空文本", retryable=True)
                         return text
@@ -159,6 +205,16 @@ class ChatClient:
         # 即使有部分 JSON 也不能把截断结果当成功。
         if data.get("stop_reason") == "max_tokens":
             raise LLMError(f"{self._model} 输出被 max_tokens={self._max_tokens} 截断")
+        if 'tools' in body:
+            assistant = dict(role='assistant', content=text, _anthropic_content=data.get('content', []))
+            calls = [dict(id=b['id'], type='function', function=dict(name=b['name'],
+                arguments=json.dumps(b['input'], ensure_ascii=False)))
+                for b in data.get('content', []) if b.get('type') == 'tool_use']
+            if calls:
+                assistant['tool_calls'] = calls
+            event['response']['assistant'] = assistant
+            if text.strip() or calls:
+                return assistant
         if not text.strip():
             types = [block.get("type") for block in data.get("content", [])]
             tokens = (data.get("usage") or {}).get("output_tokens", 0)

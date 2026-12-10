@@ -73,21 +73,24 @@ def _run_gen_experiment(exp_dir: Path, *, workers=None, _progress=None) -> Path:
 
     from ..llm import build_clients
     worker_state = local()
+    paired_judging = proto['flip_extra_rounds'] == 0
 
     def components():
         if not hasattr(worker_state, 'components'):
             generators = [ReplyGenerator(settings, info['config'], build_clients(settings, info['config']['llm']),
                           prompt_root=info['dir'], pool_path=data_dir / 'fewshot_pool.jsonl')
                           for info in (baseline, candidate)]
-            worker_state.components = (*generators, build_judge(settings, judge_info))
-            for component in worker_state.components:
+            # Each side owns mutable verdict/callback state. Construct once per
+            # case worker, never share a scorer across simultaneous calls.
+            judges = [build_judge(settings, judge_info) for _ in range(2 if paired_judging else 1)]
+            worker_state.components = (*generators, judges)
+            for component in (*generators, *judges):
                 component.source_check = seal.check
             seal.check()
         return worker_state.components
 
-    # 触发预检：续跑时跳过（候选已验证过且 cases 已有记录说明能跑）
     cases_jsonl = exp_dir / "cases.jsonl"
-    if not spec.get("smoke") and not cases_jsonl.exists():
+    if spec.get("trigger_preflight", True) and not spec.get("smoke") and not cases_jsonl.exists():
         _progress.stage("preflight")
         baseline_gen, cand_gen, _ = components()
         experiment._verify_trigger(baseline_gen, cand_gen, spec["config_diff"], cases)
@@ -106,14 +109,19 @@ def _run_gen_experiment(exp_dir: Path, *, workers=None, _progress=None) -> Path:
             'context': case.get('context'), 'human_reply': case.get('human_reply'), 'status': 'ok',
         }
         try:
-            baseline_gen, cand_gen, judge = components()
+            baseline_gen, cand_gen, judges = components()
+            judge = judges[0]
             base = progress.generate(baseline_gen, case, 'baseline', proto['force_reply'])
             cand = progress.generate(cand_gen, case, 'candidate', proto['force_reply'])
+            if paired_judging:
+                identified = progress.judge_pair(judges, case, (base['replies'], cand['replies']))
+            else:
+                identified = (progress.judge(judge, case, base['replies'], 'baseline'),
+                              progress.judge(judge, case, cand['replies'], 'candidate'))
             record.update(
                 baseline_replies=base['replies'], candidate_replies=cand['replies'],
                 baseline_latency_ms=base['latency_ms'], candidate_latency_ms=cand['latency_ms'],
-                identified_baseline=progress.judge(judge, case, base['replies'], 'baseline'),
-                identified_candidate=progress.judge(judge, case, cand['replies'], 'candidate'),
+                identified_baseline=identified[0], identified_candidate=identified[1],
                 flip_verified=None,
             )
             if spec.get('smoke'):

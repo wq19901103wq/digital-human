@@ -113,12 +113,13 @@ def test_feature_only_pipeline_uses_decision_policy_not_legacy_mode(tmp_path, po
         assert phrase not in page
 
 
-def test_historical_ownership_pipeline_discloses_rule_override(tmp_path):
+@pytest.mark.parametrize('ownership,description', [('context_owner_shift_v1', '额外调用大模型抽取上下文发言归属'),
+                                                 ('context_owner_shift_verified_v2', '核验上下文归属与回复归属')])
+def test_historical_ownership_pipeline_discloses_rule_override(tmp_path, ownership, description):
     config = {'mode': 'corrected_pairwise', 'decision_policy': 'gbdt_only',
-              'ownership_correction': 'context_owner_shift_v1', 'llm': {'model': 'feature-model'}}
+              'ownership_correction': ownership, 'llm': {'model': 'feature-model'}}
     page = report._judge_pipeline(config, tmp_path)
-    for phrase in ['本地 GBDT', 'context_owner_shift_v1', '额外调用大模型抽取上下文发言归属',
-                   '概率覆盖为 0 或 1', '不是纯小模型决策流程']:
+    for phrase in ['本地 GBDT', ownership, description, '概率覆盖为 0 或 1', '不是纯小模型决策流程']:
         assert phrase in page
     assert '大模型初判' not in page
 

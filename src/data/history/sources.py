@@ -89,6 +89,9 @@ class HistorySources:
 
     def validate(self, row, *, example=False):
         """Check every field that can reach retrieval, prompts or learned vocabulary."""
+        from src.data.online import OnlineCase, validate_online
+        if isinstance(row, OnlineCase):
+            return validate_online(self, row, example=example)
         self.check()
         span = row.get('source_span', {})
         source = self.chats.get(span.get('chat_id'), [])
@@ -150,6 +153,8 @@ class HistorySources:
 
     def role(self, role):
         from src.iteration.datasets import case_path
+        from src.data.judge_isolation import configuration
+        isolation = configuration(self.purpose)
         path = case_path(self.directory, role)
         cases = [json.loads(s) for s in path.read_text().split('\n') if s.strip()]
         require(len({c['case_id'] for c in cases}) == len(cases), '角色清单包含重复题目')
@@ -157,7 +162,10 @@ class HistorySources:
         for c in cases:
             self.validate(c)
             span = c['source_span']
-            if role in ('judge_training', 'gen_learning', 'gen_optimization'):
+            if isolation is not None and role in ('judge_training', 'judge_development'):
+                require(role != 'judge_training' or span['chat_id'] not in self.heldout,
+                        'Judge 学习清单包含留出聊天')
+            elif role in ('judge_training', 'gen_learning', 'gen_optimization'):
                 require(span['end_timestamp'] < a and span['chat_id'] not in self.heldout,
                         '学习清单包含未来或留出聊天')
             elif role in ('development', 'judge_development'):

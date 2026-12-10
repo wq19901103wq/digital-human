@@ -28,12 +28,18 @@ def serving_runtime(manifest):
     require(legacy != modern, 'Ranker feature/scoring runtime is missing or mixed')
     prefix = LEGACY_PREFIX if legacy else PREFIX
     names = tuple(prefix + Path(name).name for name in SERVING_RUNTIME)
-    if manifest.get('feature_transform', {}).get('reply_action_crosses'):
+    transform = manifest.get('feature_transform', {})
+    if isinstance(transform, str):
+        from .local_features import VERSION
+        require(transform == VERSION, 'Unsupported local feature transform')
+        names += (PREFIX + 'local_features.py',)
+        transform = {}
+    if transform.get('reply_action_crosses'):
         from src.generator.fewshot.action_crosses import VERSION
         require(manifest['feature_transform']['reply_action_crosses'] == VERSION,
                 'Unsupported ranker action transform')
         names += (prefix + 'action_crosses.py',)
-    if manifest.get('feature_transform', {}).get('self_concern'):
+    if transform.get('self_concern'):
         from src.generator.fewshot.concern import VERSION
         require(manifest['feature_transform']['self_concern'] == VERSION,
                 'Unsupported ranker concern transform')
@@ -64,8 +70,16 @@ def historical_runtime(manifest, evidence=None):
 
 def deployment_recipe(parent, child, reference, model_dir, dependencies):
     """Recognize the old recipe or a crossed model bound to that exact control."""
-    require(child['parent_sha256'] == digest(parent) and child['method'] == 'xgb_chat_pair',
+    require(child['parent_sha256'] == digest(parent),
             'Unsupported ranker deployment recipe')
+    if parent['kind'] == 'local_fewshot_feature_comparison':
+        from .local_features import VERSION
+        require(child['method'] == 'xgb_local' and
+                child['feature_transform'] == parent['feature_transform'] == VERSION and
+                read_json(reference / 'manifest.json')['kind'] == 'cached_fewshot_architecture_comparison',
+                'Unsupported ranker deployment recipe')
+        return {'local': VERSION}
+    require(child['method'] == 'xgb_chat_pair', 'Unsupported ranker deployment recipe')
     if parent['kind'] == 'cached_fewshot_architecture_comparison':
         require(child['feature_transform'] == TRANSFORM, 'Unsupported ranker deployment recipe')
         return TRANSFORM
@@ -152,7 +166,9 @@ def reconstruct(model_dir, data_ref, runtime_evidence=None):
     key = (str(model_dir), data_ref, digest(runtime_evidence))
     if key in _verified:
         saved, result = _verified[key]
-        require(all(stamp(p) == s for p, s in saved.items()), 'Ranker evidence changed after loading')
+        for path, saved_stamp in saved.items():
+            require(stamp(path) == saved_stamp,
+                    f'Ranker evidence changed after loading: {path}')
         return result
     # Capture dependencies before reading; the directory list excludes mutable logs/caches.
     parent = model_dir.parent

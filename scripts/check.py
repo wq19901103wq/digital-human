@@ -113,6 +113,20 @@ def check_replay(path, pack, baseline, candidate):
                 note='核验已有观察；正式运行器仍按分歧要求独立补验，缺失则拒绝，无实时请求回退')
 
 
+def check_judge_pack(args, report):
+    from src.infrastructure.config import valid_name
+    from src.iteration import datasets, versions
+    from src.iteration.materials import validation
+    path = versions.PRIVATE / 'judge_eval' / valid_name(args.pack) / 'pack.json'
+    pack = json.loads(path.read_text())
+    purpose = 'judge_development' if args.dataset == 'development' else 'fixed_test'
+    report.run('pack_sources', lambda: datasets.assert_pack(
+        versions.data_version_dir(pack['data_ref']), pack, purpose))
+    report.run('pack_generation_proof', lambda: validation.verify_pack(pack, args.dataset))
+    report.value.update(pack=args.pack, data_ref=pack['data_ref'],
+                        generator_ref=pack['c0_gen_version'], cases=len(pack['rows']))
+
+
 def check_judge(args, report):
     from src.infrastructure.config import ConfigError
     from src.infrastructure.config import valid_name
@@ -171,6 +185,37 @@ def check_experiment(args, report):
         report.run('registered_results', registry)
         return
     directory = experiment.load_experiment(args.exp)
+    if args.gate in ('evidence', 'fixed-entry'):
+        from src.iteration import evidence_audit
+        def archived_evidence():
+            options = {'selected_proposal': args.selected_proposal}
+            if args.gate == 'fixed-entry':
+                options['fixed_entry'] = True
+            if args.native_preflight:
+                options.update(native_preflight=True, timeout_seconds=60)
+            if args.evidence_timeout_seconds is not None:
+                options['timeout_seconds'] = args.evidence_timeout_seconds
+            value = evidence_audit.audit(directory, **options)
+            if not args.native_preflight:
+                report.value.update(metrics=value['metrics'], development_decision=value['development_decision'])
+            if args.gate == 'fixed-entry':
+                report.value['fixed_entry'] = value['fixed_entry']
+            return value
+        verified = report.run('frozen_native_preflight' if args.native_preflight else 'frozen_development_evidence',
+                              archived_evidence)
+        if verified and args.gate == 'fixed-entry':
+            def admission():
+                entry = report.value['fixed_entry']
+                if not entry['eligible']:
+                    raise ConfigError(f"开发版对生产版确认净胜 {entry['net_win_confirmed']:+d}/{entry['pairs']}，"
+                                      f"未达到固定轮门槛 +{entry['required_net_win']}；未进入固定轮、未采用")
+                return entry
+            report.run('fixed-entry', admission)
+        if getattr(args, 'metrics_report', False):
+            from src.iteration.metrics import summarize
+            report.run('experiment_metrics', lambda: summarize(directory,
+                verified_metrics=report.value.get('metrics')))
+        return
     fixed_report = ((getattr(args, 'reply_model_report', False) or getattr(args, 'metrics_report', False)) and args.gate == 'development'
         and experiment.spec_of(directory).get('dataset') == 'fixed_test')
     def completion():
@@ -187,10 +232,6 @@ def check_experiment(args, report):
         decision = protocol.decide(metrics, 'development', spec['protocol'])
         report.value['metrics'] = metrics
         report.value['development_decision'] = decision
-        if args.gate == 'fixed-entry':
-            return gates.require_fixed_entry(spec['kind'], spec['data_ref'], spec['baseline_ref'],
-                spec['candidate_ref'], spec['protocol'], judge_ref=spec.get('judge_ref'),
-                development_pack=spec.get('pack_ref'), evidence_id=directory.name)
         if decision['verdict'] != 'merge_to_iteration_baseline':
             raise ConfigError(decision['reason'])
         return {'evidence_passed': True, 'note': '只核验开发证据；实际晋级仍由 promote 重新核验当前指针'}
@@ -232,9 +273,46 @@ def check_data(args, report):
         report.run('data:' + ref, inspect)
 
 
+def check_judge_population(args, report):
+    from src.data import judge_population
+    from src.iteration import versions
+
+    def inspect():
+        result = judge_population.plan(versions.data_version_dir(args.data),
+            versions.generator_dir(args.generator), development_start=args.development_start)
+        report.value['judge_population'] = result
+        if not result['feasible']:
+            from src.infrastructure.config import ConfigError
+            raise ConfigError('隔离后配额不足；仅保存人口容量，不创建数据或请求模型')
+        return dict(feasible=True, data_version_created=False, model_requests=0)
+
+    report.run('judge_population', inspect)
+
+
 def check_materials(args, report):
     from src.infrastructure.config import ConfigError
     from src.iteration import material_compatibility, versions
+    if args.question_answer_isolation:
+        def isolation():
+            value = material_compatibility.training_isolation(versions.data_version_dir(args.data),
+                versions.generator_dir(args.generator), policy=getattr(args, 'isolation_policy',
+                    material_compatibility.QUESTION_ANSWER_POLICY))
+            report.value['question_answer_isolation'] = value
+            if not value['passed']:
+                raise ConfigError('训练/评测边界存在题答重合；详见 blocking_comparisons 和 conflicts')
+            return '训练复用允许；未见跨评测边界的题答重合；正式训练仍须认证材料并冻结许可'
+        report.run('question_answer_isolation', isolation)
+        return
+    if args.generation_source:
+        from src.iteration import gbdt_evidence, generation_reuse, pack_transport, runtime
+        def inventory():
+            with pack_transport.archived_gbdt_paths(gbdt_evidence, runtime):
+                value = generation_reuse.inventory(args.data, args.generator,
+                    args.generation_source, args.reference_pack)
+            report.value['generation_inventory'] = value
+            return value
+        report.run('fixed_generation_inventory', inventory)
+        return
     def inspect():
         value = material_compatibility.inspect(versions.data_version_dir(args.data),
             versions.judge_dir(args.judge)['dir'], versions.generator_dir(args.generator))
@@ -266,6 +344,25 @@ def check_dashboard(args, report):
 def check_retrieval(args, report):
     from src.iteration import retrieval_compare
     from src.iteration.retrieval_profile import inspect
+    if args.candidate_terms:
+        preparation_options = ({'preparation_reference': args.preparation_reference}
+                               if args.preparation_reference else {})
+        if args.full_history:
+            preparation_options['full_history'] = True
+        if args.retrieval_detail:
+            preparation_options['retrieval_detail'] = args.retrieval_detail
+        if args.workers != 1:
+            preparation_options['workers'] = args.workers
+        if report.run('candidate_term_retrieval_profile', lambda: inspect(
+                args.instance, args.exp, cases=args.cases, repeats=args.repeats, candidate_terms=True,
+                **preparation_options)):
+            result = report.value['checks'][-1]['detail']
+            if result.get('equivalent') is not True:
+                report.failure('retrieval_equivalence', RuntimeError('candidate term reads are not equivalent'))
+            if args.compare_output:
+                from src.infrastructure.storage import write_once_json
+                report.run('retrieval_profile_output', lambda: write_once_json(Path(args.compare_output), result))
+        return
     if not report.run('retrieval_three_way_compare', lambda: retrieval_compare.compare(
             args.instance, args.exp, cases=args.cases,
             baseline_runtime=args.baseline_runtime, output=args.compare_output)):
@@ -292,8 +389,22 @@ def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--output', help='可选 JSON 报告路径（不可覆盖既有文件）')
     sub = parser.add_subparsers(dest='mode', required=True)
+    fewshot = sub.add_parser('fewshot-recall', help='离线重放已保存线上检索，诊断示例资格、覆盖和排名')
+    fewshot.add_argument('--instance', required=True)
+    fewshot.add_argument('--generator', required=True)
+    fewshot_source = fewshot.add_mutually_exclusive_group(required=True)
+    fewshot_source.add_argument('--source-trace')
+    fewshot_source.add_argument('--saved-inputs')
+    fewshot.add_argument('--case-id')
+    fewshot.add_argument('--data-ref')
+    fewshot.add_argument('--sent-replies', help='已确认发送记录 JSON，与原运行绑定一致')
+    fewshot.add_argument('--example-ids', nargs='+', required=True)
+    fewshot.add_argument('--trace-dir', required=True)
     transport = sub.add_parser('codex-transport', help='HTTP Judge 传输检查；仅 --live 发公共探针')
-    transport.add_argument('--live', action='store_true')
+    transport_mode = transport.add_mutually_exclusive_group()
+    transport_mode.add_argument('--live', action='store_true')
+    transport_mode.add_argument('--rate-limits', action='store_true',
+                                help='只读账号限流窗口，不发模型请求，不证明生产恢复')
     transport.add_argument('--model', default='gpt-5.6-luna')
     transport.add_argument('--timeout-seconds', type=float, default=180)
     generation = sub.add_parser('llm-transport', help='生成连接诊断；HEAD 不带密钥，--live 每模型/路径仅发一次公共探针')
@@ -325,6 +436,13 @@ def main(argv=None):
     wiki.add_argument('--batch', action='append', required=True, type=Path)
     wiki.add_argument('--require-complete', action='store_true', help='批次仍有未完成任务时检查失败')
     wiki.add_argument('--catalog', type=Path, help='同时核对已交付对象正文及 JSON、XML、离线卡片')
+    selection = sub.add_parser('wiki-selection', help='离线对比冻结 Wiki 选材与共享索引；不请求模型、不改冻结产物')
+    selection.add_argument('--batch', required=True, type=Path)
+    selection.add_argument('--jobs', type=int, default=1)
+    judge_pack = sub.add_parser('judge-pack', help='只读核验已有正式包的来源和生成证明；不重建、不请求')
+    judge_pack.add_argument('--instance', required=True)
+    judge_pack.add_argument('--pack', required=True)
+    judge_pack.add_argument('--dataset', choices=['development', 'fixed_test'], default='development')
     judge = sub.add_parser('judge', help='开发轮材料和已存观察；不创建评测、不请求、不切基线')
     judge.add_argument('--instance', required=True)
     judge.add_argument('--pack', required=True)
@@ -334,7 +452,13 @@ def main(argv=None):
     exp = sub.add_parser('experiment', help='复核已完成正式开发实验及分层门槛')
     exp.add_argument('--instance', required=True)
     exp.add_argument('--exp', help='正式开发实验 ID；省略则检查实例历史结果登记')
-    exp.add_argument('--gate', choices=['development', 'fixed-entry'], default='development')
+    exp.add_argument('--gate', choices=['development', 'fixed-entry', 'evidence'], default='development')
+    exp.add_argument('--selected-proposal', type=Path,
+                     help='--gate evidence 同时核对候选来自所选联合特征方案；不训练、不评测')
+    exp.add_argument('--native-preflight', action='store_true',
+                     help='--gate evidence 仅诊断归档环境的两侧 GBDT 加载；不核验来源或结果')
+    exp.add_argument('--evidence-timeout-seconds', type=int,
+                     help='证据/固定准入的子进程时限；超时保留周期堆栈，不重跑评测')
     exp.add_argument('--reply-model-report', action='store_true',
                      help='附加群/私回复模型质量和耗时汇总；区分真实调用与缓存历史，不改变晋级门槛')
     exp.add_argument('--metrics-report', action='store_true',
@@ -346,11 +470,23 @@ def main(argv=None):
                       help='只核对冻结导出清单到消息归档的全类型覆盖，不重复样本检查')
     for name in ('context-gap-seconds', 'response-gap-seconds', 'reply-gap-seconds'):
         data.add_argument('--' + name, type=int, help='覆盖审计阈值，不修改冻结数据')
+    population = sub.add_parser('judge-population', help='离线规划新 Gen 的隔离训练/开发人口；不创建版本或请求模型')
+    population.add_argument('--instance', required=True)
+    population.add_argument('--data', required=True)
+    population.add_argument('--generator', required=True)
+    population.add_argument('--development-start', required=True, type=int)
     materials = sub.add_parser('materials', help='数据变更后的已绑定学习来源诊断；不授权评测')
     materials.add_argument('--instance', required=True)
     materials.add_argument('--data', required=True)
-    materials.add_argument('--judge', required=True)
+    materials.add_argument('--judge')
     materials.add_argument('--generator', required=True)
+    materials.add_argument('--question-answer-isolation', action='store_true',
+                           help='检查新 Judge 训练原人口与 Gen/teacher 的实际题答重合，不按日期推断泄漏')
+    materials.add_argument('--isolation-policy', default='question_answer_disjoint_v1',
+                           choices=['question_answer_disjoint_v1', 'source_question_answer_disjoint_v1'],
+                           help='显式选择全文题目或原始问答事件隔离；不改变 Data')
+    materials.add_argument('--generation-source', help='只读认证已有固定 Gen 实验的成功生成实录；不创建目标 receipt')
+    materials.add_argument('--reference-pack', help='--generation-source 所沿用的原固定 Judge 包')
     materials.add_argument('--reconstruct', action='store_true',
                            help='同时使用正式运行器的保护重建材料；无模型请求')
     dashboard = sub.add_parser('dashboard', help='只读分析首页及实时接口渲染耗时、体积与调用热点')
@@ -364,13 +500,57 @@ def main(argv=None):
     retrieval.add_argument('--exp', required=True)
     retrieval.add_argument('--cases', type=int, default=3)
     retrieval.add_argument('--repeats', type=int, default=1)
+    retrieval.add_argument('--workers', type=int, choices=range(1, 17), default=1,
+                           help='词项批次测速并发数；大于 1 时按每题双侧各两路召回计入总墙钟')
     retrieval.add_argument('--materials', action='store_true', help='附加跨上下文材料校验凭据复用耗时')
+    retrieval.add_argument('--candidate-terms', action='store_true',
+                           help='同一冻结索引上交替测量候选词项优化前后，核对完整行、trace 和渲染')
+    retrieval.add_argument('--preparation-reference', help='复用既有离线报告，对比独立进程准备耗时及完整输出')
+    retrieval.add_argument('--full-history', action='store_true',
+                           help='复用准备池，对全部合格历史规则排序；仅诊断上游候选覆盖与耗时，不请求模型')
+    retrieval.add_argument('--retrieval-detail', choices=('calls', 'timing'),
+                           help='复用既有全历史对照输出，分题测完整调用热点或无 profiler 耗时；跳过旧词项 A/B')
     retrieval.add_argument('--baseline-runtime', help='认证归档 runtime 名或路径（旧基准，默认 a5118947 归档）')
     retrieval.add_argument('--output', dest='compare_output', help='三方对比完整数据落盘路径（默认 '
                            'instances/<instance>/analysis/retrieval-compare-<日期>.json；不可覆盖）')
     args = parser.parse_args(argv)
+    if args.mode == 'retrieval' and args.workers != 1 and (
+            not args.candidate_terms or args.retrieval_detail or args.full_history):
+        parser.error('--workers 大于 1 只用于 --candidate-terms 独立批次测速')
+    if args.mode == 'retrieval' and args.candidate_terms and (args.materials or args.baseline_runtime):
+        parser.error('--candidate-terms 不与 --materials 或 --baseline-runtime 组合')
+    if args.mode == 'retrieval' and args.preparation_reference and not args.candidate_terms:
+        parser.error('--preparation-reference 需要 --candidate-terms')
+    if args.mode == 'retrieval' and args.full_history and not args.candidate_terms:
+        parser.error('--full-history 需要 --candidate-terms')
+    if args.mode == 'retrieval' and args.retrieval_detail and not (
+            args.candidate_terms and args.preparation_reference):
+        parser.error('--retrieval-detail 需要 --candidate-terms 与 --preparation-reference')
+    if args.mode == 'materials':
+        if args.question_answer_isolation and (args.judge or args.generation_source or
+                args.reference_pack or args.reconstruct):
+            parser.error('题答隔离诊断不与其它材料模式组合')
+        if bool(args.generation_source) != bool(args.reference_pack):
+            parser.error('--generation-source 与 --reference-pack 必须同时指定')
+        if args.generation_source and (args.judge or args.reconstruct):
+            parser.error('固定生成盘点不与 --judge 或 --reconstruct 组合')
+        if not args.question_answer_isolation and not args.generation_source and not args.judge:
+            parser.error('学习来源诊断需要 --judge')
     if args.mode == 'experiment' and args.gate == 'fixed-entry' and not args.exp:
         parser.error('--gate fixed-entry 需要 --exp 正式开发实验 ID')
+    if args.mode == 'experiment' and args.gate in ('evidence', 'fixed-entry'):
+        if not args.exp:
+            parser.error('--gate evidence 需要 --exp 正式开发实验 ID')
+        if args.reply_model_report:
+            parser.error('证据/固定准入不支持 --reply-model-report；使用 --metrics-report')
+    if args.mode == 'experiment' and args.selected_proposal and args.gate != 'evidence':
+        parser.error('--selected-proposal 只适用于 --gate evidence')
+    if args.mode == 'experiment' and args.evidence_timeout_seconds is not None and (
+            args.gate not in ('evidence', 'fixed-entry') or args.evidence_timeout_seconds <= 0):
+        parser.error('--evidence-timeout-seconds 需要证据/固定准入核验且为正整数')
+    if args.mode == 'experiment' and args.native_preflight and (args.gate != 'evidence'
+            or args.selected_proposal or args.metrics_report or args.reply_model_report):
+        parser.error('--native-preflight 只适用于 --gate evidence，不能与来源或指标核验组合')
     if args.output and Path(args.output).exists():
         parser.error('报告已存在；使用新路径，禁止覆盖历史产物')
     report = Report(args.mode)
@@ -386,11 +566,20 @@ def main(argv=None):
             report.run('wiki_artifacts', lambda: require_valid(args.batch,
                 require_complete=args.require_complete, catalog=args.catalog))
         report.value.update(evaluation_started=False, model_requests_prohibited=True)
+    elif args.mode == 'wiki-selection':
+        from src.share.wiki.wiki_selection import check_batch
+        with offline():
+            report.run('wiki_selection_equivalence', lambda: check_batch(args.batch, args.jobs))
+        report.value.update(evaluation_started=False, model_requests_prohibited=True)
     elif args.mode == 'codex-transport':
         from src.judge import codex_transport
-        report.run('codex_http_transport', lambda: codex_transport.probe(args.model,
-            timeout_seconds=args.timeout_seconds) if args.live else
-            codex_transport.provider_config({'layers': []}))
+        if args.rate_limits:
+            report.run('codex_account_rate_limits', lambda: codex_transport.read_rate_limits(
+                timeout_seconds=args.timeout_seconds))
+        else:
+            report.run('codex_http_transport', lambda: codex_transport.probe(args.model,
+                timeout_seconds=args.timeout_seconds) if args.live else
+                codex_transport.provider_config({'layers': []}))
         report.value.update(evaluation_started=False, model_requests_prohibited=not args.live,
                             project_case_count=0)
     elif args.mode == 'llm-transport':
@@ -410,10 +599,18 @@ def main(argv=None):
             versions.switch_instance(args.instance)
             before = versions.POINTERS_PATH.read_bytes()
             with offline():
-                {'judge': check_judge,
-                 'experiment': check_experiment, 'data': check_data,
-                 'materials': check_materials, 'dashboard': check_dashboard,
-                 'retrieval': check_retrieval}[args.mode](args, report)
+                if args.mode == 'fewshot-recall':
+                    from src.iteration.fewshot_diagnostics import inspect
+                    report.run('fewshot_recall', lambda: inspect(args.instance, args.generator,
+                        args.source_trace, args.example_ids, args.trace_dir,
+                        saved_inputs=args.saved_inputs, case_id=args.case_id,
+                        data_ref=args.data_ref, sent_replies=args.sent_replies))
+                else:
+                    {'judge': check_judge, 'judge-pack': check_judge_pack,
+                     'experiment': check_experiment, 'data': check_data,
+                     'judge-population': check_judge_population,
+                     'materials': check_materials, 'dashboard': check_dashboard,
+                     'retrieval': check_retrieval}[args.mode](args, report)
         except Exception as exc:
             report.failure('validation_setup', exc)
         finally:

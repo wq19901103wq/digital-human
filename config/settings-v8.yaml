@@ -1,0 +1,31 @@
+evaluation:
+  development:
+    total: 1000
+    group_ratio: 0.75
+  fixed_test:
+    total: 1000
+    group_ratio: 0.75
+  max_cases_per_chat: 25
+  few_shots_per_case: 3
+  few_shots_char_budget: 2500
+  force_reply: true
+  split_strategy: by_chat
+  pool_min_total: 5000
+  max_failure_rate: 0.01
+  flip_verification:
+    enabled: true
+    extra_rounds_per_version: 0
+  adoption:
+    dev_min_net_win_rate: 0.0
+    fixed_entry_min_net_win_rate: 0.009
+    formal_min_net_win_rate: 0.009
+    judge_min_gain_rate: 0.0
+    formal_strictly_fewer_identified: true
+
+llm:
+  base_url_env: DH_LLM_BASE_URL
+  api_key_env: DH_LLM_API_KEY
+  max_retries: 2
+
+paths:
+  profile: private/config/profile.json
