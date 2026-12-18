@@ -59,6 +59,7 @@ def main(argv=None) -> None:
     j.add_argument("--exp", required=True)
     j.add_argument('--select-from', help='显式选择已通过独立固定验收的候选；必须匹配当前开发 Judge')
     j.add_argument('--selection-reason', help='记录用户选择该候选的决定；不修订采用门槛')
+    j.add_argument('--archive-profile', help='使用本机同题同稿对照做新的明确采用决定')
     for command in (g, j):
         command.add_argument('--threshold-reason', default=None,
             help='明确修订门槛时：按当前配置复核已有固定成绩并采用，记录用户决定，保留原结论')
@@ -91,6 +92,13 @@ def execute(args):
         print(f"实例: {args.instance}")
 
     selecting = getattr(args, 'select_from', None) is not None
+    if getattr(args, 'archive_profile', None):
+        if not selecting or args.evidence_runtime:
+            raise ConfigError('存档同稿采用须显式指定选择和原开发指针')
+        os.umask(0o077)
+        pointers = promote.select_archive(args.archive_profile, args.exp, args.select_from, args.selection_reason)
+        print('production_judge', pointers['production_judge'], 'iteration_judge', pointers['iteration_judge'])
+        return
     if args.threshold_reason is None and not selecting and not getattr(args, 'current_gates', False):
         directory = experiment.load_experiment(args.exp)
         if (directory / 'runtime.json').exists():

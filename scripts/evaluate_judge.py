@@ -29,11 +29,12 @@ from src.data.history import sources  # noqa: E402
 
 
 def cmd_build(args: argparse.Namespace) -> None:
+    options = {'cache_only': True} if getattr(args, 'cache_only', False) else {}
     with validation.verified_materials():
         ref = branch_packs.prepare_initial(args.kind, args.sample, args.reuse_generations,
                                           reuse_original_fixed=getattr(args, 'reuse_original_fixed', False),
                                           candidate_ref=getattr(args, 'candidate', None),
-                                          reuse_pack=getattr(args, 'reuse_pack', None))
+                                          reuse_pack=getattr(args, 'reuse_pack', None), **options)
         print(f"回复包已创建: {ref}；可用 iterate_branches.py worker --kind pack --job {ref} 恢复", flush=True)
         branch_packs.build(ref, getattr(args, 'workers', 1))
     print(f"评估包已冻结: {versions.PRIVATE / 'judge_eval' / ref / 'pack.json'}")
@@ -372,12 +373,16 @@ def main() -> None:
     b.add_argument("--sample", type=int, default=None,
                    help="可选的规模断言；省略时使用完整冻结清单，不重新抽样")
     b.add_argument("--workers", type=int, default=1)
+    b.add_argument('--cache-only', action='store_true',
+                   help='仅从指定的同条件实录或回复包建包，缺项记缺失，禁止请求生成')
     b.add_argument('--reuse-generations', help='复用同数据同用途同生成器的已有生成实录，只生成缺项')
     b.add_argument('--reuse-pack', help='认证并复用完整开发回复包，允许仅固定集更新的数据子版本')
     b.add_argument('--reuse-original-fixed', action='store_true', help='准入后绑定已注册的原固定全集')
     b.add_argument('--candidate', help='固定验收的已冻结 Judge 候选；仍须通过直接开发准入，不改指针')
     b.add_argument('--frozen-study', help='使用候选训练的认证归档与冻结设置')
     b.set_defaults(func=cmd_build)
+    from src.iteration import offline_judge
+    offline_judge.register(sub, compatibility=True)
     c = sub.add_parser("compare", help="现用 vs 候选（新 Judge 版本）同包校准")
     c.add_argument("--pack", required=True)
     c.add_argument('--candidate', help='已冻结 Judge 版本；固定轮须与回复包绑定一致，不能叠加 override')
@@ -566,6 +571,8 @@ def main() -> None:
     f.add_argument('--output', required=True, type=Path)
     f.set_defaults(func=cmd_direct_api)
     args = parser.parse_args()
+    if args.cmd == 'build' and args.cache_only and args.frozen_study:
+        parser.error('历史执行器不支持仅缓存建包')
     if args.cmd == 'identity-features':
         if args.materials:
             if args.case or args.branch != 'candidate' or args.round != 0:

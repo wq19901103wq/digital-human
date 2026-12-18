@@ -20,6 +20,8 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--instance", default=None)
     sub = parser.add_subparsers(dest="command", required=True)
+    from src.iteration import offline_judge
+    offline_judge.register(sub)
     freeze = sub.add_parser('freeze-gen', help='从指定版本冻结配置变更；不启动实验或修改指针')
     freeze.add_argument('--base', required=True)
     freeze.add_argument('--overrides', required=True, help='生成器行为配置 JSON 对象')
@@ -151,6 +153,8 @@ def main():
     if args.instance:
         branches._name(args.instance)
         versions.switch_instance(args.instance)
+    if args.command == 'offline-judge':
+        return args.func(args)
     if args.command == 'freeze-gen':
         overrides = json.loads(args.overrides)
         if not isinstance(overrides, dict):

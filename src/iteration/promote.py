@@ -9,6 +9,7 @@
 from __future__ import annotations
 
 import json
+from pathlib import Path
 
 from math import ceil
 
@@ -16,7 +17,7 @@ from src.infrastructure.config import ConfigError
 from src.infrastructure.config import load_settings
 from src.infrastructure.config import sha256_file
 from . import experiment, gates, protocol, versions
-from src.infrastructure.storage import read_json
+from src.infrastructure.storage import file_lock, read_json
 from src.infrastructure.storage import write_once_json
 
 DEVELOPMENT_PASS = "merge_to_iteration_baseline"
@@ -156,6 +157,46 @@ def promote_gen(exp_id: str, *, threshold_reason: str | None = None) -> dict[str
     pointers["production_gen"] = spec["candidate_ref"]
     versions.save_pointers(pointers)
     return pointers
+
+
+def select_archive(profile, exp_id, select_from, reason):
+    """Explicit adoption from a fresh same-draft decision without promoting a diagnostic experiment."""
+    from src.data.history.sources import digest
+    from src.judge.judge import build_judge
+    from . import offline_judge
+    if not select_from or not reason or not reason.strip():
+        raise ConfigError('采用存档同稿对照须明确原开发版本和选择原因')
+    work, _ = offline_judge.task(profile)
+    saved = offline_judge.selected(work)
+    if saved and saved['result']['development']['experiment'] == exp_id and saved['pointers_before']['production_judge'] == select_from:
+        return versions.load_pointers()
+    work, spec, result, config, assets = offline_judge.run(profile, prepare=True)
+    if spec['id'] != exp_id or select_from != spec['baseline_ref']:
+        raise ConfigError('采用对象或对照版本不匹配')
+    version = 'j-' + digest(config)[:16]
+    fixed = result['fixed']
+    with file_lock(versions.PRIVATE / '.iteration.lock'):
+        pointers = versions.load_pointers()
+        if (pointers['data'] != spec['data_ref'] or pointers['production_gen'] != spec['generator_ref']
+                or pointers['production_judge'] != select_from or pointers['iteration_judge'] != select_from):
+            raise ConfigError('生产或开发版本变化，不覆盖并发更新')
+        if not (versions.JUDGE_ROOT / version).exists():
+            versions.create_judge_version(config, dict(origin='paired_archive_v1', source=exp_id),
+                                          version_dir_name=version, assets=assets)
+        info = versions.judge_dir(version)
+        if info['config'] != dict(config, prompt_sha256=config['assets']['prompt.md']):
+            raise ConfigError('已有候选与实测版本不符')
+        gates.require_learning_materials(spec['data_ref'], [info['dir']], 'fixed_test')
+        build_judge(load_settings(), info)
+        after = dict(pointers, production_judge=version, iteration_judge=version)
+        selection = dict(schema=1, reason=reason, result=result, decision='adopt',
+                         development_protocol=spec['protocol'], fixed_policy=fixed['policy'],
+                         source_candidate=spec['candidate_ref'], pointers_before=pointers, pointers_after=after,
+                         config_sha256=sha256_file(info['dir'] / 'config.json'),
+                         fixed_sha256=sha256_file(Path(fixed['receipt'])))
+        write_once_json(work / 'selection.json', selection)
+        versions.save_pointers(after)
+        return after
 
 
 @versions.transaction

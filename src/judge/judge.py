@@ -40,6 +40,10 @@ def build_judge(settings: dict, info: dict):
 
 def _build_judge(settings: dict, info: dict):
     """按冻结版本选通道；Codex 裁判不经过生成器的 API 默认配置。"""
+    from .scoring.registry import adapter_for
+    adapter = adapter_for(info['config'].get('mode'))
+    if adapter is not None:
+        return adapter.build(settings, info)
     from .features import response_role_features, utterance_correction_features
     if info['config'].get('feature_channel') == utterance_correction_features.CHANNEL:
         from .scoring.utterance_correction_runtime import UtteranceCorrectionJudge

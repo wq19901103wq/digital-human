@@ -244,12 +244,6 @@ def evidence(directory: Path) -> tuple[dict, dict]:
             spec.get('purpose') == 'gen_optimization' or state.get('status') != 'finished'):
         raise ConfigError('需要已完成的正式开发对比')
     verify_learning(spec, historical_directory=directory)
-    frozen = verify_materials(spec, historical_directory=directory)
-    data = versions.data_version_dir(spec['data_ref'])
-    assets = [versions.PRIVATE / ('judges' if ref.startswith('j-') else 'generators') / ref
-              for ref in frozen['versions']]
-    if datasets.static_sources(data, assets, 'development').get('promotion_eligible') is False:
-        raise ConfigError('当前学习来源核验不通过')
     metrics = confirmed_metrics(directory, development_rows(spec, historical_directory=directory), spec)
     for key, value in metrics.items():
         if key in state.get('metrics', {}) and state['metrics'][key] != value:
@@ -261,6 +255,10 @@ def require_development(directory: Path) -> None:
     spec, metrics = evidence(directory)
     if protocol.decide(metrics, 'development', spec['protocol'])['verdict'] != 'merge_to_iteration_baseline':
         raise ConfigError('完整补验后确认净胜未达到冻结门槛，不能晋级开发版')
+
+
+def required_fixed_wins(proto: dict, metrics: dict) -> int:
+    return max(1, ceil(proto['fixed_entry_min_net_win_rate'] * metrics['pairs']))
 
 
 def fixed_entry(kind: str, data_ref: str, baseline_ref: str, candidate_ref: str,
@@ -306,7 +304,7 @@ def fixed_entry(kind: str, data_ref: str, baseline_ref: str, candidate_ref: str,
         except ConfigError as exc:
             reasons.append(str(exc))
             continue
-        need = max(1, ceil(proto['fixed_entry_min_net_win_rate'] * metrics['pairs']))
+        need = required_fixed_wins(proto, metrics)
         receipt = {'eligible': metrics['net_win_confirmed'] >= need,
                 'experiment_id': directory.name, 'baseline_ref': baseline_ref,
                 'candidate_ref': candidate_ref, 'data_ref': data_ref,

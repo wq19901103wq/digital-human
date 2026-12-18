@@ -145,9 +145,13 @@ def static_sources(directory: Path, assets: list[Path], role: str) -> dict:
     for asset in assets:
         path = asset / 'learning.json'
         record = json.loads(path.read_text()) if path.exists() else {}
-        verified = (record.get('verified') is True and
-                    isinstance(record.get('information_end'), (int, float)) and
-                    (question_answer or record['information_end'] < cutoff) and bool(record.get('evidence_files')))
+        temporal = (isinstance(record.get('information_end'), (int, float))
+                    and (question_answer or record['information_end'] < cutoff))
+        paired = (record.get('isolation') == 'paired_archive_v1' and asset.parent.name == 'judges'
+                  and record.get('data_ref') == directory.name
+                  and record.get('development') == info['roles']['judge_development']['sha256']
+                  and record.get('fixed') == info['roles']['fixed_test']['sha256'])
+        verified = record.get('verified') is True and (temporal or paired) and bool(record.get('evidence_files'))
         error = None
         if verified:
             from .runtime import verify_inputs

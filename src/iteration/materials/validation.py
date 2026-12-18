@@ -288,6 +288,11 @@ def _reconstructed_judge(data_ref, directory, record):
     origin_path = directory / 'source_judge.json'
     _require(origin_path.is_file(), f'模型缺少可重建的训练来源，禁止使用未知旧权重/词表：{directory}')
     origin = json.loads(origin_path.read_text())
+    if origin.get('origin') == 'paired_archive_v1':
+        from src.judge.scoring.registry import adapter_for
+        adapter = adapter_for(json.loads((directory / 'config.json').read_text())['mode'])
+        _require(adapter is not None, '判分策略未注册')
+        return adapter.verify(data_ref, directory, record, origin)
     from .. import citation_candidate
     if origin.get('origin') in citation_candidate.ORIGINS:
         citation_candidate.verify_candidate(data_ref, directory, record)

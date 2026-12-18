@@ -29,13 +29,15 @@ _INVALID_GENERATION = "生成结果两次都无效（JSON 结构/非空/条数�
 
 @versions.transaction
 def prepare_initial(kind='calibration', sample=None, reuse_generations=None, *, reuse_original_fixed=False,
-                    candidate_ref=None, reuse_pack=None):
+                    candidate_ref=None, reuse_pack=None, cache_only=False):
     """Freeze a complete development list before any transport call.
 
     Fixed replies are created only by a branch after binding its acceptance
     receipt. A standalone builder cannot expose the entire sealed pool.
     """
     current = versions.load_pointers()
+    if cache_only and not (reuse_generations or reuse_pack):
+        raise ConfigError('仅缓存建包必须指定同条件生成来源')
     if reuse_pack and (kind != 'calibration' or reuse_generations):
         raise ConfigError('开发回复包复用只适用于 calibration，不能叠加生成实验复用')
     if candidate_ref is not None and kind != 'validation':
@@ -57,7 +59,7 @@ def prepare_initial(kind='calibration', sample=None, reuse_generations=None, *, 
                 'baseline_ref': current['production_judge'], 'candidate_ref': candidate['id'],
                 'judge_ref': current['production_judge'], 'generator_ref': current['production_gen'],
                 'protocol': protocol}
-        return prepare_batch(acceptance.claim(spec), current, reuse_generations)
+        return prepare_batch(acceptance.claim(spec), current, reuse_generations, cache_only=cache_only)
     if kind != 'calibration':
         raise ConfigError('未知回复包用途')
     from src.data.history.sources import load
@@ -77,6 +79,8 @@ def prepare_initial(kind='calibration', sample=None, reuse_generations=None, *, 
     elif reuse_pack:
         from . import generation_reuse
         recipe['generation_reuse'] = generation_reuse.prepare_pack(recipe, cases, reuse_pack)
+    if cache_only:
+        recipe['cache_only'] = True
     ref = time.strftime('pack-calibration-%Y%m%d-%H%M%S-') + uuid.uuid4().hex[:8]
     directory = versions.PRIVATE / 'judge_eval' / ref
     runtime.freeze(directory)
@@ -168,6 +172,9 @@ def build(ref: str, workers: int = 1) -> None:
         def generate(case):
             seal.check()
             saved_generation = reused.get(str(case['case_id']))
+            if recipe.get('cache_only') and saved_generation is None:
+                return {**case, 'generation_status': 'failed', 'generation_error': {
+                    'type': 'CacheMiss', 'message': '缺少同条件生成实录，未发起请求'}}
             if saved_generation is None and not hasattr(worker, "generator"):
                 worker.generator = ReplyGenerator(settings, info["config"],
                     build_clients(settings, info["config"]["llm"]),
@@ -201,7 +208,8 @@ def build(ref: str, workers: int = 1) -> None:
             for row in completed_map(generate, [c for c in cases if str(c["case_id"]) not in done], workers):
                 seal.check()
                 done[str(row["case_id"])] = row
-                write_json(checkpoint, {"rows": list(done.values())})
+                if not recipe.get('cache_only') or len(done) % 100 == 0 or len(done) == len(cases):
+                    write_json(checkpoint, {"rows": list(done.values())})
                 progress.update(completed=len(done), updated_at=time.time())
                 write_json(directory / "progress.json", progress)
             rows = [done[str(case["case_id"])] for case in cases]
@@ -222,7 +230,7 @@ def build(ref: str, workers: int = 1) -> None:
             write_json(directory / "progress.json", progress)
 
 
-def prepare_batch(receipt, current, reuse_generations=None):
+def prepare_batch(receipt, current, reuse_generations=None, *, cache_only=False):
     cases = acceptance.rows(receipt)
     ref = 'pack-validation-' + receipt['experiment_id']
     directory = versions.PRIVATE / 'judge_eval' / ref
@@ -231,6 +239,8 @@ def prepare_batch(receipt, current, reuse_generations=None):
     recipe = {'kind': 'judge_pack', 'purpose': 'fixed_test',
               'data_ref': current['data'], 'generator_ref': current['production_gen'],
               'dataset': 'fixed_test', 'acceptance': receipt}
+    if cache_only or (previous and previous.get('cache_only')):
+        recipe['cache_only'] = True
     if previous is not None:
         for key in ('kind', 'purpose'):
             if key not in previous:

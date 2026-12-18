@@ -412,6 +412,11 @@ def run_judge_experiment(exp_dir: Path, *, workers=None, _progress=None) -> Path
             _logger.info('[%s] 进度 %d/%d', spec['id'], len(done), len(pack['rows']))
     # 按 case_id 从最终记录汇总（#2：失败题排除后不再与题目错位）
     _progress.stage("summarizing", branch="", round=0)
+    return finish_judge(exp_dir, spec, pack, seal)
+
+
+def finish_judge(exp_dir, spec, pack, seal, *, local_only=False):
+    """Summarize the registered final rows for both live and cached Judge runs."""
     done_rows, _ = _final_records(exp_dir / "cases.jsonl")
     total = len(pack["rows"])
     failures = 0
@@ -468,6 +473,9 @@ def run_judge_experiment(exp_dir: Path, *, workers=None, _progress=None) -> Path
     verdict = protocol.decide(metrics, "development" if spec.get("dataset") != "fixed_test" else "fixed_test",
                               spec.get("protocol") or experiment._protocol_snapshot(load_settings()),
                               higher_is_better=True)
+    if local_only and spec.get('adoption_allowed') is False:
+        if verdict['verdict'] in ('merge_to_iteration_baseline', 'adopt'):
+            verdict = dict(verdict='local_pass', reason='本机评测数值达标，禁止自动晋级或采用')
     seal.check()
     experiment.finish(exp_dir, metrics, verdict)
     return exp_dir
