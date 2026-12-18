@@ -95,6 +95,44 @@ def test_live_status_accepts_legacy_timestamps_without_mutating_records(updated,
     assert state['updated_at'] is updated
 
 
+@pytest.mark.parametrize('kind', ['judge', 'gen'])
+def test_rollback_restores_only_previously_active_production(env, kind):
+    from scripts import promote
+    key = 'production_' + kind
+    before = versions.load_pointers()
+    target = before[key]
+    src = env.jdir if kind == 'judge' else env.gdir
+    new = kind[0] + '-new'
+    shutil.copytree(src, src.parent / new)
+    active = dict(before, production_judge='j-new', production_gen='g-new',
+                  iteration_judge='j-experiment', iteration_gen='g-experiment')
+    versions.save_pointers(active)
+    with pytest.raises(ConfigError, match='生产记录'):
+        baseline.rollback_production(kind, active['iteration_' + kind])
+    assert versions.load_pointers() == active
+    promote.main(['rollback', kind, '--to', target])
+    assert versions.load_pointers() == {**active, key: target}
+    assert baseline.rollback_production(kind, target) == {**active, key: target}
+    assert baseline.rollback_production(kind, new) == active
+    versions.save_pointers({**active, 'data': 'another'})
+    with pytest.raises(ConfigError, match='生产记录'):
+        baseline.rollback_production(kind, target)
+    assert not env.calls
+
+
+def test_rollback_recognizes_pre_history_migration(env):
+    from src.infrastructure.cache import digest
+    before = versions.load_pointers()
+    after = dict(before, production_gen='g-new')
+    receipt = dict(before=before, after=after, id='a' * 32)
+    receipt['sha256'] = digest(receipt)
+    write_json(versions.PRIVATE / 'baseline_migrations' / (receipt['id'] + '.json'), receipt)
+    active = dict(after, production_judge='j-other', baseline_migration=receipt['id'])
+    write_json(versions.POINTERS_PATH, active)
+    assert baseline.rollback_production('gen', before['production_gen']) == {
+        **active, 'production_gen': before['production_gen']}
+
+
 def test_migration_is_explicit_atomic_and_not_a_performance_promotion(env):
     previous = versions.load_pointers()
     old = {**previous, 'data': 'd-legacy'}

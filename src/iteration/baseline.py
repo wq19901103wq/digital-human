@@ -11,11 +11,11 @@ import uuid
 from pathlib import Path
 
 from src.infrastructure.cache import digest
-from src.infrastructure.config import ConfigError
+from src.infrastructure.config import ConfigError, valid_name
 from . import versions
 from .materials import RunSeal
 from .materials import validation as guard
-from src.infrastructure.storage import write_json
+from src.infrastructure.storage import read_json, write_json
 
 
 def _selection(data, generator, judge):
@@ -116,6 +116,47 @@ def _receipt(receipt_id):
     if receipt.get('sha256') != digest({k: v for k, v in receipt.items() if k != 'sha256'}):
         raise ConfigError('迁移凭证内容变化')
     return receipt
+
+
+def _previous_production(pointers, kind, target):
+    data, key = pointers['data'], 'production_' + kind
+    history = read_json(versions.PRIVATE / 'production_history' / (kind + '.json'), default={})
+    if target in history.get(data, {}):
+        return True
+    # Existing instances already have a chain of applied baseline migrations.
+    receipt_id = pointers.get('baseline_migration')
+    seen = set()
+    while receipt_id and receipt_id not in seen:
+        seen.add(receipt_id)
+        receipt = _receipt(receipt_id)
+        for state in (receipt['before'], receipt['after']):
+            if state.get('data') == data and state.get(key) == target:
+                return True
+        receipt_id = receipt['before'].get('baseline_migration')
+    return False
+
+
+@versions.transaction
+def rollback_production(kind, target):
+    """Restore one previously active component without moving development or data."""
+    if kind not in ('judge', 'gen'):
+        raise ConfigError('只能回退生产 Judge 或 Gen')
+    target = valid_name(target)
+    pointers = versions.load_pointers()
+    key = 'production_' + kind
+    if pointers[key] == target:
+        return pointers
+    if not _previous_production(pointers, kind, target):
+        raise ConfigError('目标版本没有当前数据下的生产记录，候选须先走正式采用')
+    if kind == 'judge':
+        versions.judge_dir(target)
+        if pointers.get('judge') == pointers[key]:
+            pointers['judge'] = target
+    else:
+        versions.generator_dir(target)
+    pointers[key] = target
+    versions.save_pointers(pointers)
+    return pointers
 
 
 @versions.transaction

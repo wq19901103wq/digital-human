@@ -130,6 +130,15 @@ def load_pointers() -> dict[str, Any]:
 
 @transaction
 def save_pointers(pointers: dict[str, Any]) -> None:
+    if POINTERS_PATH.exists():
+        before = load_pointers()
+        for kind in ('gen', 'judge'):
+            key = 'production_' + kind
+            if before.get('data') and before.get(key) and before[key] != pointers.get(key):
+                path = PRIVATE / 'production_history' / (kind + '.json')
+                history = read_json(path, default={})
+                history.setdefault(before['data'], {})[before[key]] = time.time()
+                write_json(path, history)
     write_json(POINTERS_PATH, pointers)
 
 

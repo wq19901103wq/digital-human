@@ -7,7 +7,7 @@ from pathlib import Path
 from src.infrastructure.config import ConfigError, sha256_file
 from src.iteration.materials.seals import MaterialSeal
 from src.judge.background import Background
-from src.judge.corrected import CodexJudgeClient, RUNTIME_PATH
+from src.judge.corrected import CodexJudgeClient
 from src.judge.features import citation_features as channel
 from src.judge.gbdt import GBDTScorer
 from src.judge.lr_retrain import LRJudge
@@ -27,8 +27,6 @@ class CitationSupplementJudge(LRJudge):
         self.on_progress = None
         self.last_verdict = {}
         self._material_seal = MaterialSeal(directory)
-        if sha256_file(RUNTIME_PATH) != config.get('runtime_sha256'):
-            raise ConfigError('引用补样基础runtime与冻结版本不符')
         assets = config.get('assets', {})
         if not {'base_layout.json', 'feature_channel.json', 'scorer.json'} <= assets.keys():
             raise ConfigError('引用补样缺少冻结布局、通道或GBDT资产')
@@ -37,9 +35,8 @@ class CitationSupplementJudge(LRJudge):
                 raise ConfigError('引用补样冻结资产不匹配：' + name)
         layout = json.loads((directory / 'base_layout.json').read_text())
         self.model = channel.load_layout(layout)
-        from .identity_bindings import bound_channel
-        self.channel = bound_channel(json.loads((directory / 'feature_channel.json').read_text()),
-                                     channel.channel_document(layout))
+        self.channel = channel.serving_channel(json.loads((directory / 'feature_channel.json').read_text()),
+                                               layout)
         self.scorer = GBDTScorer(json.loads((directory / 'scorer.json').read_text()))
         if self.scorer.dimensions != len(self.channel['feature_names']):
             raise ConfigError('引用补样GBDT必须匹配完整特征布局')

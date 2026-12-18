@@ -53,6 +53,9 @@ def main(argv=None) -> None:
     parser = argparse.ArgumentParser(description="晋升（唯一入口）")
     parser.add_argument("--instance", default=None, help="数字人实例名（默认 env DH_INSTANCE 或 default）")
     sub = parser.add_subparsers(dest="kind", required=True)
+    rollback = sub.add_parser('rollback', help='仅切回同一数据下用过的生产版本，保留开发指针')
+    rollback.add_argument('component', choices=('gen', 'judge'))
+    rollback.add_argument('--to', required=True, help='曾采用的版本 ID')
     g = sub.add_parser("gen", help="生成器实验晋升")
     g.add_argument("--exp", required=True)
     j = sub.add_parser("judge", help="Judge 评估实验转正（establish/compare 之后）")
@@ -67,6 +70,14 @@ def main(argv=None) -> None:
             help='冻结实验默认沿用原采用门槛；此标志强制按当前代码门槛复核证据后晋升（门槛 bug 等异常场景）')
         command.add_argument('--evidence-runtime', help=argparse.SUPPRESS)
     args = parser.parse_args(argv)
+    if args.kind == 'rollback':
+        from src.iteration import baseline, versions
+        if args.instance:
+            versions.switch_instance(args.instance)
+        pointers = baseline.rollback_production(args.component, args.to)
+        key = 'production_' + args.component
+        print(key, pointers[key])
+        return
     selecting = getattr(args, 'select_from', None) is not None or getattr(args, 'selection_reason', None) is not None
     if selecting and (not args.select_from or not args.selection_reason or not args.selection_reason.strip()):
         parser.error('--select-from 与 --selection-reason 必须同时提供且非空')

@@ -8,7 +8,7 @@ from src.infrastructure.storage import read_json
 from src.iteration import experiment, record_contract, versions
 from src.judge.judge import build_judge
 from . import legacy, rpa
-from src.judge.scoring.jev import adapter
+from src.judge.scoring.jev import SCORE_PROTOCOL
 from src.judge.scoring.jev.adapter import state
 from .legacy import require
 
@@ -24,7 +24,8 @@ def import_scores(cache, root, manifest, archive_sha, assets):
     for path in sorted(root.glob('*/inference.json')):
         folder = path.parent
         run = read_json(path)
-        if (run.get('adapter') != assets['adapter.safetensors']
+        if (run.get('score_protocol', 'paired_logits_v1') != SCORE_PROTOCOL
+                or run.get('adapter') != assets['adapter.safetensors']
                 or run.get('features') != assets['features.safetensors']):
             continue
         source = read_json(folder / 'materials.json', default={})
@@ -148,8 +149,8 @@ def fixed_test(profile, settings, work, spec, material, cache_factory):
         '缓存候选与本机模型不符')
     baseline = versions.judge_dir(spec['baseline_ref'])['dir']
     require(sha256_file(baseline / 'feature_channel.json') == manifest['channel'], '共享特征通道已变化')
-    identity = [profile['mode'], profile['model_sha256'], assets, manifest['channel'], manifest['layout'],
-                sha256_file(Path(adapter.__file__)), sha256_file(Path(adapter.__file__).with_name('worker.py'))]
+    identity = [profile['mode'], SCORE_PROTOCOL, profile['model_sha256'], assets,
+                manifest['channel'], manifest['layout']]
     cache = cache_factory(versions.PRIVATE / '.cache' / 'offline-judge', identity)
     import_scores(cache, root, manifest, profile['archive_sha256'], assets)
     options = dict(profile=profile, cache=cache, layout=baseline / 'base_layout.json', layout_sha256=manifest['layout'])
@@ -165,16 +166,12 @@ def fixed_test(profile, settings, work, spec, material, cache_factory):
 
 def freeze_candidate(profile, material, spec, fixed):
     """Rebind the measured assets to a new runnable Judge, keeping every old record immutable."""
-    from src.infrastructure.config import ROOT
     from src.iteration import datasets
     from src.judge.scoring.jev.training import freeze, overlaps
     path, manifest, _ = material
     data = versions.data_version_dir(spec['data_ref'])
     baseline = versions.judge_dir(spec['baseline_ref'])
-    version = baseline['config']['feature_llm']['codex_cli_version']
-    tools = ROOT / 'private' / 'tools' / ('judge-' + version) / 'node_modules' / '@openai'
-    client, = tools.glob('codex-*/vendor/*/bin/codex')
-    config, assets, training = freeze(profile, path, baseline, client)
+    config, assets, training = freeze(profile, path, baseline)
     for role, key in (('judge_development', 'development'), ('fixed_test', 'fixed')):
         source = datasets.case_path(data, role)
         require(sha256_file(source) == manifest[key], '题集版本已变化')

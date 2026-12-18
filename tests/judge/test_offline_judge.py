@@ -38,6 +38,36 @@ def test_checkpoint_only_missing_and_fail_closed(tmp_path):
         cache.resolve({b: one}, None, adapter.validate)
 
 
+@pytest.mark.parametrize('legacy', [False, True])
+def test_shared_judge_process_compatibility(tmp_path, monkeypatch, legacy):
+    from types import SimpleNamespace
+    from src.infrastructure.storage import write_json
+    from src.judge.scoring.jev import runtime
+    from src.judge.features import citation_features as channel
+
+    layout = dict(context_schema=dict(known_group_members=[], known_group_names=[]), feature_names=['item'])
+    frozen = channel.channel_document(layout, provenance=False)
+    frozen['code'] = {'shared.py': 'historical'}
+    frozen['inherited_channel']['code'] = {'transport.py': 'historical'}
+    write_json(tmp_path / 'base_layout.json', layout)
+    write_json(tmp_path / 'feature_channel.json', frozen)
+    cfg = dict(mode='jev_mlx', extractor={'feature_llm': {}}, assets={'base_layout.json': 'layout'},
+               runtime=dict(model_sha256='model'))
+    if legacy:
+        cfg['implementation'] = {'runtime.py': 'older', 'no-longer-present.py': 'older'}
+    monkeypatch.setattr(runtime.codex_transport, 'client', lambda config: object())
+    monkeypatch.setattr(runtime, 'Background', lambda config: None)
+    monkeypatch.setattr(runtime, 'LocalJudge', lambda *args: SimpleNamespace(_material_seal=None))
+    judge = runtime.SharedJudge(dict(config=cfg, dir=tmp_path))
+    assert judge.channel == frozen
+    different = runtime.SharedJudge(dict(config=dict(cfg, score_protocol='another'), dir=tmp_path))
+    assert different.cache.directory != judge.cache.directory
+    frozen['inherited_channel']['prompt_template'] += ' changed'
+    write_json(tmp_path / 'feature_channel.json', frozen)
+    with pytest.raises(ConfigError, match='冻结通道'):
+        runtime.SharedJudge(dict(config=cfg, dir=tmp_path))
+
+
 def test_offline_commands_and_silence():
     for compatibility in (True, False):
         parser = argparse.ArgumentParser()

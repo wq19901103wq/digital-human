@@ -2,6 +2,7 @@
 from src.data.history.sources import digest
 from src.infrastructure.config import sha256_file
 from src.infrastructure.storage import read_json
+from . import SCORE_PROTOCOL
 from .adapter import clean, require
 
 
@@ -52,7 +53,7 @@ def overlaps(cases, training):
     return found
 
 
-def freeze(profile, manifest_path, baseline, client):
+def freeze(profile, manifest_path, baseline):
     import hashlib
     import json
     from pathlib import Path
@@ -69,11 +70,8 @@ def freeze(profile, manifest_path, baseline, client):
     assets.update({'adapter.safetensors': inputs['adapter'].read_bytes(), 'features.safetensors': inputs['fusion'].read_bytes(),
                    'paired.json': inputs['config'].read_bytes(), 'question.json': Path(profile['question']).read_bytes()})
     runtime = {k: profile[k] for k in ('model', 'model_sha256', 'revision', 'python')}
-    runtime['client'] = str(client)
     extractor = {k: v for k, v in config.items() if k not in ('assets', 'prompt_sha256')}
-    implementation = {name: sha256_file(Path(__file__).with_name(name))
-                      for name in ('adapter.py', 'runtime.py', 'worker.py')}
-    behavior = dict(mode=profile['mode'], extractor=extractor, runtime=runtime, implementation=implementation,
+    behavior = dict(mode=profile['mode'], score_protocol=SCORE_PROTOCOL, extractor=extractor, runtime=runtime,
                     share_ref=config['share_ref'], share_sha256=config['share_sha256'])
     source = dict(origin='paired_archive_v1', manifest=str(manifest_path), sha256=profile['manifest_sha256'],
                   data=manifest['data'], development=manifest['development'], fixed=manifest['fixed'],

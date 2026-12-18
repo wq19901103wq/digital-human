@@ -150,6 +150,25 @@ def test_proxy_preserves_inputs_and_disables_unused_tools(tmp_path, monkeypatch,
     assert calls[-1] == (['codex', '--version'], {'check': True})
 
 
+def test_judge_client_selection_does_not_mutate_process_path(tmp_path, monkeypatch):
+    import os
+    before = os.environ.get('PATH')
+    calls = []
+    original = SimpleNamespace(run=lambda cmd, **kwargs: calls.append((cmd, kwargs)))
+    class Client:
+        def run(self): pass
+    module = SimpleNamespace(subprocess=original, CodexJudgeClient=Client)
+    binary = str(tmp_path / 'codex')
+    monkeypatch.setattr(transport, 'judge_executable', lambda: binary)
+    monkeypatch.setattr(transport, 'settings', lambda: transport.provider_config({'layers': []}))
+    transport.install(module)
+    module.subprocess.run(['codex', '--version'])
+    module.subprocess.run(command(tmp_path))
+    module.subprocess.run(['other'])
+    assert [kw.get('executable') for cmd, kw in calls] == [binary, binary, None]
+    assert os.environ.get('PATH') == before
+
+
 def test_non_judge_commands_never_change(tmp_path, monkeypatch):
     monkeypatch.setattr(transport, 'settings', lambda: pytest.fail('no configuration lookup'))
     candidates = [command(tmp_path) + ['extra'], command(tmp_path)]

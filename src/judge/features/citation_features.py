@@ -29,12 +29,17 @@ def option_vectors(layout, features, blind, metadata):
                  for vector, extra in zip(original, cues.option_additions(features, blind)))
 
 
-def channel_document(layout):
-    inherited = utterance.channel_document(layout)
+def serving_channel(frozen, layout):
+    from src.judge.scoring.identity_bindings import bound_channel
+    return bound_channel(frozen, channel_document(layout, provenance=False), serving=True)
+
+
+def channel_document(layout, *, provenance=True):
+    inherited = utterance.channel_document(layout, provenance=provenance)
     root = Path(__file__).parents[2]
     paths = ('judge/features/citation_features.py', 'judge/features/citation_cues.py',
              'judge/scoring/citation_runtime.py')
     return dict(inherited, channel=CHANNEL,
         feature_names=[*layout['feature_names'], *role.FEATURE_NAMES, *cues.FEATURE_NAMES],
         encoding='base_response_role_and_citation_cues', inherited_channel=inherited,
-        code={**inherited['code'], **{name: sha256_file(root / name) for name in paths}})
+        code={**inherited['code'], **{name: sha256_file(root / name) for name in paths}} if provenance else {})

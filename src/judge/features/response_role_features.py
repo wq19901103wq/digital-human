@@ -105,7 +105,7 @@ def parse_response(raw, blind):
                 response_role=parse_role_response(json.dumps(value['response_role']), blind))
 
 
-def channel_document(layout):
+def channel_document(layout, *, provenance=True):
     load_layout(layout)
     root = Path(__file__).parents[2]
     paths = ('judge/features/response_role_features.py', 'judge/scoring/response_role_runtime.py',
@@ -116,7 +116,7 @@ def channel_document(layout):
         feature_names=[*layout['feature_names'], *FEATURE_NAMES], states=list(STATES),
         encoding='one_hot_per_option', prompt_template=prompt_template(),
         instruction_role='developer', independent_base_request=True,
-        code={name: sha256_file(root / name) for name in paths})
+        code={name: sha256_file(root / name) for name in paths} if provenance else {})
 
 
 def request_parts(blind, features):

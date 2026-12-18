@@ -28,8 +28,19 @@ DOCUMENT_TRANSITIONS = frozenset({
 })
 
 
-def bound_channel(frozen, current):
+def _behavior(document):
+    result = {key: value for key, value in document.items() if key != 'code'}
+    if isinstance(result.get('inherited_channel'), dict):
+        result['inherited_channel'] = _behavior(result['inherited_channel'])
+    return result
+
+
+def bound_channel(frozen, current, *, serving=False):
     if frozen == current:
+        return frozen
+    # The shared serving path omits source provenance. Compare its actual contract.
+    if (serving and isinstance(frozen, dict) and isinstance(current, dict)
+            and _behavior(frozen) == _behavior(current)):
         return frozen
     if (isinstance(frozen, dict) and isinstance(current, dict)
             and (digest(frozen), digest(current)) in DOCUMENT_TRANSITIONS):

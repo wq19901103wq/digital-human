@@ -5,7 +5,7 @@ import hashlib
 import json
 import math
 import os
-from functools import wraps
+from functools import lru_cache, wraps
 from contextlib import contextmanager
 from contextvars import ContextVar
 from pathlib import Path
@@ -141,6 +141,14 @@ def _rpc(process, selector, pending, request, deadline):
     raise TimeoutError(f'Codex configuration preflight timed out during {request["method"]}')
 
 
+@lru_cache(maxsize=1)
+def judge_executable():
+    """Use the matching local client for Judge subprocesses only."""
+    tools = Path(__file__).resolve().parents[2] / 'private/tools' / ('judge-' + CLI_VERSION)
+    return next((str(p) for p in tools.glob('node_modules/@openai/codex-*/vendor/*/bin/codex')
+                 if os.access(p, os.X_OK)), 'codex')
+
+
 def _read_metadata(method, timeout_seconds=CONFIG_TIMEOUT_SECONDS):
     """Read metadata only; no thread, prompt, tool, or model request is created."""
     if not math.isfinite(timeout_seconds) or timeout_seconds <= 0:
@@ -149,7 +157,7 @@ def _read_metadata(method, timeout_seconds=CONFIG_TIMEOUT_SECONDS):
         raise ValueError('Unsupported Codex metadata method')
     with tempfile.TemporaryDirectory(prefix='dh-codex-config-') as directory, \
             tempfile.TemporaryFile() as errors, selectors.DefaultSelector() as selector:
-        process = subprocess.Popen(['codex', 'app-server'], cwd=directory,
+        process = subprocess.Popen([judge_executable(), 'app-server'], cwd=directory,
                                    stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                                    stderr=errors, text=True)
         try:
@@ -279,7 +287,7 @@ def settings():
     global _settings
     with _settings_lock:
         if _settings is None:
-            version = subprocess.run(['codex', '--version'], text=True, capture_output=True,
+            version = subprocess.run([judge_executable(), '--version'], text=True, capture_output=True,
                                      check=True, timeout=CONFIG_TIMEOUT_SECONDS).stdout.strip().split()[-1]
             _settings = provider_config(read_config_layers(), version)
         return dict(_settings)
@@ -440,6 +448,7 @@ class _TransportSubprocess:
                  tracing=None, stop_on_service_failure=False, diagnostic_directory=None,
                  tool_event_check=None):
         self._original = original
+        self.executable = None
         self._receipt_directory = receipt_directory
         self._provenance = provenance
         self._feature_format_retry = feature_format_retry
@@ -474,7 +483,10 @@ class _TransportSubprocess:
                 raise CodexServiceBlocked(self._blocked)
 
     def run(self, command, **kwargs):
-        if not judge_command(command):
+        is_judge = judge_command(command)
+        if self.executable and (is_judge or command == ['codex', '--version']):
+            kwargs['executable'] = self.executable
+        if not is_judge:
             return self._original.run(command, **kwargs)
         self.raise_if_blocked()
         config = settings()
@@ -664,6 +676,9 @@ def install(module=None, *, expected_root=None, receipt_directory=None, provenan
         feature_format_retry=feature_format_retry, tracing=getattr(module, 'tracing', None),
         stop_on_service_failure=stop_on_service_failure, diagnostic_directory=diagnostic_directory,
         tool_event_check=getattr(getattr(module, 'runtime', None), '_event_has_tool_call', None))
+    executable = judge_executable()
+    if executable != 'codex':
+        module.subprocess.executable = executable
     _install_instruction_identity(module)
 
 

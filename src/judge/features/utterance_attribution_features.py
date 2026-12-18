@@ -167,8 +167,8 @@ def option_vectors(layout, features, blind, metadata):
                  for option, vector in zip(('option_A', 'option_B'), vectors))
 
 
-def channel_document(layout):
-    inherited = role.channel_document(layout)
+def channel_document(layout, *, provenance=True):
+    inherited = role.channel_document(layout, provenance=provenance)
     root = Path(__file__).parents[2]
     paths = ('judge/features/utterance_attribution_features.py',
              'judge/scoring/utterance_attribution_runtime.py')
@@ -177,4 +177,4 @@ def channel_document(layout):
         inherited_channel=inherited, observations=list(OBSERVATIONS),
         encoding='presence_per_option', prompt_template=prompt_template(),
         instruction_role='developer', independent_requests=list(('base', 'response_role', 'utterance_attribution')),
-        code={**inherited['code'], **{name: sha256_file(root / name) for name in paths}})
+        code={**inherited['code'], **{name: sha256_file(root / name) for name in paths}} if provenance else {})
