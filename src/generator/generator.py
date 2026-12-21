@@ -161,6 +161,7 @@ class ReplyGenerator:
                                             self_name=gen_cfg.get("self_name"),
                                             unread_identity=gen_cfg.get("unread_identity"),
                                             group_participation=gen_cfg.get("group_participation"),
+                                            group_draft_hints=gen_cfg.get("group_draft_hints"),
                                             context_bot_history=gen_cfg.get("context_bot_history"),
                                             context_quote=gen_cfg.get("context_quote"),
                                             user_confirmed_aliases=gen_cfg.get("user_confirmed_aliases"),
