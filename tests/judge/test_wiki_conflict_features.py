@@ -87,12 +87,12 @@ def test_unrecorded_fact_stays_unknown_without_fabricated_evidence(background_pa
 
 def event_claim_pair(background_pair):
     blind = controlled_blind(background_pair)
-    blind['option_A'] = ['你不是国庆去新疆的么']
+    blind['option_A'] = ['假期打算去甲地吗']
     blind['background']['facts'] = [dict(ref='event-1', kind='event',
-        description='计划国庆旅行', participants=[dict(entity_id='other-id', role='出行者')],
-        details=[dict(field='计划行程', value='十一期间新疆；另计划去昆明')])]
+        description='假期出行', participants=[dict(entity_id='other-id', role='出行者')],
+        details=[dict(field='计划行程', value='假日期间甲地；另计划去乙地')])]
     item = {**claim(blind), 'wiki_ref': 'event-1', 'wiki_field': '计划行程',
-            'wiki_span': '十一期间新疆', 'subject_id': 'other-id', 'state': 'compatible',
+            'wiki_span': '假日期间甲地', 'subject_id': 'other-id', 'state': 'compatible',
             'reason': '相同主体的相同行程计划一致'}
     return blind, {'option_A': {'claims': [item]}, 'option_B': {'claims': []}}
 
@@ -116,10 +116,10 @@ def test_event_details_do_not_relax_evidence_boundaries(background_pair, damage)
     elif damage == 'duplicate':
         fact['details'].append(copy.deepcopy(fact['details'][0]))
     elif damage == 'non_string':
-        fact['details'][0]['value'] = ['十一期间新疆']
+        fact['details'][0]['value'] = ['假日期间甲地']
     elif damage == 'joined':
-        fact['details'][0]['value'] = '十一期间'
-        fact['details'].append(dict(field='地点', value='新疆'))
+        fact['details'][0]['value'] = '假日期间'
+        fact['details'].append(dict(field='地点', value='甲地'))
     elif damage == 'foreign_subject':
         item['subject_id'] = 'self-id'
     elif damage == 'different_time':

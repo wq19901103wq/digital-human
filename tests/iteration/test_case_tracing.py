@@ -213,7 +213,7 @@ def test_custom_fixed_run_trace_api_denied(setup_case, live_server):
 
 
 def test_historical_data_boundary_warning_does_not_invent_actual_prompt(tmp_path):
-    _, run = _run(tmp_path, records=[{'case_id': 'x', 'context': [{'sender': '王芊', 'text': '自己的回复', 'is_self': True}]}])
+    _, run = _run(tmp_path, records=[{'case_id': 'x', 'context': [{'sender': '测试乙', 'text': '自己的回复', 'is_self': True}]}])
     page = report._cases_html(run)
     assert '本人 · 被模仿对象' in page and '数据边界异常' in page
     assert '历史未记录' in page and '不能当作本题实际输入' in page

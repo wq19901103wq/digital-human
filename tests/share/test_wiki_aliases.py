@@ -98,10 +98,10 @@ def test_context_names_separate_preferences_quotes_and_commands():
     assert list(self_names('我是产品专家（大家叫我小蓝或者小天）')) == [('小蓝', 'reported'), ('小天', 'reported')]
     assert list(self_names('我不喜欢别人叫我蓝老板')) == [('蓝老板', 'disliked')]
     for text in ['我朋友叫我早睡！', '叫我update', '到了叫我', '我妈叫我来监工',
-                 '大家都叫我买那个房子', '还好没叫我阿姨', '我们管家也老叫我姐',
-                 '叫我报计算机', '叫我们早晚各一次', '叫我开窗', '叫我不要有所期待',
-                 '叫我谢谢你哈哈哈', '叫我继续抱起来', '叫我提交凭证', '叫我干嘛',
-                 '叫我爱豆签总发，他最近天天赚大钱']:
+                 '大家都叫我买新笔', '还好没叫我阿姨', '同学亦曾叫我姐',
+                 '叫我报计算机', '叫我们早晚各一次', '叫我开窗', '叫我不要等了',
+                 '叫我谢谢你呢', '叫我继续看书', '叫我提交凭证', '叫我干嘛',
+                 '叫我爱豆签总发，跑题了']:
         assert not list(self_names(text))
     row = message('1', '绿', 'b', '好的[引用 蓝：可以叫我小蓝]', kind='quote')
     assert not list(self_names(authored_text(row)))
@@ -129,7 +129,7 @@ def test_vocative_candidates_exclude_ordinary_nouns_and_predicates():
     for text in ['小区，楼，街道都没有封', '老房子，现在不行了', '各种生活费，阿姨费',
                  '嗯，我一般是大仓位，小波动', '小组长，算不上啥领导',
                  '小学老师，现在想想啊，有些素质差的', '高中老师！好厉害',
-                 '搜噶，都是大哥', '等我去外企生了二胎，就去当老师',
+                 '搜噶，都是大哥', '等我毕业后，去当老师',
                  '不是蓝总，只有一个', '说大老板，不是直接的老板']:
         assert vocative_name(text) is None
     assert vocative_name('收到，谢谢蓝哥') == '蓝哥'

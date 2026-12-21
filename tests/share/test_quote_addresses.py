@@ -107,12 +107,12 @@ def test_repeated_quotes_deduplicate_after_admission(library_case):
 
 def test_participant_names_are_current_other_accounts_not_the_quoter(library_case):
     f = library_case
-    add_quote(f, 'peer', '瓜瓜妈')
+    add_quote(f, 'peer', '示例同事')
     obj = open_quotes(f)
     result = obj.identity_addresses(f.case, include_participants=True)
     assert result['self']['records'] == []
     assert [(r['name_in_chat'], r['term'], r['role']) for r in result['participants']['records']] == [
-        ('小李', '瓜瓜妈', '其他人')]
+        ('小李', '示例同事', '其他人')]
     assert obj.identity_addresses(f.case)['participants']['records'] == []
     # The current context contains only the quoting participant, not the owner.
     case = dict(f.case, source_span=dict(f.case['source_span'], start=2, reply_start=3))
@@ -121,7 +121,7 @@ def test_participant_names_are_current_other_accounts_not_the_quoter(library_cas
 
 def test_participant_historical_names_keep_exclusion_and_ambiguous_names(library_case):
     f = library_case
-    original, _ = add_quote(f, 'peer', '瓜瓜妈')
+    original, _ = add_quote(f, 'peer', '示例同事')
     excluded = dict(f.case, history_excluded_chat_ids=[f.case['source_span']['chat_id']])
     assert open_quotes(f).identity_addresses(excluded, include_participants=True)['participants']['records'] == []
     f.sources.chats[f.case['source_span']['chat_id']].append(original._replace(

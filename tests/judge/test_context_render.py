@@ -20,16 +20,16 @@ def case():
     return {"case_id": "case-roster-1", "chat_type": "group", "chat_name": "测试群",
             "source_chat_id": "chat-test",
             "context": [
-                {"sender": "严辰", "text": "而我买了冰箱他就猜我喜欢冰箱", "is_self": False,
+                {"sender": "测试甲", "text": "我买的是蓝笔", "is_self": False,
                  "timestamp": 1633065600},
-                {"sender": "王芊", "text": "要让机器理解油烟机和冰箱的关系是件很难的事",
+                {"sender": "测试乙", "text": "两种笔用处不同",
                  "is_self": True, "timestamp": 1633065660},
-                {"sender": "严辰", "text": "[引用 王芊：因为目标不一样] 也不知道推送个油烟机",
+                {"sender": "测试甲", "text": "[引用 测试乙：各有用途] 那换支红笔",
                  "is_self": False, "timestamp": 1633065720},
-                {"sender": "瓜瓜妈", "text": "长残排名榜我应该能进前三", "is_self": False,
+                {"sender": "测试丙", "text": "我选蓝色", "is_self": False,
                  "timestamp": 1633065780},
             ],
-            "human_reply": ["听得了 你吐槽跟我有啥关系"]}
+            "human_reply": ["好呀，试试"]}
 
 
 RENDER_CFG = {"context_render": corrected.CONTEXT_RENDER_SPEAKER_ROSTER}
@@ -39,7 +39,7 @@ def test_legacy_render_unchanged_by_default(case):
     blind, metadata = corrected.blind_case(case, ["甲"], ["乙"])
     assert len(blind["context_original"]) == 2  # 无名册片段
     assert '我（2021-10-01 13:21）' in blind["context_original"][0]
-    assert '严辰（2021-10-01 13:20）' in blind["context_original"][0]
+    assert '测试甲（2021-10-01 13:20）' in blind["context_original"][0]
     explicit, metadata2 = corrected.blind_case(case, ["甲"], ["乙"],
                                                {"context_render": corrected.CONTEXT_RENDER_LEGACY})
     assert explicit == blind
@@ -50,19 +50,19 @@ def test_roster_assigns_p1_to_self_regardless_of_order(case):
     blind, _ = corrected.blind_case(case, ["甲"], ["乙"], RENDER_CFG)
     roster = blind["context_original"][0]
     assert roster.startswith("<speaker_roster>")
-    assert "P1=本人（王芊）" in roster
-    assert "P2=严辰" in roster and "P3=瓜瓜妈" in roster
+    assert "P1=本人（测试乙）" in roster
+    assert "P2=测试甲" in roster and "P3=测试丙" in roster
     # 本人不是首条消息，但编号仍是 P1；他人按出现顺序编号
     history = blind["context_original"][1]
-    assert 'P2 严辰（2021-10-01 13:20）' in history
-    assert 'P1 王芊（2021-10-01 13:21）' in history
+    assert 'P2 测试甲（2021-10-01 13:20）' in history
+    assert 'P1 测试乙（2021-10-01 13:21）' in history
     to_reply = blind["context_original"][2]
-    assert 'P2 严辰（2021-10-01 13:22）' in to_reply
-    assert 'P3 瓜瓜妈（2021-10-01 13:23）' in to_reply
+    assert 'P2 测试甲（2021-10-01 13:22）' in to_reply
+    assert 'P3 测试丙（2021-10-01 13:23）' in to_reply
     assert roster == (
         '<speaker_roster>\n'
         '发言人名册（编号由导出记录固定；message 的 role="self" 均为 P1=本人，与出现顺序无关）：\n'
-        'P1=本人（王芊）；P2=严辰；P3=瓜瓜妈\n'
+        'P1=本人（测试乙）；P2=测试甲；P3=测试丙\n'
         '事实：选项 A 与选项 B 都是由本人（P1）发送的候选回复，不是替最后发言的其他人续写。\n'
         '每条 message 行首编号即发言人；行首“[引用 Pk（名字）：…”的引用发言人同样由记录解析。\n'
         '</speaker_roster>')
@@ -77,7 +77,7 @@ def test_quote_lead_resolved_only_for_roster_names(case):
     blind, _ = corrected.blind_case(case, ["甲"], ["乙"], RENDER_CFG)
     to_reply = blind["context_original"][2]
     # 引用本人名字 → P1；名册外名字保持原样
-    assert "[引用 P1（王芊）：因为目标不一样]" in to_reply
+    assert "[引用 P1（测试乙）：各有用途]" in to_reply
     case2 = dict(case)
     case2["context"] = [dict(case["context"][0], text="[引用 陌生人：某句话] 对啊")]
     blind2, _ = corrected.blind_case(case2, ["甲"], ["乙"], RENDER_CFG)
@@ -91,10 +91,10 @@ def test_quote_lead_resolved_only_for_roster_names(case):
 def test_roster_fragments_parse_with_frozen_metadata(case):
     blind, metadata = corrected.blind_case(case, ["甲"], ["乙"], RENDER_CFG)
     # 名册片段必须是合法 XML 且不进入冻结时间线（无 message 元素）
-    assert runtime.speaker_timeline(blind["context_original"]) == ("P2 严辰", "__self__", "P2 严辰", "P3 瓜瓜妈")
-    assert runtime.message_text_timeline(blind["context_original"])[-1].startswith("P3 瓜瓜妈")
+    assert runtime.speaker_timeline(blind["context_original"]) == ("P2 测试甲", "__self__", "P2 测试甲", "P3 测试丙")
+    assert runtime.message_text_timeline(blind["context_original"])[-1].startswith("P3 测试丙")
     assert metadata["latest_message_has_question_mark"] is False
-    assert metadata["recent_speakers"] == ("P3 瓜瓜妈", "P2 严辰", "__self__", "P2 严辰")
+    assert metadata["recent_speakers"] == ("P3 测试丙", "P2 测试甲", "__self__", "P2 测试甲")
 
 
 def test_roster_render_is_deterministic(case):
@@ -153,8 +153,8 @@ def test_judge_threads_config_to_blind_render(case, tmp_path, monkeypatch):
     assert len(client.prompts) == 2  # 初判 + 特征各一次
     for prompt in client.prompts:
         assert "<speaker_roster>" in prompt
-        assert "P1=本人（王芊）" in prompt
-        assert "P2=严辰" in prompt
+        assert "P1=本人（测试乙）" in prompt
+        assert "P2=测试甲" in prompt
 
 
 def test_judge_without_render_config_keeps_legacy_blind(case, tmp_path, monkeypatch):

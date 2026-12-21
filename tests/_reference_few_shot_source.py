@@ -1,6 +1,6 @@
 """入库夹具：认证归档旧 src/generator/few_shot.py 的源码固化副本（parity 参照）。
 
-来源归档：instances/qianwang/runtimes/a5118947…（9月29日冻结 runtime，归档自带旧实现）。
+来源归档：instances/<instance>/runtimes/a5118947…（9月29日冻结 runtime，归档自带旧实现）。
 ARCHIVED_FEW_SHOT_SHA256 与归档 manifest 钉死值一致；本文件内容一个字节都不能改
 （parity 测试以旧实现为行为参照，等价于冻结文件）。
 

@@ -202,7 +202,7 @@ def test_legacy_policy_preserves_frozen_identity_prompt(setup):
 def test_v5_sends_current_participant_names_with_distinct_cache(library_case, monkeypatch):
     from tests.share.test_quote_addresses import add_quote
     f = library_case
-    add_quote(f, 'peer', '瓜瓜妈')
+    add_quote(f, 'peer', '示例同事')
     monkeypatch.setattr(freeze_library, 'require_library', admit_fixture)
     cfg = config()
     cfg['background']['policy'] = wiki_tools.SELF_ADDRESSES_POLICY
@@ -212,7 +212,7 @@ def test_v5_sends_current_participant_names_with_distinct_cache(library_case, mo
     new = wiki_tools.Background(cfg, dict(dir=f.path.parent.parent), f.sources)
     assert old.message(f.case, None)['content'] == wiki_tools._TOOLS
     prompt = new.message(f.case, None)
-    assert '瓜瓜妈' in prompt['content'] and '小李' in prompt['content']
+    assert '示例同事' in prompt['content'] and '小李' in prompt['content']
     assert all(secret not in prompt['content'] for secret in ('original', '"message_id"', 'SECRET_ANSWER'))
     assert new.cache_binding(f.case) != old.cache_binding(f.case)
     client = Client(FINAL)
@@ -243,7 +243,7 @@ def test_v3_changes_actual_tool_result_only_with_separate_final_cache(library_ca
 def test_v6_sends_brief_profiles_preserving_v5_names_and_search(library_case, monkeypatch):
     from tests.share.test_quote_addresses import add_quote
     f = library_case
-    add_quote(f, 'peer', '瓜瓜妈')
+    add_quote(f, 'peer', '示例同事')
     monkeypatch.setattr(freeze_library, 'require_library', admit_fixture)
     cfg = config()
     cfg['background']['policy'] = wiki_tools.QUOTE_ADDRESSES_POLICY
@@ -254,7 +254,7 @@ def test_v6_sends_brief_profiles_preserving_v5_names_and_search(library_case, mo
     prompt = new.message(f.case, None)
     prefix, suffix = prompt['content'].split(wiki_tools._PARTICIPANT_PROFILES)
     assert prefix + wiki_tools._TOOLS == old.message(f.case, None)['content']
-    assert '瓜瓜妈' in prefix and '工程师' in suffix and 'negated' in suffix
+    assert '示例同事' in prefix and '工程师' in suffix and 'negated' in suffix
     assert all(secret not in suffix for secret in ('"message_id"', 'SECRET_ANSWER'))
     assert old.cache_binding(f.case) != new.cache_binding(f.case)
     client = Client(FINAL)
@@ -313,7 +313,7 @@ def test_v9_sends_self_facts_without_changing_v5_names_or_tools(library_case, mo
     from tests.share.test_quote_addresses import add_quote
     f = library_case
     add_self_fact(f)
-    add_quote(f, 'peer', '瓜瓜妈')
+    add_quote(f, 'peer', '示例同事')
     open_library(f)
     monkeypatch.setattr(freeze_library, 'require_library', admit_fixture)
     cfg = config()
@@ -325,7 +325,7 @@ def test_v9_sends_self_facts_without_changing_v5_names_or_tools(library_case, mo
     prompt = new.message(f.case, None)
     prefix, suffix = prompt['content'].split(wiki_tools._SELF_PROFILE)
     assert prefix + wiki_tools._TOOLS == old.message(f.case, None)['content']
-    assert '瓜瓜妈' in prefix and '设计师' in suffix and 'negated' in suffix
+    assert '示例同事' in prefix and '设计师' in suffix and 'negated' in suffix
     assert all(secret not in suffix for secret in ('工程师', '"message_id"', 'SECRET_ANSWER'))
     assert new.cache_binding(f.case) != old.cache_binding(f.case)
     client = Client(FINAL)
@@ -342,7 +342,7 @@ def test_v10_adds_only_curated_facts_and_old_policy_does_not_read_sidecar(librar
     from tests.share.test_quote_addresses import add_quote
     f = library_case
     add_self_fact(f)
-    add_quote(f, 'peer', '瓜瓜妈')
+    add_quote(f, 'peer', '示例同事')
     open_library(f)
     monkeypatch.setattr(freeze_library, 'require_library', admit_fixture)
     f.path.with_name('self_profile.json').write_text('invalid sidecar ignored by v5')
@@ -356,7 +356,7 @@ def test_v10_adds_only_curated_facts_and_old_policy_does_not_read_sidecar(librar
     prompt = new.message(f.case, None)
     prefix, suffix = prompt['content'].split(wiki_tools._SELF_PROFILE)
     assert prefix + wiki_tools._TOOLS == old.message(f.case, None)['content']
-    assert '瓜瓜妈' in prefix and '本科' in suffix and 'stable' in suffix
+    assert '示例同事' in prefix and '本科' in suffix and 'stable' in suffix
     assert all(text not in suffix for text in ('设计师', '工程师', '"message_id"', 'SECRET_ANSWER'))
     assert new.cache_binding(f.case) != old.cache_binding(f.case)
     client = Client(FINAL)

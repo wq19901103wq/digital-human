@@ -3,7 +3,7 @@
 模块化重构（2026-10-03）删除活树 src/generator/few_shot.py 后，parity/适配器
 测试的旧行为参照统一由本模块提供。来源与字节身份：
 
-- 首选来源：instances/qianwang/runtimes/a5118947…（9月29 日冻结 runtime 归档，
+- 首选来源：instances/<instance>/runtimes/a5118947…（9月29 日冻结 runtime 归档，
   旧代进程经 sys.path 快照优先解析到它）。归档存在时按其路径加载并强校验字节。
 - 兜底来源：tests/_reference_cache/few_shot.py（入库物化副本，归档 few_shot.py
   的源码固化文件，sha256 同一 pin；缺失时由 tests/_reference_few_shot_source.py
@@ -19,6 +19,7 @@
 from __future__ import annotations
 
 import hashlib
+import os
 import importlib.util
 from pathlib import Path
 import sys
@@ -30,7 +31,7 @@ ARCHIVED_FEW_SHOT_SHA256 = ('fef16b699e3be2c9ce56aa1c3de8a05a2d0b852a32457abda8e
 
 def archive_root(root: Path | None = None) -> Path:
     root = Path(root) if root is not None else Path(__file__).resolve().parents[1]
-    return root / 'instances' / 'qianwang' / 'runtimes' / ARCHIVE_SHA256
+    return root / 'instances' / os.environ.get('DH_INSTANCE', 'example-agent') / 'runtimes' / ARCHIVE_SHA256
 
 
 def archived_few_shot_path(root: Path | None = None) -> Path:

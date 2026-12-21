@@ -12,8 +12,6 @@ from typing import Any
 
 from src.infrastructure.config import ConfigError
 from src.infrastructure.config import resolve
-from .feature_stack import RETAINED
-from .personal_hints import correction
 from .reply_source import instruction as source_instruction, prefix as source_prefix
 from .bot_history import POLICY as BOT_HISTORY_POLICY, project as project_bot_history
 from .identity import NamedIdentity, POLICY as NAMED_IDENTITY_POLICY, QUOTE_POLICY, _QUOTE, _RPA_QUOTE
@@ -25,7 +23,6 @@ _SCENARIO_BY_CHAT_TYPE = {
     "group": "group_chat.md",
     "private": "friend.md",
 }
-GROUP_DRAFT_HINTS = "condition-addressee-correction-v1"
 CONTEXT_IDENTITY_POLICY = "explicit-self-v1"
 UNREAD_IDENTITY_POLICY = "group-speaker-v1"
 _FEEDBACK_CUE = re.compile(
@@ -34,11 +31,47 @@ _FEEDBACK_CUE = re.compile(
 )
 
 
+def _draft_hints(policy):
+    """Compile an optional, version-bound instance policy. No instance text in source."""
+    if policy is None:
+        return None
+    try:
+        if not isinstance(policy, dict) or set(policy) != {"prefix", "repeat", "rules", "fallback"}:
+            raise ValueError
+        if not isinstance(policy["prefix"], list) or not isinstance(policy["rules"], list):
+            raise ValueError
+        prefix = tuple(policy["prefix"])
+        repeat, fallback = policy["repeat"], policy["fallback"]
+        rules = []
+        for rule in policy["rules"]:
+            last = rule["last"]
+            if type(last) is not int or not 1 <= last <= 5 or not isinstance(rule["pattern"], str):
+                raise ValueError
+            rules.append((last, re.compile(rule["pattern"]), rule["hint"]))
+        for hint in (*prefix, repeat, fallback, *(r[2] for r in rules)):
+            if not isinstance(hint, str) or not hint.strip() or "<" in hint or ">" in hint:
+                raise ValueError
+    except (KeyError, TypeError, ValueError, re.error):
+        raise ConfigError("invalid group_draft_hints") from None
+
+    def render(context):
+        others = [str(m.get("text", "")) for m in context[-5:] if m.get("is_self") is False]
+        repeated = [t for t in others if t and not t.startswith("[")]
+        if len(repeated) != len(set(repeated)):
+            selected = repeat
+        else:
+            selected = next((hint for last, pattern, hint in rules
+                             if others and pattern.search(" ".join(others[-last:]))), fallback)
+        return "".join(f"\n<skill>{hint}</skill>" for hint in (*prefix, selected))
+
+    return render
+
+
 class PersonaPromptBuilder:
     def __init__(self, settings: dict[str, Any], prompt_root: Path, *,
                  context_identity: str | None = None, self_name: str | None = None,
                  unread_identity: str | None = None, group_participation: str | None = None,
-                 group_draft_hints: str | None = None,
+                 group_draft_hints: dict | None = None,
                  context_bot_history: str | None = None, context_quote: str | None = None,
                  user_confirmed_aliases: list[dict[str, str]] | None = None,
                  verified_wiki_corrections: list[dict[str, Any]] | None = None):
@@ -78,9 +111,7 @@ class PersonaPromptBuilder:
                 or type(row['known_at']) not in (int, float) or not math.isfinite(row['known_at'])
                 for row in self._wiki_corrections):
             raise ConfigError('verified_wiki_corrections requires scope, topic, evidence time and source')
-        if group_draft_hints not in (None, GROUP_DRAFT_HINTS):
-            raise ConfigError(f"未知的 group_draft_hints 策略: {group_draft_hints!r}")
-        self._group_draft_hints = group_draft_hints
+        self._group_draft_hints = _draft_hints(group_draft_hints)
         self._group_participation = group_instruction(group_participation)
         self._group_policy = group_participation
         self._group_system = group_participation in (GROUP_SYSTEM_POLICY, GROUP_CURRENT_LAST_POLICY,
@@ -257,10 +288,7 @@ class PersonaPromptBuilder:
         if self._group_draft_hints and case.get("chat_type") == "group":
             if source_context is not None:
                 raise ConfigError("group_draft_hints cannot read unprojected context")
-            turns = [("我" if m.get("is_self") else "其他人", str(m.get("text", "")))
-                     for m in context[-5:]]
-            hints = (*RETAINED, correction(turns)[1])
-            force_rule = "".join(f"\n<skill>{hint}</skill>" for hint in hints) + force_rule
+            force_rule = self._group_draft_hints(context) + force_rule
         conversation = (
             f"<history>\n{history}\n</history>\n"
             f"<unread>\n{unread}\n</unread>\n"
