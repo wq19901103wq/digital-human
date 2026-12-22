@@ -115,3 +115,48 @@ def test_default_is_a_noop(tmp_path, requests):
         assert control.request is original_request
         assert control.check is original_check
     assert not (tmp_path / 'worker_budgets').exists()
+
+
+def test_request_spacing_includes_retries_and_keeps_inflight_work_parallel(tmp_path, requests, monkeypatch):
+    clock = [0.0]
+    monkeypatch.setattr(worker_budget.time, 'monotonic', lambda: clock[0])
+    monkeypatch.setattr(worker_budget.time, 'sleep', lambda delay: clock.__setitem__(0, clock[0] + delay))
+    together = Barrier(2, timeout=5)
+
+    def call(fn):
+        with fn():
+            together.wait()
+
+    with worker_budget.limited(tmp_path, min_interval=13):
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            list(pool.map(call, [llm.request, control.request]))
+        assert clock[0] == 13
+        with pytest.raises(RuntimeError):
+            with llm.request():
+                raise RuntimeError('format')
+        with control.request():
+            assert clock[0] == 39
+    assert len(requests) == 4
+    assert saved_budget(tmp_path)['min_interval_seconds'] == 13
+
+
+def test_deadline_during_admission_wait_does_not_send(tmp_path, requests, monkeypatch):
+    clock = [0.0]
+    monkeypatch.setattr(worker_budget.time, 'monotonic', lambda: clock[0])
+    monkeypatch.setattr(worker_budget.time, 'sleep', lambda delay: clock.__setitem__(0, clock[0] + delay))
+    with worker_budget.limited(tmp_path, seconds=2, min_interval=13):
+        with control.request():
+            pass
+        with pytest.raises(control.StopRequested, match='worker_wall_clock_exhausted'):
+            with llm.request():
+                pytest.fail('request after deadline')
+    assert len(requests) == 1
+    assert saved_budget(tmp_path)['admitted_requests'] == 1
+
+
+@pytest.mark.parametrize('value', [0, -1, True, float('nan'), float('inf')])
+def test_invalid_spacing_fails_before_admission(tmp_path, requests, value):
+    with pytest.raises(ValueError):
+        with worker_budget.limited(tmp_path, min_interval=value):
+            pytest.fail('invalid spacing accepted')
+    assert not requests

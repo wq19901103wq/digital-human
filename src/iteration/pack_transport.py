@@ -2297,6 +2297,9 @@ def main():
     parser.add_argument('--workers', type=int, required=True)
     parser.add_argument('--max-model-requests', type=int,
                         help='Worker-local real-attempt allowance, including retries; cache hits are free')
+    parser.add_argument('--min-request-interval-seconds', type=time_slice_value,
+                        default=os.environ.get('DH_WORKER_MIN_REQUEST_INTERVAL_SECONDS'),
+                        help='Minimum spacing between real request starts within this worker process')
     parser.add_argument('--wall-clock-seconds', type=float,
                         help='Worker-local deadline including preparation; admitted requests drain safely')
     parser.add_argument('--timeout-seconds', type=timeout_value, default=0,
@@ -2367,7 +2370,7 @@ def main():
         from src.iteration import control
         try:
             with budget.limited(directory, max_requests=args.max_model_requests,
-                                seconds=args.wall_clock_seconds):
+                                seconds=args.wall_clock_seconds, min_interval=args.min_request_interval_seconds):
                 verified = runtime.verify(directory / 'runtime.json')
                 if verified.resolve() != snapshot:
                     raise RuntimeError('timeout worker must use the recorded frozen runtime')

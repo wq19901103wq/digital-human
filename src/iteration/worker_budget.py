@@ -1,7 +1,7 @@
 """Worker-local allowances for real requests, independent of shared quotas."""
 from __future__ import annotations
 
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 import math
 from threading import Lock, local
 import time
@@ -9,7 +9,7 @@ import uuid
 
 
 @contextmanager
-def limited(directory, *, max_requests=None, seconds=None):
+def limited(directory, *, max_requests=None, seconds=None, min_interval=None):
     from src import llm
     from src.infrastructure.storage import write_json
     from src.iteration import control
@@ -19,7 +19,10 @@ def limited(directory, *, max_requests=None, seconds=None):
     if seconds is not None and (not isinstance(seconds, (int, float)) or isinstance(seconds, bool)
                                 or not math.isfinite(seconds) or seconds <= 0):
         raise ValueError('worker wall-clock allowance must be positive and finite')
-    if max_requests is None and seconds is None:
+    if min_interval is not None and (not isinstance(min_interval, (int, float)) or isinstance(min_interval, bool)
+                                     or not math.isfinite(min_interval) or min_interval <= 0):
+        raise ValueError('minimum request interval must be positive and finite')
+    if max_requests is None and seconds is None and min_interval is None:
         yield
         return
     original_request, original_check = control.request, control.check
@@ -55,9 +58,28 @@ def limited(directory, *, max_requests=None, seconds=None):
         finally:
             worker.request_active = False
 
+    pace_lock = Lock()
+    next_start = started
+
+    @contextmanager
+    def paced_request():
+        nonlocal next_start
+        # Serialize admission only. Network calls and local scoring may overlap.
+        with ExitStack() as active:
+            with pace_lock:
+                while (remaining := next_start - time.monotonic()) > 0:
+                    check()
+                    time.sleep(min(remaining, 0.5))
+                check()
+                active.enter_context(request())
+                next_start = time.monotonic() + min_interval
+            yield
+
+    if min_interval is not None:
+        report['min_interval_seconds'] = min_interval
     try:
         write_json(path, report)
-        control.request = llm.request = request
+        control.request = llm.request = paced_request if min_interval is not None else request
         control.check = check
         yield
         report['status'] = 'completed'
