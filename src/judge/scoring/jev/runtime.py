@@ -4,6 +4,7 @@ from threading import RLock
 
 from src.data.history.sources import digest
 from src.infrastructure import cache
+from src.infrastructure.config import ConfigError
 from src.infrastructure.predictions import ScoreCache
 from src.infrastructure.storage import read_json
 from src.judge import codex_transport
@@ -34,6 +35,13 @@ class SharedJudge(LRJudge):
         # Preserve old cache namespaces without reading or comparing source files.
         protocol = config.get('score_protocol', config.get('implementation', SCORE_PROTOCOL))
         identity = [profile['model_sha256'], assets, protocol]
+        self.extractor = channel
+        if 'extraction_protocol' in config:
+            from . import combined
+            if config['extraction_protocol'] != combined.PROTOCOL:
+                raise ConfigError('未知 JEV 特征请求协议')
+            self.extractor = combined
+            identity.append(combined.PROTOCOL)
         self.cache = ScoreCache(self.instance / '.cache' / 'judge-scores', identity)
         local = dict(profile=profile, cache=self.cache, layout=directory / 'base_layout.json',
                      layout_sha256=assets['base_layout.json'])
@@ -43,7 +51,7 @@ class SharedJudge(LRJudge):
         self.last_verdict = {}
 
     def extract_features(self, blind):
-        return channel.extract(self.feature_client, blind, self._check_sources)
+        return self.extractor.extract(self.feature_client, blind, self._check_sources)
 
     def probability_a(self, features, blind, metadata):
         inputs = self.scorer.inputs_for(self.case, blind, features, metadata)

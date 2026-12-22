@@ -62,6 +62,12 @@ def test_shared_judge_process_compatibility(tmp_path, monkeypatch, legacy):
     assert judge.channel == frozen
     different = runtime.SharedJudge(dict(config=dict(cfg, score_protocol='another'), dir=tmp_path))
     assert different.cache.directory != judge.cache.directory
+    from src.judge.scoring.jev import combined
+    joint = runtime.SharedJudge(dict(config=dict(cfg, extraction_protocol=combined.PROTOCOL), dir=tmp_path))
+    assert joint.extractor is combined and judge.extractor is channel
+    assert joint.cache.directory != judge.cache.directory
+    with pytest.raises(ConfigError, match='未知 JEV'):
+        runtime.SharedJudge(dict(config=dict(cfg, extraction_protocol='bad'), dir=tmp_path))
     frozen['inherited_channel']['prompt_template'] += ' changed'
     write_json(tmp_path / 'feature_channel.json', frozen)
     with pytest.raises(ConfigError, match='冻结通道'):
