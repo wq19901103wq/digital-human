@@ -160,3 +160,36 @@ def test_invalid_spacing_fails_before_admission(tmp_path, requests, value):
         with worker_budget.limited(tmp_path, min_interval=value):
             pytest.fail('invalid spacing accepted')
     assert not requests
+
+
+def test_independent_llm_spacing_keeps_one_total_budget(tmp_path, requests, monkeypatch):
+    clock = [0.0]
+    monkeypatch.setattr(worker_budget.time, 'monotonic', lambda: clock[0])
+    monkeypatch.setattr(worker_budget.time, 'sleep', lambda delay: clock.__setitem__(0, clock[0] + delay))
+    original = (control.request, llm.request)
+    with worker_budget.limited(tmp_path, max_requests=4, min_interval=10, llm_min_interval=2):
+        with control.request():
+            assert clock[0] == 0
+        with pytest.raises(RuntimeError):
+            with llm.request():
+                assert clock[0] == 0
+                raise RuntimeError('retry')
+        with llm.request():
+            assert clock[0] == 2
+        with control.request():
+            assert clock[0] == 10
+        with pytest.raises(control.StopRequested, match='worker_request_budget_exhausted'):
+            with llm.request():
+                pytest.fail('both transports must charge the same budget')
+    assert (control.request, llm.request) == original
+    report = saved_budget(tmp_path)
+    assert report['admitted_requests'] == len(requests) == 4
+    assert report['llm_min_interval_seconds'] == 2 and report['min_interval_seconds'] == 10
+
+
+@pytest.mark.parametrize('value', [0, -1, True, float('nan'), float('inf')])
+def test_invalid_llm_interval_fails_before_admission(tmp_path, requests, value):
+    with pytest.raises(ValueError):
+        with worker_budget.limited(tmp_path, llm_min_interval=value):
+            pytest.fail('invalid interval accepted')
+    assert not requests

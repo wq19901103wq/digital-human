@@ -49,9 +49,16 @@ python scripts/iterate_branches.py --instance example-agent run \
 分支名最长 80 字符，只能包含字母、数字、下划线和连字符，首字符为字母或数字。
 
 `--max-experiments` 限制本实例同时执行的实验/生成包任务总数，也计入旧入口的在途任务。
-`--workers` 是每个任务内部的题目并发数，也适用于生成器 A/B；同一道题的基线、候选及评分仍按顺序执行，
+`--workers` 控制每个任务同时处理的题数。当前生成器 A/B 先依次生成同题的基线稿和候选稿。
+单次判定协议下，两份稿可并行评分。实际在途请求数还取决于缓存、服务耗时与请求间隔。
 不同生成器分支也可以同时运行。入口默认值由 [`scripts/iterate_branches.py`](../scripts/iterate_branches.py) 定义。
 `run --once --wait` 推进一次并等待本次启动的子进程。未限定分支的 `run` 持续调度本实例的可运行任务。
+
+独立 worker 默认按 `DH_WORKER_MIN_REQUEST_INTERVAL_SECONDS` 对所有实际请求统一限速，未设置时不额外等待。
+当 ChatClient 和 Codex CLI 使用独立服务配额时，可另设 `DH_WORKER_LLM_MIN_REQUEST_INTERVAL_SECONDS`，
+让 ChatClient 单独按该间隔发起请求，Codex CLI 继续使用原间隔。两个值均为正数，单位为秒。
+两路共享请求总预算、实例并发上限和截止时间，重试计入预算，缓存命中不占用间隔。
+只在目标调度进程的环境中设置，下一次启动的 worker 生效。撤销第二个变量即可回到统一限速。
 
 ## 采用与重测
 

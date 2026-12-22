@@ -1715,3 +1715,18 @@ def test_bulk_index_build_restores_archive_hook_on_error():
     with pytest.raises(ValueError, match='source changed'), index_builds(module):
         module._build_examples(None, None)
     assert module._build_examples is fail
+
+
+def test_worker_forwards_independent_request_intervals(env, tmp_path, monkeypatch):
+    snapshot = write_manifest(tmp_path / 'snap', MODERN_MANIFEST)
+    argv = main_argv(snapshot, env.root.name)
+    directory = prepare_main(monkeypatch, env, tmp_path, snapshot, argv)
+    monkeypatch.setenv('DH_WORKER_MIN_REQUEST_INTERVAL_SECONDS', '12.5')
+    monkeypatch.setenv('DH_WORKER_LLM_MIN_REQUEST_INTERVAL_SECONDS', '3')
+    from src.iteration import worker_budget
+    monkeypatch.setattr(pack_transport, 'load_external_module', lambda name, path: worker_budget)
+    monkeypatch.setattr(pack_transport, 'dispatch_worker', lambda *args: None)
+    pack_transport.main()
+    budget = json.loads(next((directory / 'worker_budgets').glob('*.json')).read_text())
+    assert budget['min_interval_seconds'] == 12.5
+    assert budget['llm_min_interval_seconds'] == 3
