@@ -62,6 +62,7 @@ def main():
     submit.add_argument("--saved-draw-manifest", help="复用已核验的开发观察；缺失轮次不请求模型")
     submit.add_argument("--revalidate", action="store_true",
                         help="重跑固定验收：仅限已通过开发晋级且候选未变（执行器演进后以当前代码验收）")
+    submit.add_argument('--reuse-development', help='生成器开发阶段沿用指定旧 Judge 实验的全部成功配对，缺题由当前 Judge 评分')
     submit.add_argument("--from-branch", help="继承同条件下已通过的分支开发版作为对照和改动起点")
     run = sub.add_parser("run", help="调度分支已启用的阶段")
     run.add_argument("--max-experiments", type=int, default=2)
@@ -176,7 +177,7 @@ def main():
         result = branches.submit(args.name, args.kind, args.change, overrides=overrides,
                                  candidate_ref=args.candidate, development_pack=args.development_pack,
                                  validation_pack=args.validation_pack,
-                                 saved_draw_manifest=args.saved_draw_manifest,
+                                 saved_draw_manifest=args.saved_draw_manifest, reuse_development=args.reuse_development,
                                  prompt_recipe=args.prompt_recipe, from_branch=args.from_branch,
                                  revalidate=args.revalidate, stage=args.stage,
                                  smoke=bool(args.smoke), auto_adopt=bool(args.auto_adopt))

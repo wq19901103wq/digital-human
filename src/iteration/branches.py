@@ -153,7 +153,7 @@ def submit(name: str, kind: str, change: str, *, overrides: dict | None = None,
            candidate_ref: str | None = None, development_pack: str | None = None,
            validation_pack: str | None = None, saved_draw_manifest: str | None = None,
            prompt_recipe: str | None = None, from_branch: str | None = None,
-           revalidate: bool = False, stage: str | None = None,
+           revalidate: bool = False, stage: str | None = None, reuse_development: str | None = None,
            smoke: bool = False, auto_adopt: bool = False) -> dict:
     """创建/更新一个方向。每次提交冻结新的提案；已有在途实验保留。
 
@@ -227,6 +227,12 @@ def submit(name: str, kind: str, change: str, *, overrides: dict | None = None,
                 "development_ref": development_ref,
                 "packs": packs, "protocol": experiment._protocol_snapshot(load_settings()),
                 "created": time.strftime("%Y-%m-%d %H:%M:%S")}
+    if reuse_development is not None:
+        from . import development_reuse
+        if (kind != 'gen' or smoke or revalidate or from_branch or development_ref != origin
+                or proposal['protocol']['flip_extra_rounds'] != 0):
+            raise ConfigError('Pair reuse requires a direct single-draw generator development trial')
+        proposal['development_reuse'] = development_reuse.source(reuse_development, name, current, candidate_ref)
     if revalidate:
         proposal['revalidate'] = True
     if replay_binding is not None:
@@ -289,6 +295,8 @@ def _new_round(state: dict, proposal: dict, current: dict) -> dict:
               "change": proposal["change"], "packs": {},
               "created": time.strftime("%Y-%m-%d %H:%M:%S")}
     try:
+        if current == proposal['basis'] and 'development_reuse' in proposal:
+            record['development_reuse'] = proposal['development_reuse']
         if proposal.get('saved_draw_replay'):
             if current != proposal['basis']:
                 raise ConfigError('Saved development draws require a new proposal after production changes')
@@ -415,10 +423,15 @@ def _ensure_trial(record: dict, dataset: str) -> Path:
                 raise ConfigError('静态学习来源尚未核验，禁止进入固定验收')
         if entry:
             spec['fixed_entry'] = entry
+    if dataset == 'development' and 'development_reuse' in record:
+        spec['development_reuse'] = record['development_reuse']
     spec['evaluation_materials'] = gates.materials(spec)
     gates.bind_learning(spec)
     spec["fingerprint"] = experiment._fingerprint(spec, diff)
     experiment.write_spec(path, spec)
+    if 'development_reuse' in spec:
+        from . import development_reuse
+        development_reuse.seed(path)
     return path
 
 

@@ -160,6 +160,8 @@ def iter_side_measurements(exp_dir: Path) -> Iterable[dict]:
         row = json.loads(line)
         if row.get('status') != 'ok':
             continue
+        if 'development_source' in row:
+            continue  # A prior judgment must never enter the current Judge's cache.
         if not row.get('case_id'):
             continue  # 空 case_id 无法锚定独立轮次，跳过（评审 P2-6）
         fv = row.get('flip_verified')
@@ -561,6 +563,10 @@ def apply_replay(exp_dir: Path) -> dict:
 
 def apply_replay_safely(exp_dir: Path) -> dict:
     """runner 入口调用：重放失败不得阻断实验执行（退回全量运行）。"""
+    if (exp_dir / 'spec.json').is_file() and 'development_reuse' in experiment.spec_of(exp_dir):
+        # This selection is mandatory, unlike the optional same-Judge cache.
+        from . import development_reuse
+        return development_reuse.seed(exp_dir)
     try:
         return apply_replay(exp_dir)
     except Exception as exc:  # noqa: BLE001 - 派生层故障降级为全量运行

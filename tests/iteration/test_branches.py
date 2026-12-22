@@ -1258,3 +1258,60 @@ def test_revalidate_rejects_branch_without_accepted_development(monkeypatch, tre
     candidate = submit_gen('other', {'llm': {'model': 'mB'}})['candidate_ref']
     with pytest.raises(ConfigError, match='禁止用于绕过迭代检查'):
         branches.submit('fresh', 'gen', '重跑固定验收', candidate_ref=candidate, revalidate=True)
+
+
+def test_development_pair_reuse_aggregates_once_then_uses_new_judge_for_fixed(tree):
+    from src.iteration import development_reuse, measurements, protocol, record_contract
+    branches.load_settings()['evaluation']['flip_verification']['extra_rounds_per_version'] = 0
+    p = submit_gen('carry', {'llm': {'model': 'new-generator'}})
+    old = experiment.load_experiment(branches.advance('carry')[0]['id'])
+
+    def record(i, b, c):
+        votes = None if b == c else dict(baseline_votes=[b], candidate_votes=[c],
+            baseline_identified_final=b, candidate_identified_final=c)
+        return dict(case_id=str(i), status='ok', trace_ref=f'trace-{i}', chat_type='group',
+                    identified_baseline=b, identified_candidate=c, flip_verified=votes,
+                    baseline_latency_ms=1, candidate_latency_ms=1)
+
+    with record_contract.writer(old) as append:
+        for i in (0, 1, 2):
+            write_json(old / 'traces' / f'trace-{i}.json', dict(case_id=str(i)))
+            append(record(i, True, False))
+        append(dict(case_id='3', status='failed', reason='temporary'))
+    previous = (old / 'cases.jsonl').read_bytes()
+    judge = versions.create_judge_version({'mode': 'pairwise_llm', 'llm': {'model': 'j-new'}}, {},
+                                          assets={'prompt.md': b'judge prompt'})
+    versions.save_pointers(dict(versions.load_pointers(), production_judge=judge, iteration_judge=judge))
+    options = dict(candidate_ref=p['candidate_ref'], stage='fixed_test',
+                   auto_adopt=True, reuse_development=old.name)
+    with pytest.raises(ConfigError):
+        branches.submit('other', 'gen', 'wrong source', **options)
+    branches.submit('carry', 'gen', 'use previous development pairs', **options)
+    new = experiment.load_experiment(branches.advance('carry')[0]['id'])
+    spec = experiment.spec_of(new)
+    assert spec['judge_ref'] == judge
+    assert measurements.apply_replay_safely(new) == dict(replayed=3, run=3)
+    assert not list(measurements.iter_side_measurements(new))
+    assert (new / 'traces/trace-0.json').read_bytes() == (old / 'traces/trace-0.json').read_bytes()
+    for key, value in [('dataset', 'fixed_test'), ('baseline_ref', 'other'), ('data_snapshot', {})]:
+        with pytest.raises(ConfigError):
+            development_reuse._pairs({**spec, key: value})
+    with record_contract.writer(new) as append:
+        for i in (3, 4, 5):
+            append(record(i, i != 3, True))
+    rows, retries = protocol.summarize_final_records(new / 'cases.jsonl')
+    assert retries == 0 and len(rows) == 6
+    assert rows['0']['development_source']['judge_ref'] == p['basis']['production_judge']
+    assert 'development_source' not in rows['3']
+    with pytest.raises(ConfigError):
+        development_reuse.verify(spec, dict(rows, **{'0': record(0, False, True)}))
+    metrics = runner._metrics(list(rows.values()), 6, 0)
+    assert metrics['net_win_confirmed'] == 2
+    experiment.finish(new, metrics, protocol.decide(metrics, 'development', spec['protocol']))
+    fixed = experiment.spec_of(experiment.load_experiment(branches.advance('carry')[0]['id']))
+    assert fixed['dataset'] == 'fixed_test' and fixed['judge_ref'] == judge
+    assert 'development_reuse' not in fixed and fixed['fixed_entry']['net_win_confirmed'] == 2
+    assert (old / 'cases.jsonl').read_bytes() == previous
+    (old / 'cases.jsonl').write_bytes(previous + b'\n')
+    with pytest.raises(ConfigError, match='source results changed'):
+        development_reuse.verify(spec, rows)

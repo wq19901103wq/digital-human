@@ -122,6 +122,8 @@ def materials(spec: dict) -> dict:
                 'iteration/training_evidence.py')},
             'protocol': {key: spec['protocol'].get(key) for key in
                          ('flip_extra_rounds', 'force_reply', 'max_failure_rate')}}
+    if 'development_reuse' in spec:
+        result['development_reuse'] = spec['development_reuse']
     if replay_inputs is not None:
         result['saved_draw_inputs'] = replay_inputs
     return result
@@ -183,6 +185,9 @@ def development_rows(spec: dict, *, historical_directory: Path | None = None) ->
 def confirmed_metrics(directory: Path, rows: list[dict], spec: dict) -> dict:
     """原始初测与两侧独立补验齐全后，重新汇总确认净胜。"""
     records, _ = protocol.summarize_final_records(directory / 'cases.jsonl')
+    if 'development_reuse' in spec:
+        from . import development_reuse
+        development_reuse.verify(spec, records)
     ids = [str(row['case_id']) for row in rows]
     if not ids or len(set(ids)) != len(ids) or set(records) != set(ids):
         raise ConfigError('正式开发逐题记录不完整或样本不一致')
