@@ -186,6 +186,33 @@ def test_migration_rechecks_receipt_before_switch(env, change):
     assert versions.load_pointers() == before
 
 
+def test_judge_migration_keeps_generator_and_branch_state_and_rolls_back(env):
+    shutil.copytree(versions.JUDGE_ROOT / 'j-0001', versions.JUDGE_ROOT / 'j-0002')
+    before = dict(versions.load_pointers(), iteration_gen='g-development',
+                  baseline_migration='previous', branch_promotions={'previous': 'g-0001'})
+    versions.save_pointers(before)
+    path = baseline.prepare_judge('j-0002', reason='选择 Judge 起点')
+    receipt = json.loads(path.read_text())
+    assert receipt['kind'] == 'judge_baseline_migration' and receipt['performance_claim'] is False
+    assert versions.load_pointers() == before
+    expected = dict(before, production_judge='j-0002', iteration_judge='j-0002',
+                    baseline_migration=path.stem)
+    assert baseline.apply(path.stem) == baseline.apply(path.stem) == expected
+    assert baseline.rollback(path.stem, reason='恢复') == before
+    assert not env.calls
+
+
+def test_judge_migration_requires_reason_and_rejects_stale_receipts(env):
+    with pytest.raises(ConfigError, match='必须说明原因'):
+        baseline.prepare_judge('j-0001', reason=' ')
+    path = baseline.prepare_judge('j-0001', reason='选择 Judge 起点')
+    other = dict(versions.load_pointers(), iteration_judge='j-newer')
+    versions.save_pointers(other)
+    with pytest.raises(ConfigError, match='当前基线已前进'):
+        baseline.apply(path.stem)
+    assert versions.load_pointers() == other
+
+
 @pytest.mark.parametrize('role', [None, 'iteration'])
 def test_generator_migration_preserves_other_pointers_and_supports_rollback(env, role):
     shutil.copytree(env.gdir, versions.GEN_ROOT / 'g-0002')

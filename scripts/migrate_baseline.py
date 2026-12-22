@@ -18,6 +18,9 @@ def main():
     prepare = sub.add_parser('prepare', help='核验并保存迁移凭证，不切换基线')
     for name in ('data', 'generator', 'judge', 'reason'):
         prepare.add_argument('--' + name, required=True)
+    judge = sub.add_parser('prepare-judge', help='仅迁移生产与开发 Judge，保留数据、生成器和分支指针')
+    for name in ('judge', 'reason'):
+        judge.add_argument('--' + name, required=True)
     data = sub.add_parser('prepare-data', help='复用完整数据验收报告；仅迁移数据，不验收或改变模型')
     for name in ('data', 'report', 'reason'):
         data.add_argument('--' + name, required=True)
@@ -35,6 +38,8 @@ def main():
     versions.switch_instance(args.instance)
     if args.command == 'prepare':
         result = str(baseline.prepare(args.data, args.generator, args.judge, reason=args.reason))
+    elif args.command == 'prepare-judge':
+        result = str(baseline.prepare_judge(args.judge, reason=args.reason))
     elif args.command == 'prepare-data':
         result = str(baseline.prepare_data(args.data, args.report, reason=args.reason))
     elif args.command == 'prepare-generator':

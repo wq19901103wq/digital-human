@@ -42,9 +42,25 @@ def prepare(data, generator, judge, *, reason):
     if not reason or not reason.strip():
         raise ConfigError('基线初始化/迁移必须说明原因')
     before = versions.load_pointers() if versions.POINTERS_PATH.exists() else {}
-    target = _selection(data, generator, judge)
+    return _prepare(before, _selection(data, generator, judge), 'baseline_migration', reason)
+
+
+@versions.transaction
+def prepare_judge(judge, *, reason):
+    """Migrate the two Judge defaults without resetting generator or branch state."""
+    if not reason or not reason.strip():
+        raise ConfigError('Judge 基线迁移必须说明原因')
+    before = versions.load_pointers()
+    target = {key: value for key, value in before.items() if key != 'baseline_migration'}
+    target['production_judge'] = target['iteration_judge'] = valid_name(judge)
+    if 'judge' in target:
+        target['judge'] = judge
+    return _prepare(before, target, 'judge_baseline_migration', reason)
+
+
+def _prepare(before, target, kind, reason):
     proof, seal = _proof(target)
-    receipt = {'schema': 1, 'kind': 'baseline_migration', 'id': uuid.uuid4().hex,
+    receipt = {'schema': 1, 'kind': kind, 'id': uuid.uuid4().hex,
                'before': before, 'after': target, 'source_proof': proof,
                'reason': reason, 'created_at': time.time(), 'performance_claim': False}
     receipt['sha256'] = digest(receipt)
