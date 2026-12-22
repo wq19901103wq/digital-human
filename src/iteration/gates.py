@@ -122,8 +122,9 @@ def materials(spec: dict) -> dict:
                 'iteration/training_evidence.py')},
             'protocol': {key: spec['protocol'].get(key) for key in
                          ('flip_extra_rounds', 'force_reply', 'max_failure_rate')}}
-    if 'development_reuse' in spec:
-        result['development_reuse'] = spec['development_reuse']
+    for key in ('development_reuse', 'fixed_reuse'):
+        if key in spec:
+            result[key] = spec[key]
     if replay_inputs is not None:
         result['saved_draw_inputs'] = replay_inputs
     return result

@@ -154,7 +154,7 @@ def submit(name: str, kind: str, change: str, *, overrides: dict | None = None,
            validation_pack: str | None = None, saved_draw_manifest: str | None = None,
            prompt_recipe: str | None = None, from_branch: str | None = None,
            revalidate: bool = False, stage: str | None = None, reuse_development: str | None = None,
-           smoke: bool = False, auto_adopt: bool = False) -> dict:
+           reuse_fixed: str | None = None, smoke: bool = False, auto_adopt: bool = False) -> dict:
     """创建/更新一个方向。每次提交冻结新的提案；已有在途实验保留。
 
     revalidate=True 仅允许在分支已完成开发晋级（stage_limit=fixed_test）且
@@ -182,6 +182,8 @@ def submit(name: str, kind: str, change: str, *, overrides: dict | None = None,
                  (("development", development_pack), ("fixed_test", validation_pack)) if ref}
     origin = current[f"production_{kind}"]
     accepted = state.get('development', {})
+    if reuse_fixed is not None and (not revalidate or smoke or stage == 'development'):
+        raise ConfigError('Fixed pair reuse requires revalidation of an accepted candidate')
     if revalidate:
         # 先于候选/来源分支解析执行：revalidate 请求条件不符时尽早拒绝，
         # 且不允许借 --from-branch 替换本分支接受记录。
@@ -235,6 +237,9 @@ def submit(name: str, kind: str, change: str, *, overrides: dict | None = None,
         proposal['development_reuse'] = development_reuse.source(reuse_development, name, current, candidate_ref)
     if revalidate:
         proposal['revalidate'] = True
+        if reuse_fixed is not None:
+            from . import development_reuse
+            proposal['fixed_reuse'] = development_reuse.source(reuse_fixed, name, current, candidate_ref, fixed=True)
     if replay_binding is not None:
         proposal['saved_draw_replay'] = replay_binding
     if from_branch is not None:
@@ -308,6 +313,8 @@ def _new_round(state: dict, proposal: dict, current: dict) -> dict:
                              and accepted.get('candidate_ref') == proposal['candidate_ref'])
         if current["data"] != proposal["basis"]["data"] or reuse_development:
             _continue_fixed(state, proposal, current, record)
+            if current == proposal['basis'] and 'fixed_reuse' in proposal:
+                record['fixed_reuse'] = proposal['fixed_reuse']
             _save_round(record)
             state['rounds'].append(rid)
             write_json(_root(state['name']) / 'state.json', state)
@@ -425,11 +432,13 @@ def _ensure_trial(record: dict, dataset: str) -> Path:
             spec['fixed_entry'] = entry
     if dataset == 'development' and 'development_reuse' in record:
         spec['development_reuse'] = record['development_reuse']
+    if dataset == 'fixed_test' and 'fixed_reuse' in record:
+        spec['fixed_reuse'] = record['fixed_reuse']
     spec['evaluation_materials'] = gates.materials(spec)
     gates.bind_learning(spec)
     spec["fingerprint"] = experiment._fingerprint(spec, diff)
     experiment.write_spec(path, spec)
-    if 'development_reuse' in spec:
+    if 'development_reuse' in spec or 'fixed_reuse' in spec:
         from . import development_reuse
         development_reuse.seed(path)
     return path

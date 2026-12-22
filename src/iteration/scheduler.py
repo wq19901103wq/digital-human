@@ -216,7 +216,10 @@ class Scheduler:
             return True
         if self.pending:
             for job in self.pending:
-                state = jobs.snapshot(job)
+                metadata = _load(jobs.metadata_path(job))
+                if metadata.get('status') == 'queued' and metadata.get('reason') == 'time_slice_complete':
+                    return True
+                state = jobs.snapshot(job, metadata)
                 if state['finished'] or _active(job, state) or state['status'] not in {'needs_attention', 'retry_exhausted'}:
                     return True
             return False

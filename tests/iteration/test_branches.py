@@ -1315,3 +1315,92 @@ def test_development_pair_reuse_aggregates_once_then_uses_new_judge_for_fixed(tr
     (old / 'cases.jsonl').write_bytes(previous + b'\n')
     with pytest.raises(ConfigError, match='source results changed'):
         development_reuse.verify(spec, rows)
+
+
+def test_fixed_reuse_keeps_admission_and_only_fills_gaps(tree):
+    from src.iteration import acceptance, development_reuse, measurements, protocol, record_contract
+    branches.load_settings()['evaluation']['flip_verification']['extra_rounds_per_version'] = 0
+    (tree / 'judge_eval/pack-validation-test/pack.json').unlink()
+    acceptance.seal('d-0001', 6)
+    p = branches.submit('carry', 'gen', 'one change', overrides={'llm': {'model': 'new-generator'}},
+                        stage='fixed_test', auto_adopt=True)
+    finish(branches.advance('carry')[0])
+    old = experiment.load_experiment(branches.advance('carry')[0]['id'])
+    ids = experiment.spec_of(old)['record_contract']['case_ids']
+    with record_contract.writer(old) as append:
+        for cid in ids[:2]:
+            write_json(old / 'traces' / f'trace-{cid}.json', dict(case_id=cid))
+            append(dict(case_id=cid, trace_ref=f'trace-{cid}', status='ok', chat_type='group',
+                        identified_baseline=True, identified_candidate=False,
+                        baseline_latency_ms=1, candidate_latency_ms=1,
+                        flip_verified=dict(baseline_votes=[True], candidate_votes=[False],
+                                           baseline_identified_final=True, candidate_identified_final=False)))
+        append(dict(case_id=ids[2], status='failed', reason='temporary'))
+    previous = (old / 'cases.jsonl').read_bytes()
+    options = dict(candidate_ref=p['candidate_ref'], revalidate=True, auto_adopt=True)
+    with pytest.raises(ConfigError):
+        branches.submit('carry', 'gen', 'same judge', reuse_fixed=old.name, **options)
+    judge = versions.create_judge_version({'mode': 'pairwise_llm', 'llm': {'model': 'j-new'}}, {},
+                                          assets={'prompt.md': b'judge prompt'})
+    versions.save_pointers(dict(versions.load_pointers(), production_judge=judge, iteration_judge=judge))
+    dev = branches.advance('carry')[0]
+    finish(dev)
+    empty = experiment.load_experiment(branches.advance('carry')[0]['id'])
+    assert 'fixed_reuse' not in experiment.spec_of(empty)
+    with pytest.raises(ConfigError):
+        branches.submit('carry', 'gen', 'wrong stage', reuse_fixed='branch-carry-r-0001-dev', **options)
+    branches.submit('carry', 'gen', 'carry fixed pairs', reuse_fixed=old.name, **options)
+    jobs = branches.advance('carry')
+    assert branches.advance('carry') == jobs
+    new = experiment.load_experiment(jobs[0]['id'])
+    spec = experiment.spec_of(new)
+    assert spec['fixed_entry']['experiment_id'] == dev['id'] and spec['judge_ref'] == judge
+    assert not (tree / 'experiments' / new.name.replace('-fixed', '-dev')).exists()
+    assert measurements.apply_replay_safely(new) == dict(replayed=2, run=4)
+    assert not list(measurements.iter_side_measurements(new))
+    with pytest.raises(ConfigError, match='batch changed'):
+        development_reuse._pairs({**spec, 'acceptance': dict(spec['acceptance'], batch_id='other')})
+    with record_contract.writer(new) as append:
+        for cid in ids[2:]:
+            append(dict(case_id=cid, status='ok', chat_type='group', identified_baseline=True,
+                        identified_candidate=True, baseline_latency_ms=1, candidate_latency_ms=1))
+    rows, retries = protocol.summarize_final_records(new / 'cases.jsonl')
+    assert retries == 0 and len(rows) == len(ids)
+    assert [cid for cid in ids if 'fixed_source' in rows[cid]] == ids[:2]
+    assert rows[ids[0]]['fixed_source']['judge_ref'] == p['basis']['production_judge']
+    with pytest.raises(ConfigError):
+        development_reuse.verify(spec, {**rows, ids[0]: rows[ids[2]]})
+    metrics = runner._metrics(list(rows.values()), len(ids), 0)
+    assert metrics['net_win_confirmed'] == 2
+    experiment.finish(new, metrics, protocol.decide(metrics, 'fixed_test', spec['protocol']))
+    assert branches.advance('carry') == []
+    assert versions.load_pointers()['production_gen'] == p['candidate_ref']
+    assert (old / 'cases.jsonl').read_bytes() == previous
+
+
+def test_last_branch_waits_for_next_time_slice(tree, monkeypatch):
+    from src.iteration import control
+    submit_gen('last', {'llm': {'model': 'candidate'}})
+
+    class Child:
+        pid = 99999999
+
+        def poll(self):
+            return 75
+
+    clock = [100.0]
+    monkeypatch.setattr(scheduler.time, 'time', lambda: clock[0])
+    monkeypatch.setattr(scheduler.subprocess, 'Popen', lambda *a, **kw: Child())
+    monkeypatch.setattr(scheduler.task_state, 'process_start', lambda pid: None)
+    sched = scheduler.Scheduler(branch_names=['last'], timeout_seconds=360, time_slice_seconds=900)
+    job, = sched.tick()
+    clock[0] += 900
+    write_json(scheduler.jobs.directory(job) / 'state.json',
+               {'status': 'needs_attention', 'reason': 'time_slice_complete'})
+    assert sched.tick() == [] and not sched.children
+    assert sched._branch_work_pending()
+    clock[0] += sched.retry_delay
+    assert sched.tick() == [job]
+    control.cancel(scheduler.jobs.directory(job))
+    clock[0] += 900
+    assert sched.tick() == [] and not sched._branch_work_pending()

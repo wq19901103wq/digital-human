@@ -69,6 +69,8 @@ def require_registered(target: Path):
 
 
 def validate_case(row, spec, ids):
+    if 'fixed_source' in row and 'fixed_reuse' not in spec:
+        raise ConfigError('An inherited score requires an explicit fixed reuse binding')
     if 'development_source' in row and 'development_reuse' not in spec:
         raise ConfigError('An inherited score requires an explicit development reuse binding')
     if str(row.get('case_id', '')) not in ids or row.get('status') not in ('ok', 'failed'):
@@ -133,7 +135,7 @@ def validate_completion(target: Path, metrics: dict, *, complete=True):
     for row in rows:
         validate_case(row, spec, ids)
         final[str(row['case_id'])] = row
-    if 'development_reuse' in spec:
+    if 'development_reuse' in spec or 'fixed_reuse' in spec:
         from . import development_reuse
         development_reuse.verify(spec, final)
     if complete and set(final) != ids:
