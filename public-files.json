@@ -887,6 +887,7 @@
     "tests/iteration/test_citation_share_transport.py",
     "tests/iteration/test_citation_supplement.py",
     "tests/iteration/test_data_guard.py",
+    "tests/iteration/test_development_budget.py",
     "tests/iteration/test_development_pack_reuse.py",
     "tests/iteration/test_draw_replay.py",
     "tests/iteration/test_embedding_adoption.py",

@@ -9,6 +9,7 @@ from functools import lru_cache, wraps
 import hashlib
 import importlib.util
 import inspect
+from itertools import islice
 import json
 import math
 import os
@@ -26,6 +27,74 @@ LEARNED_SOURCE_SCAN_RUNTIME = '9c8756278d7a6809a8756e79c33c0b392197180f22a879d11
 LEARNED_SOURCE_SCAN_REPLACEMENT = 'de66d0f61bf708245fe6aac4e88790fcbaa0876e93b95c3a1a5440a515827ac1'
 HISTORY_FEATURE_CACHE_MODE = 'canonical_text_and_flags_fresh_copy_v2'
 HISTORY_QUEUE_QUANTUM_SECONDS = 900
+DEVELOPMENT_CHECKPOINT = 200
+
+
+def development_screen(spec):
+    return (spec.get('kind') == 'gen_ab' and spec.get('dataset') == 'development'
+            and spec.get('branch_round') and spec.get('branch_stage') == 'development'
+            and not spec.get('smoke') and spec.get('protocol', {}).get('flip_extra_rounds') == 0
+            and len(spec.get('record_contract', {}).get('case_ids', ())) > DEVELOPMENT_CHECKPOINT)
+
+
+def stop_nonpositive_development(directory, spec, successful):
+    """Check once, after the last admitted pair has been journaled."""
+    from src.infrastructure.storage import read_json
+    from src.iteration import branches, control, runner, versions
+    if len(successful) != DEVELOPMENT_CHECKPOINT:
+        return
+    net = runner._metrics(successful, attempted=len(successful), failures=0)['net_win_confirmed']
+    print(f'Development checkpoint: {len(successful)} pairs, net={net:+d}', flush=True)
+    if net > 0:
+        return
+
+    @versions.transaction
+    def pause_current():
+        record = branches.round_of(spec['branch_round'])
+        name = record['name']
+        state = read_json(branches._root(name) / 'state.json')
+        if (state['rounds'][-1:] == [record['id']] and state['revision'] == record['revision']
+                and record['phase'] == 'development' and directory.name == branches._trial_id(record, 'development')):
+            branches.set_paused(name, True)
+
+    pause_current()
+    raise control.StopRequested('development_nonpositive_at_200')
+
+
+@contextmanager
+def development_budget(directory):
+    """Bound the pool inside the archive's time slice, without changing the frozen evaluation."""
+    from src.infrastructure.storage import read_json
+    spec = read_json(directory / 'spec.json', default={})
+    if not development_screen(spec):
+        yield
+        return
+    from src.iteration import runner
+    original = runner.completed_map
+
+    def completed(function, items, workers=1):
+        records, _ = runner._final_records(directory / 'cases.jsonl')
+        ok = [row for row in records.values() if row['status'] == 'ok']
+        pending = iter(items)
+        while len(ok) < DEVELOPMENT_CHECKPOINT:
+            # Do not even submit case 201 until every in-flight pair is saved.
+            batch = islice(pending, DEVELOPMENT_CHECKPOINT - len(ok))
+            received = False
+            for row in original(function, batch, workers):
+                yield row
+                received = True
+                if row['status'] == 'ok':
+                    ok.append(row)
+            if not received:
+                return
+        stop_nonpositive_development(directory, spec, ok)
+        yield from original(function, pending, workers)
+
+    runner.completed_map = completed
+    try:
+        yield
+    finally:
+        runner.completed_map = original
 
 
 @contextmanager
@@ -2381,8 +2450,12 @@ def main():
                 runtime.require_current(directory)
                 if args.resume:
                     control.resume(directory)
-                dispatch_worker(args, snapshot, directory, snapshot_generation(verified, runtime))
+                with development_budget(directory) if args.kind == 'experiment' else nullcontext():
+                    dispatch_worker(args, snapshot, directory, snapshot_generation(verified, runtime))
         except control.StopRequested as error:
+            if error.reason == 'development_nonpositive_at_200':
+                print('Development stopped at 200 valid pairs; checkpoint retained', flush=True)
+                raise SystemExit(75) from error
             if error.reason in {'service_rate_limited', 'service_unavailable', 'service_blocked'}:
                 print(f'Judge service paused: {error.reason}; saved results retained', flush=True)
                 raise SystemExit(75) from error
