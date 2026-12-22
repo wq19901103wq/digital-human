@@ -217,13 +217,17 @@ def test_modern_dispatch_installs_route_around_archive_run(monkeypatch, tmp_path
         finally:
             events.append('route-exit')
 
-    driver = SimpleNamespace(_run_modern=lambda *args: events.append('archive-run') or 'done')
+    directory = tmp_path / 'job'
+    directory.mkdir()
+    (directory / 'spec.json').write_text(json.dumps(dict(kind='gen_ab', trigger_preflight=False)))
+    driver = SimpleNamespace(__file__=__file__, history_memory_lane=None, case_time_slice=None,
+                             _run_modern=lambda *args: events.append('archive-run') or 'done')
     monkeypatch.setattr(pack_transport, 'load_external_module', lambda *args: driver)
     monkeypatch.setattr(pack_transport, 'install_judge_transport', lambda *args: None)
     monkeypatch.setattr(pack_transport, 'install_modern_recall_transport', lambda *args: None)
     monkeypatch.setattr(pack_transport, 'generation_routes', routes)
-    assert pack_transport.dispatch_worker(SimpleNamespace(timeout_seconds=20), tmp_path,
-                                          tmp_path / 'job', 'fewshot') == 'done'
+    args = SimpleNamespace(kind='experiment', timeout_seconds=20, time_slice_seconds=None)
+    assert pack_transport.dispatch_worker(args, tmp_path, directory, 'fewshot') == 'done'
     assert events == ['route-enter', 'archive-run', 'route-exit']
 
 

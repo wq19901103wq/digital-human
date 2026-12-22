@@ -75,11 +75,20 @@ def _run_gen_experiment(exp_dir: Path, *, workers=None, _progress=None) -> Path:
     worker_state = local()
     paired_judging = proto['flip_extra_rounds'] == 0
 
+    factories = []
+    for info in (baseline, candidate):
+        if isinstance(info['config'].get('retriever', {}).get('candidate_scope'), dict):
+            from ..generator.fewshot.context_examples import offline_factory
+            factory = offline_factory(info['config'], judge_info['dir'], versions.PRIVATE / '.cache')
+        else:
+            factory = ReplyGenerator
+        factories.append((factory, info))
+
     def components():
         if not hasattr(worker_state, 'components'):
-            generators = [ReplyGenerator(settings, info['config'], build_clients(settings, info['config']['llm']),
+            generators = [factory(settings, info['config'], build_clients(settings, info['config']['llm']),
                           prompt_root=info['dir'], pool_path=data_dir / 'fewshot_pool.jsonl')
-                          for info in (baseline, candidate)]
+                          for factory, info in factories]
             # Each side owns mutable verdict/callback state. Construct once per
             # case worker, never share a scorer across simultaneous calls.
             judges = [build_judge(settings, judge_info) for _ in range(2 if paired_judging else 1)]

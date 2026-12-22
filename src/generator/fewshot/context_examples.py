@@ -1,0 +1,243 @@
+"""Offline context retrieval, example admission and whole-draft reranking."""
+import copy
+import json
+import math
+from pathlib import Path
+import re
+import time
+from xml.etree import ElementTree as ET
+
+import numpy as np
+
+from src.data.history.sources import require
+from src.generator.fewshot.prepare import thaw_value
+from src.generator.fewshot.rendering import apply_example_instruction
+from src.generator.generator import ReplyGenerator
+from src.generator.history import eligible
+from src.infrastructure import tracing
+from src.infrastructure.config import sha256_file
+from src.infrastructure.storage import read_json
+from src.iteration.materials.seals import RunSeal
+from src.judge.scoring.jev.adapter import clean
+
+from .context_scores import Scorer, STYLE
+
+
+def messages(context):
+    speakers = {}
+    return [dict(speaker='self' if m['is_self'] else speakers.setdefault(m['sender'], f'p{len(speakers)+1}'),
+                 text=clean(m['text'])) for m in context[-8:]]
+
+
+def admission(mode, logits):
+    if mode in ('one', 'two', 'three'):
+        return min(len(logits), ('one', 'two', 'three').index(mode) + 1)
+    threshold = 0 if mode.endswith('50') else math.log(4)
+    mode = mode.removesuffix('50')
+    require(mode in ('dynamic', 'gate', 'first'), 'Unknown context admission rule')
+    if not logits or (mode != 'dynamic' and logits[0] < threshold):
+        return 0
+    return 2 if mode != 'first' and len(logits) > 1 and logits[1] >= threshold else 1
+
+
+def select(mode, logits, style):
+    if mode == 'logical':
+        return max(range(len(logits)), key=logits.__getitem__)
+    require(mode == 'mixed' and len(style) == len(logits), 'Unsupported draft selector')
+    accepted = [i for i, value in enumerate(logits) if value >= -math.log(4)]
+    return max(accepted, key=style.__getitem__) if accepted else 0
+
+
+def followup(history, row, cutoff, blocked):
+    span = row['source_span']
+    chat = history.chats[span['chat_id']]
+    previous = span['end_timestamp']
+    for m in chat[span['end']:min(len(chat), span['end'] + 4)]:
+        if (m.timestamp >= cutoff or m.message_id in blocked or
+                m.timestamp - previous > history.segmentation['context_gap_seconds']):
+            break
+        yield m._asdict()
+        previous = m.timestamp
+
+
+def compact(block):
+    def replace(match):
+        sender, role, text = match.groups()
+        return '[' + role + ']' + (' ' + sender if sender else '') + ': ' + text.replace('\n', '\n  ')
+    return re.sub(r'<message(?: sender="([^"\n]*)")? identity="(本人|其他人)">(.*?)</message>',
+                  replace, block, flags=re.S)
+
+
+def render(gen, rows, tails, group):
+    identity = gen._builder.identity
+    while rows:
+        block, ids = gen._retriever.render_selected(rows, max_chars=gen._budget)
+        if ids == [r['id'] for r in rows] and len(block) <= gen._budget:
+            block = identity.examples(block, rows, ids)
+            if group and gen._example_instruction:
+                block = apply_example_instruction(block, gen._example_instruction)
+            parts = block.split('</example>')
+            require(len(parts) == len(rows) + 1, 'Invalid example boundaries')
+            for i, row in enumerate(rows):
+                tail = tails[row['id']]
+                if not tail:
+                    continue
+                previous = list(row['context_messages']) + [
+                    dict(sender=gen._cfg['self_name'], text=s, is_self=True) for s in row['reply']]
+                parts[i] += '<historical_followup>\n'
+                for m in tail:
+                    node = ET.Element('message', sender=m['sender'], identity=identity.role(m))
+                    node.text = identity.text(m['text'], previous)
+                    parts[i] += ET.tostring(node, encoding='unicode', short_empty_elements=False) + '\n'
+                    previous.append(m)
+                parts[i] += '</historical_followup>\n'
+            result = compact('</example>'.join(parts))
+            if len(result) <= gen._budget:
+                return result, ids
+        rows = rows[:-1]
+    return '(无)', []
+
+
+class ContextIndex:
+    def __init__(self, resources):
+        import onnxruntime as ort
+        from tokenizers import Tokenizer
+
+        files = resources['files']
+        paths = {k: Path(v[0]) for k, v in files.items()}
+        self.seal = RunSeal(files=paths.values())
+        require(all(sha256_file(p) == files[k][1] for k, p in paths.items()), 'Context index changed')
+        self.before = resources['before']
+        self.pool = resources['pool']
+        data = read_json(paths['index'])
+        self.ids = data['ids']
+        self.ends = np.array(data['ends'])
+        self.kinds = np.array(data['kinds'])
+        self.chats = np.array(data['chats'], dtype=object)
+        self.bank = np.load(paths['vectors'], allow_pickle=False)
+        require(self.bank.shape == (len(self.ids), 512) and np.isfinite(self.bank).all() and
+                len(set(self.ids)) == len(self.ends) == len(self.kinds) == len(self.chats) == len(self.ids),
+                'Invalid context index')
+        options = ort.SessionOptions()
+        options.intra_op_num_threads = 2
+        options.inter_op_num_threads = 1
+        options.add_session_config_entry('session.intra_op.allow_spinning', '0')
+        self.net = ort.InferenceSession(str(paths['encoder']), options, providers=['CPUExecutionProvider'])
+        self.tokenizer = Tokenizer.from_file(str(paths['tokenizer']))
+        self.seal.check()
+
+    def encode(self, context):
+        text = '\n'.join(('我' if m['speaker'] == 'self' else m['speaker']) + '：' + m['text'] for m in context)
+        tokens = self.tokenizer.encode(text, add_special_tokens=False).ids
+        result = np.zeros(512, np.float32)
+        for start in range(0, max(1, len(tokens)), 510):
+            ids = np.array([[101, *tokens[start:start + 510], 102]], np.int64)
+            data = dict(input_ids=ids, attention_mask=np.ones_like(ids))
+            result += self.net.run(['last_hidden_state'], data)[0][0, 0] * max(1, ids.size - 2)
+        return result / max(1e-9, np.linalg.norm(result))
+
+    def retrieve(self, gen, case, context, blocked, cutoff, excluded):
+        self.seal.check()
+        retriever = gen._retriever
+        require(self.pool == gen._history_sources.hashes['fewshot_pool.jsonl'], 'Context index pool mismatch')
+        mask = (self.kinds == case['chat_type']) & (self.ends < cutoff)
+        if case.get('history_excluded_chat_ids'):
+            mask &= ~np.isin(self.chats, case['history_excluded_chat_ids'])
+        scores = self.bank @ self.encode(context)
+        order = np.argsort(-scores, kind='stable')
+        rows, states, seen = [], [], set()
+        for pos in order[mask[order]]:
+            key = self.ids[pos]
+            if key in excluded:
+                continue
+            row = thaw_value(retriever.reference_examples([key])[0])
+            span = row['source_span']
+            if (row['relationship'] != case['chat_type'] or span['end_timestamp'] >= cutoff
+                    or row['source_provenance'] != 'before_automation_cutoff' or not eligible(row, case)
+                    or blocked.intersection(row['context_message_ids'] + row['reply_message_ids'])):
+                continue
+            draft = tuple(s for s in map(clean, row['reply']) if s)
+            if not draft or draft in seen:
+                continue
+            block, ids = retriever.render_selected([row], max_chars=gen._budget)
+            if ids != [key] or len(block) > gen._budget:
+                continue
+            seen.add(draft)
+            rows.append(row)
+            states.append(dict(messages=context, draft=list(draft)))
+            if len(rows) == 20:
+                break
+        self.seal.check()
+        return rows, states
+
+
+class ContextGenerator(ReplyGenerator):
+    def __init__(self, settings, config, llm, *, index, scorer, **kwargs):
+        switches = dict(config['retriever'])
+        policy = switches.pop('candidate_scope')
+        require(policy['policy'] == 'context_jev_v1', 'Unknown context ranking policy')
+        super().__init__(settings, dict(config, retriever=switches), llm, **kwargs)
+        require(self._history_sources and self._retriever and self._builder.identity,
+                'Requires approved replay history and named speakers')
+        self.index, self.scorer, self.mode = index, scorer, policy['mode']
+
+    def _style_block(self, case, *, constraints=None):
+        if self.mode == 'base':
+            return super()._style_block(case, constraints=constraints)
+        from src.data.online import OnlineCase
+        require(not isinstance(case, OnlineCase), 'Context ranking is offline only')
+        blocked = set(case['context_message_ids'] + case['reply_message_ids'])
+        excluded = {str(case['case_id'])}
+        if constraints is not None:
+            excluded.update(constraints.excluded_ids)
+        cutoff = min(self.index.before, case['input_cutoff']['timestamp'])
+        rows, inputs = self.index.retrieve(self, case, messages(case['context']), blocked, cutoff, excluded)
+        scores = self.scorer.score(inputs)
+        ranked = sorted(zip(scores, rows), key=lambda pair: (-pair[0], pair[1]['id']))
+        count = admission('one' if self.mode in ('mixed', 'logical') else self.mode,
+                          [score for score, _ in ranked])
+        selected = [row for _, row in ranked[:count]]
+        tails = {r['id']: list(followup(self._history_sources, r, cutoff, blocked)) for r in selected}
+        block, ids = render(self, selected, tails, case['chat_type'] == 'group')
+        tracing.note('retrieval', dict(enabled=True, selected_ids=ids, rendered=block,
+                     mode=self.mode, ranked=[(r['id'], s) for s, r in ranked],
+                     followups={key: [m['message_id'] for m in tails[key]] for key in ids}))
+        return block
+
+    def generate(self, case, forced_reply=True, *, constraints=None, review_prompt=None):
+        options = dict(constraints=constraints, review_prompt=review_prompt)
+        if self.mode not in ('logical', 'mixed'):
+            return super().generate(case, forced_reply, **options)
+        require(forced_reply, 'Draft comparison requires forced replies')
+        started = time.perf_counter()
+        drafts = []
+        for mode in ('base', 'one', 'dynamic'):
+            branch = copy.copy(self)
+            branch.mode = mode
+            item = branch.generate(case, forced_reply, **options)
+            if item['replies'] not in drafts:
+                drafts.append(item['replies'])
+        context = messages(case['context'])
+        inputs = [dict(messages=context, draft=[s for s in map(clean, draft) if s]) for draft in drafts]
+        logits = self.scorer.score(inputs)
+        style = self.scorer.score(inputs, STYLE) if self.mode == 'mixed' else []
+        chosen = select(self.mode, logits, style)
+        self._check_request_sources(constraints)
+        tracing.note('draft_selection', dict(mode=self.mode, drafts=drafts, logits=logits,
+                                              style=style, chosen=chosen))
+        return dict(replies=drafts[chosen], latency_ms=round(1000 * (time.perf_counter() - started), 3))
+
+
+def offline_factory(config, judge_dir, cache_dir):
+    policy = config.get('retriever', {}).get('candidate_scope')
+    if not isinstance(policy, dict):
+        return ReplyGenerator
+    from functools import partial
+    require(policy.get('policy') == 'context_jev_v1' and
+            policy.get('mode') in ('one', 'two', 'three', 'first', 'gate', 'dynamic', 'first50', 'gate50', 'dynamic50',
+                                   'logical', 'mixed'),
+            'Unknown offline generation policy')
+    resources = policy['resources']
+    runtime = read_json(judge_dir / 'config.json')['runtime']
+    return partial(ContextGenerator, index=ContextIndex(resources),
+                   scorer=Scorer(runtime, resources['release'], cache_dir / 'context-jev'))
