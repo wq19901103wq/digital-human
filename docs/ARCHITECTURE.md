@@ -32,6 +32,7 @@ src/
 │   │   ├── features.py / crosses.py / boosting.py  现用特征与模型评分
 │   │   ├── runtime_layout.py 历史证据路径的精确映射
 │   │   └── training/         样本、标签、拟合、对比、报告与断点复用
+├── review/                    草稿信息核对、初审、复审和改稿反馈
 ├── judge/                     盲测判别、特征抽取与评分
 │   ├── features/             背景、对话归属与身份特征
 │   ├── scoring/              在线评分执行器与通道分派
@@ -135,6 +136,15 @@ boosting、action_crosses、concern、supplemental）受已注册模型的来源
 （样本、标签、数据集、报告及对比模块的依赖闭包）另纳入运行封印，
 实现变化不得继续复用旧核验缓存，也不改写历史证明或要求重跑实验。
 训练 runtime 清单统一由 `training/runtime_sources.py` 生成。
+
+### Review：草稿审核
+
+在线回复和离线回放都可独立调用 `src.review`。客户端和记录器由调用者传入，
+审核不依赖微信、生成器或 Judge。默认提示词在 `prompts/review/`。
+`review_information` 逐条检查信息与引文，`revision_messages` 提供一次纠正反馈。
+调用者负责补查和重新生成。最终草稿经 `review_replies` 初审、复审后才可放行，
+任一阶段否决即拦下整组。调用异常交给宿主处理。生成器的 `review_prompt`
+仅检查生成前的输入。冻结回放仍可显式传入保存的提示词。
 
 ### Judge：特征、在线评分、诊断
 
