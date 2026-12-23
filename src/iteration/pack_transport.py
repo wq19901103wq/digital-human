@@ -900,6 +900,8 @@ def service_pause_transport(adapter, directory, *, kind='experiment'):
     from src.judge import corrected
     from src.llm import LLMError
     owner = branch_packs if kind == 'pack' else runner
+    if kind == 'experiment' and os.environ.get('DH_WORKER_RETRY_SINGLE_429') == '1':
+        corrected.subprocess.defer_single_429 = getattr(control.request, 'defer', None)
     original = owner.completed_map
     service_errors = []
     failed = object()

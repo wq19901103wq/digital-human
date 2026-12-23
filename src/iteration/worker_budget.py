@@ -64,6 +64,13 @@ def limited(directory, *, max_requests=None, seconds=None, min_interval=None, ll
             return request
         pace_lock = Lock()
         next_start = started
+        cooldown_until = started
+
+        def defer(seconds):
+            nonlocal cooldown_until
+            with lock:
+                cooldown_until = max(cooldown_until, time.monotonic() + seconds)
+                report['judge_429_cooldown_seconds'] = seconds
 
         @contextmanager
         def paced_request():
@@ -71,14 +78,18 @@ def limited(directory, *, max_requests=None, seconds=None, min_interval=None, ll
             # Serialize admission only. Network calls and local scoring may overlap.
             with ExitStack() as active:
                 with pace_lock:
-                    while (remaining := next_start - time.monotonic()) > 0:
+                    while True:
                         check()
+                        with lock:
+                            remaining = max(next_start, cooldown_until) - time.monotonic()
+                        if remaining <= 0:
+                            break
                         time.sleep(min(remaining, 0.5))
-                    check()
                     active.enter_context(request())
                     next_start = time.monotonic() + interval
                 yield
 
+        paced_request.defer = defer
         return paced_request
 
     if min_interval is not None:

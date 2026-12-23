@@ -31,6 +31,28 @@ def saved_budget(directory):
     return json.loads(next((directory / 'worker_budgets').glob('*.json')).read_text())
 
 
+def test_cooldown_defers_already_waiting_judge_without_delaying_llm(tmp_path, requests, monkeypatch):
+    clock = [0.0]
+    monkeypatch.setattr(worker_budget.time, 'monotonic', lambda: clock[0])
+
+    def sleep(seconds):
+        if clock[0] == 0:
+            control.request.defer(60)
+            with llm.request():
+                assert clock[0] == 0
+        clock[0] += seconds
+
+    monkeypatch.setattr(worker_budget.time, 'sleep', sleep)
+    with worker_budget.limited(tmp_path, min_interval=10, llm_min_interval=3):
+        with control.request():
+            pass
+        with control.request():
+            assert clock[0] == 60
+        with control.request():
+            assert clock[0] == 70
+    assert saved_budget(tmp_path)['judge_429_cooldown_seconds'] == 60
+
+
 def test_parallel_attempts_and_retries_share_allowance_without_holding_model_lock(tmp_path, requests):
     simultaneous = Barrier(4, timeout=5)
 

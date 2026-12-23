@@ -421,6 +421,55 @@ def test_tool_diagnostics_use_frozen_detection_without_private_payloads(event_ty
     assert not transport.retryable_connection_failure(transport.CodexTransportError(detail))
 
 
+@pytest.mark.parametrize('outcome', ['recovered', 'limited', 'quota', 'budget'])
+def test_worker_may_retry_one_plain_429_through_original_budget(tmp_path, monkeypatch, outcome):
+    from contextlib import nullcontext
+    from src.iteration import control, pack_transport, worker_budget
+
+    clock, calls = [0.0], []
+    monkeypatch.setattr(worker_budget.time, 'monotonic', lambda: clock[0])
+    monkeypatch.setattr(worker_budget.time, 'sleep', lambda s: clock.__setitem__(0, clock[0] + s))
+    monkeypatch.setattr(control, 'check', lambda *args: None)
+    monkeypatch.setattr(control, 'request', nullcontext)
+    monkeypatch.setenv('DH_WORKER_RETRY_SINGLE_429', '1')
+
+    def execute(argv, **kwargs):
+        if argv == ['codex', '--version']:
+            return subprocess.CompletedProcess(argv, 0, stdout='codex-cli ' + transport.CLI_VERSION)
+        calls.append((clock[0], kwargs['input']))
+        if outcome == 'recovered' and len(calls) == 2:
+            Path(argv[argv.index('--output-last-message') + 1]).write_text('{"ok":true}')
+            return subprocess.CompletedProcess(argv, 0, stdout='', stderr='')
+        error = {'status_code': 429, 'message': 'HTTP 429 Too Many Requests'}
+        if outcome == 'quota':
+            error['code'] = 'insufficient_quota'
+        return subprocess.CompletedProcess(argv, 1, stderr='',
+            stdout=json.dumps({'type': 'turn.failed', 'error': error}))
+
+    monkeypatch.setattr(corrected, 'subprocess', SimpleNamespace(run=execute))
+    monkeypatch.setattr(corrected, 'CodexJudgeClient', type('IsolatedClient', (corrected.CodexJudgeClient,), {}))
+    monkeypatch.setattr(transport, 'settings', lambda: transport.provider_config({'layers': []}))
+    transport.install(corrected, stop_on_service_failure=True)
+    client = corrected.CodexJudgeClient({'provider': 'codex_cli', 'model': 'test-model',
+        'reasoning_effort': 'low', 'codex_cli_version': transport.CLI_VERSION, 'timeout_seconds': 30})
+    with worker_budget.limited(tmp_path, max_requests=1 if outcome == 'budget' else 3,
+                               min_interval=10, llm_min_interval=3), \
+            pack_transport.service_pause_transport(transport, tmp_path):
+        if outcome == 'recovered':
+            assert client.run('same') == '{"ok":true}'
+            transport.check_available(corrected)
+        elif outcome == 'budget':
+            with pytest.raises(control.StopRequested, match='worker_request_budget_exhausted'):
+                client.run('same')
+        else:
+            with pytest.raises(transport.CodexTransportError):
+                client.run('same')
+            with pytest.raises(transport.CodexServiceBlocked):
+                transport.check_available(corrected)
+    assert calls == ([(0, 'same')] if outcome in {'quota', 'budget'} else [(0, 'same'), (60, 'same')])
+    assert json.loads(next((tmp_path / 'worker_budgets').glob('*.json')).read_text())['admitted_requests'] == len(calls)
+
+
 def test_agent_text_mentioning_tools_is_not_a_tool_event():
     result = subprocess.CompletedProcess([], 0, stdout=json.dumps({
         'type': 'item.completed', 'item': {'type': 'agent_message',
@@ -1041,7 +1090,7 @@ def test_settings_initialized_once_under_concurrency(monkeypatch):
         values = list(executor.map(lambda value: transport.settings(), range(12)))
     assert len(calls) == 1 and all(value == values[0] for value in values)
     assert len(version_calls) == 1
-    assert version_calls[0][0] == (['codex', '--version'],)
+    assert version_calls[0][0] == ([transport.judge_executable(), '--version'],)
     assert version_calls[0][1]['timeout'] == transport.CONFIG_TIMEOUT_SECONDS
 
 
@@ -1204,7 +1253,7 @@ def test_metadata_reader_only_reads_and_closes_process(monkeypatch, method, fail
             transport._read_metadata(method, timeout_seconds=5)
     else:
         assert transport._read_metadata(method, timeout_seconds=5) == {'layers': []}
-    assert starts[0][0] == ['codex', 'app-server']
+    assert starts[0][0] == [transport.judge_executable(), 'app-server']
     assert requests[0]['method'] == 'initialize'
     if failure != 'initialize':
         assert requests[1] == ({'id': 2, 'method': method, 'params': {'includeLayers': True,

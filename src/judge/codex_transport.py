@@ -88,6 +88,14 @@ def service_failure_reason(error):
     return None
 
 
+def _plain_429(detail):
+    errors = detail.get('service_errors', [])
+    return (not set(detail.get('signals', [])) - {'rate_limit'} and not detail.get('tool_events')
+            and not detail.get('failure_kind') and bool(errors)
+            and all(item.get('http_statuses') == [429]
+                    and item.get('code') in (None, 'rate_limit_exceeded') for item in errors))
+
+
 def retryable_connection_failure(error):
     if not isinstance(error, CodexTransportError) or isinstance(error, CodexServiceBlocked):
         return False
@@ -458,6 +466,7 @@ class _TransportSubprocess:
         self._tool_event_check = tool_event_check
         self._service_lock = Lock()
         self._blocked = None
+        self.defer_single_429 = None
         self._receipt_lock = Lock()
         self._recorded = False
         self._instructions = ContextVar('codex_judge_developer_instructions', default=None)
@@ -499,6 +508,7 @@ class _TransportSubprocess:
                          'ownership_cache_aliases': dict(OWNERSHIP_CACHE_ALIAS),
                          'private_failure_diagnostics': self._diagnostic_directory is not None,
                          'stop_on_service_failure': self._stop_on_service_failure,
+                         'retry_single_429': self.defer_single_429 is not None,
                          'feature_format_retry': {'enabled': self._feature_format_retry,
                              'max_attempts': FEATURE_FORMAT_ATTEMPTS if self._feature_format_retry else 1,
                              'scope': 'registered_validator_with_schema', 'exception': 'ValueError'},
@@ -556,7 +566,11 @@ class _TransportSubprocess:
         blocking = service_failure_reason(CodexTransportError(detail)) is not None
         if self._stop_on_service_failure and blocking:
             with self._service_lock:
-                if self._blocked is None:
+                if self._blocked is None and self.defer_single_429 and _plain_429(detail):
+                    self.defer_single_429(60)
+                    self.defer_single_429 = None
+                    detail['retry_after_cooldown'] = True
+                elif self._blocked is None:
                     self._blocked = detail
         if self._tracing is not None:
             self._tracing.note('codex_transport_failure', detail)
@@ -569,16 +583,20 @@ def _install_failure_diagnostics(module):
 
     @wraps(original)
     def run(client, prompt, schema=None):
-        token = _failure_details.set(None)
-        try:
-            return original(client, prompt, schema)
-        except (RuntimeError, subprocess.TimeoutExpired) as error:
-            detail = _failure_details.get()
-            if detail is None:
-                raise
-            raise CodexTransportError(detail) from error
-        finally:
-            _failure_details.reset(token)
+        for attempt in range(2):
+            token = _failure_details.set(None)
+            try:
+                return original(client, prompt, schema)
+            except (RuntimeError, subprocess.TimeoutExpired) as error:
+                detail = _failure_details.get()
+                if detail is None:
+                    raise
+                if attempt or not detail.get('retry_after_cooldown'):
+                    raise CodexTransportError(detail) from error
+                # Re-enter the original client so the retry pays the normal request budget.
+                module.subprocess.raise_if_blocked()
+            finally:
+                _failure_details.reset(token)
 
     run._digital_human_failure_diagnostics = True
     module.CodexJudgeClient._run = run
