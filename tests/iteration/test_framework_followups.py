@@ -101,9 +101,9 @@ def test_rollback_restores_only_previously_active_production(env, kind):
     key = 'production_' + kind
     before = versions.load_pointers()
     target = before[key]
-    src = env.jdir if kind == 'judge' else env.gdir
     new = kind[0] + '-new'
-    shutil.copytree(src, src.parent / new)
+    shutil.copytree(env.gdir, env.gdir.parent / 'g-new')
+    shutil.copytree(env.jdir, env.jdir.parent / 'j-new')
     active = dict(before, production_judge='j-new', production_gen='g-new',
                   iteration_judge='j-experiment', iteration_gen='g-experiment')
     versions.save_pointers(active)

@@ -313,6 +313,14 @@ def test_offline_scope_can_develop_but_never_change_production(priv, retriever):
     assert not (priv / 'production_history/gen.json').exists()
 
 
+def test_missing_production_generator_cannot_create_a_history_entry(priv):
+    before = versions.load_pointers()
+    with pytest.raises(ConfigError, match='生成器版本不存在'):
+        versions.save_pointers(dict(before, production_gen='g-missing'))
+    assert versions.load_pointers() == before
+    assert not (priv / 'production_history/gen.json').exists()
+
+
 def test_online_learned_scope_can_be_adopted(priv):
     retriever = dict(candidate_scope='all_eligible_history_v1', learned='pairwise_xgb_v1')
     _write(priv / 'generators/g-online/config.json', dict(retriever=retriever))
