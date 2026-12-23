@@ -207,7 +207,7 @@ def test_learned_resume_allows_fixed_only_child(parent, tmp_path):
     candidate = versions.create_generator_version(cfg, parent, source_dir=versions.generator_dir(base))
     args = dict(base=base, candidate=candidate, name='learned-refresh', data=parent)
     output = tmp_path / 'development'
-    learned_gen.prepare(output, **args)
+    learned_gen.prepare(output, **args, smoke=True, auto_adopt=True)
     assert pass_to_fixed() == []
     original = (output / 'manifest.json').read_bytes()
     child = refreshed(parent)
@@ -215,5 +215,6 @@ def test_learned_resume_allows_fixed_only_child(parent, tmp_path):
     assert learned_gen.prepare(tmp_path / 'fixed', **{**args, 'data': child},
                                stage='fixed_test') == candidate
     assert (output / 'manifest.json').read_bytes() == original
+    assert learned_gen.prepare(tmp_path / 'fixed', **{**args, 'data': child}) == candidate
     with pytest.raises(ConfigError, match='Existing branch differs'):
-        learned_gen.prepare(tmp_path / 'invalid', **{**args, 'data': child})
+        learned_gen.prepare(tmp_path / 'invalid', **{**args, 'data': child}, stage='development')

@@ -256,7 +256,7 @@ def test_modern_dispatch_calls_authenticated_archive_driver(tmp_path, monkeypatc
     monkeypatch.setattr(pack_transport, 'install_modern_recall_transport', lambda *args:
                         events.append('recall_installed'))
     monkeypatch.setattr(pack_transport, '_run_modern', lambda *args: pytest.fail('not live worker'))
-    pack_transport.dispatch_worker(SimpleNamespace(timeout_seconds=300), tmp_path, tmp_path / 'job', 'fewshot')
+    pack_transport.dispatch_worker(SimpleNamespace(kind='pack', timeout_seconds=300), tmp_path, tmp_path / 'job', 'fewshot')
     assert events == [('archive_load', tmp_path / 'src/iteration/pack_transport.py'),
                       'transport_installed', 'recall_installed', 'archived_worker']
 
@@ -303,7 +303,8 @@ def test_promotion_material_reuse_requires_authenticated_validation(tmp_path, ma
 
 
 def test_default_modern_worker_installs_provenance_and_preserves_timeouts(tmp_path, monkeypatch):
-    from src.judge import codex_transport, corrected
+    from src.judge import codex_transport, corrected, judge
+    monkeypatch.setattr(judge, '_build_judge', judge._build_judge)
     from src.iteration.runtime_auth import file_digest
     original_init = type('Client', (), {'__init__': lambda self: None}).__init__
     client = type('FrozenClient', (), {'__init__': original_init})
@@ -315,6 +316,8 @@ def test_default_modern_worker_installs_provenance_and_preserves_timeouts(tmp_pa
     driver_path.write_text('authenticated = True\n')
     monkeypatch.setattr(corrected, '__file__', str(target))
     monkeypatch.setattr(corrected, 'subprocess', SimpleNamespace())
+    monkeypatch.setattr(corrected, 'CodexJudgeClient', type('IsolatedClient', (corrected.CodexJudgeClient,), {}))
+    monkeypatch.setattr(corrected.cache, '_CODE_DIGEST_ALIASES', dict(corrected.cache._CODE_DIGEST_ALIASES))
     monkeypatch.setattr(codex_transport, 'install', codex_transport.install)
     monkeypatch.setattr(pack_transport, 'install_modern_recall_transport', lambda *args: None)
 
@@ -348,7 +351,7 @@ def test_default_modern_worker_installs_provenance_and_preserves_timeouts(tmp_pa
         return module
 
     monkeypatch.setattr(pack_transport, 'load_external_module', load)
-    assert pack_transport.dispatch_worker(SimpleNamespace(timeout_seconds=0), tmp_path,
+    assert pack_transport.dispatch_worker(SimpleNamespace(kind='pack', timeout_seconds=0), tmp_path,
         tmp_path / 'job', 'fewshot') == 'default-worker'
     assert preflights == ['checked']
 
@@ -366,7 +369,7 @@ def test_transport_preflight_stops_before_archived_worker(tmp_path, monkeypatch)
     monkeypatch.setattr(pack_transport, 'install_modern_recall_transport', lambda *args:
                         pytest.fail('retrieval preparation must not start'))
     with pytest.raises(RuntimeError, match='transport configuration unavailable'):
-        pack_transport.dispatch_worker(SimpleNamespace(timeout_seconds=0), tmp_path,
+        pack_transport.dispatch_worker(SimpleNamespace(kind='pack', timeout_seconds=0), tmp_path,
                                        tmp_path / 'job', 'fewshot')
 
 
@@ -381,6 +384,7 @@ def test_saved_reply_judge_resume_does_not_install_live_recall_adapter(tmp_path,
                         lambda *args: events.append('judge_transport'))
     monkeypatch.setattr(pack_transport, 'install_modern_judge_input_transport',
                         lambda *args: events.append('judge_input_transport'))
+    monkeypatch.setattr(pack_transport, 'blind_order_transport', lambda *args: nullcontext())
     monkeypatch.setattr(pack_transport, 'install_modern_recall_transport',
                         lambda *args: pytest.fail('saved replies do not retrieve history'))
     monkeypatch.delenv('DH_LLM_DIRECT_HOSTS', raising=False)
@@ -1679,7 +1683,7 @@ def test_bulk_index_build_preserves_tables_duplicate_ids_and_queries(tmp_path):
                                                         ('same', '新词 空白'), ('empty', '')))]
     source = tmp_path / 'pool.jsonl'
     source.write_text(''.join(json.dumps(row, ensure_ascii=False) + '\n' for row in rows))
-    pool = SimpleNamespace(path=source, rows=rows,
+    pool = SimpleNamespace(path=source, rows=rows, recall_context=False,
                            _latest_situations_by_id={row['id']: set() for row in rows},
                            _latest_profiles_by_id={row['id']: {} for row in rows},
                            _latest_turn_forms_by_id={row['id']: '' for row in rows},

@@ -273,7 +273,8 @@ def test_projection_preserves_all_other_snapshot_identity(projected_source, key,
     target = spec['learning_snapshot'] if side == 'saved' else recipe['learning_snapshot']
     target[key] = value
     save(directory / 'spec.json', spec)
-    with pytest.raises(ConfigError, match='原始数据、用途清单或冻结生成器材料变化'):
+    error = '快照数据版本与配方不符' if key == 'data_ref' else '原始数据、用途清单或冻结生成器材料变化'
+    with pytest.raises(ConfigError, match=error):
         reuse.prepare(recipe, [case], 'source')
 
 

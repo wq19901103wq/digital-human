@@ -19,7 +19,8 @@ def subject():
         candidate_pool_precise_situation=True, candidate_pool_exhaustion_fallback=False,
         candidate_pool_sparse_portable=False)
     calls = []
-    package = SimpleNamespace()
+    from src.generator.fewshot import PreparedPool
+    package = SimpleNamespace(PreparedPool=PreparedPool)
 
     def score(pool, q, candidates, indexed_features, *args, **kwargs):
         identities = [r['id'] for r in candidates]
@@ -41,7 +42,8 @@ def test_expansion_precedes_postings_preserves_exclusions_and_restores_query():
     package, pool, query, calls = subject()
     original = package.rank.score_and_select
     observations = []
-    features = adapter.CandidateTerms(None, Counter(), lambda: pytest.fail('fallback'))
+    reader = SimpleNamespace(closing=False, closed=False)
+    features = adapter.CandidateTerms(reader, Counter(), lambda: pytest.fail('fallback'))
     with adapter.candidate_terms(package), diagnostic.candidate_scope(
             package, full_history=True, observations=observations):
         selected = package.rank.score_and_select(pool, query, [pool.rows[0], pool.rows[2]], features)

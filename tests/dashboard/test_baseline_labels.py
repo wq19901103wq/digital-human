@@ -104,5 +104,5 @@ def test_against_production_uses_production_pointer_in_display(tmp_path):
     assert '本轮对照与当前生产基线一致' in body
     assert '生产基线直接比较' in body
     assert '本轮对照不是当前开发基线' not in body
-    assert '不重复晋级开发版' in report._next_step(run)
+    assert '生产基线对照已保存，结果用于固定验收准入' in report._next_step(run)
     assert '不切换生产基线' in report._adoption_note(run)

@@ -335,7 +335,7 @@ def test_generic_source_audit_uses_instance_roles_not_experiment_name_or_counts(
         counts = Counter()
         def document(self, path):
             return json.loads(path.read_text())
-    spec = {'inputs': {}, 'data_ref': 'd-test', 'generator_ref': 'g-0001',
+    spec = {'kind': 'history_lr_training', 'inputs': {}, 'data_ref': 'd-test', 'generator_ref': 'g-0001',
             'training_total': len(train), 'evaluation_total': len(dev),
             'purpose_snapshot': datasets.snapshot(env.source.directory)}
     assert training_evidence.sources(directory, spec, Evidence())['train'] == train

@@ -1,4 +1,5 @@
 import json
+from contextlib import nullcontext
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -264,6 +265,7 @@ def test_authenticated_archived_dispatch_keeps_cache_only_guard(cached_compariso
                         lambda name, path: cache_only if name == '_digital_human_cache_only' else driver)
     for name in ('install_judge_transport', 'install_modern_judge_input_transport'):
         monkeypatch.setattr(pack_transport, name, lambda *args: None)
+    monkeypatch.setattr(pack_transport, 'blind_order_transport', lambda *args: nullcontext())
     monkeypatch.setattr(pack_transport, 'needs_history_memory', lambda *args: False)
     args = SimpleNamespace(kind='experiment', cache_only=True, time_slice_seconds=None,
                            preflight_cases=None, timeout_seconds=0, workers=4)

@@ -186,6 +186,14 @@ def test_snapshot_entrypoints_authenticate_before_source_execution(env, tmp_path
     source = tmp_path / 'framework'
     (source / 'src').mkdir(parents=True)
     (source / 'src/source_only_fixture.py').write_text('value = 1\n')
+    (source / 'src/generator/fewshot').mkdir(parents=True)
+    (source / 'src/generator/fewshot/__init__.py').write_text('')
+    if entrypoint == 'promotion':
+        from src.iteration import materials
+        from src.iteration.materials import validation
+        validation_file = 'src/iteration/materials/validation.py'
+        (source / validation_file).parent.mkdir(parents=True)
+        (source / validation_file).write_bytes(runtime.Path(validation.__file__).read_bytes())
     directory = env.root / 'experiments/source-only'
     snapshot = runtime.freeze(directory, root=source)
     path = snapshot / 'src/source_only_fixture.py'
@@ -233,6 +241,13 @@ def test_snapshot_entrypoints_authenticate_before_source_execution(env, tmp_path
         monkeypatch.setattr(retrieval_profile, '_frozen_authenticated', execute_source)
         invoke = lambda: retrieval_profile.frozen(SimpleNamespace(snapshot=snapshot))
     else:
+        if changed == 'unchanged':
+            spec = importlib.util.spec_from_file_location('src.iteration.materials._frozen_validation',
+                                                          snapshot / validation_file)
+            archived = importlib.util.module_from_spec(spec)
+            with pack_transport.authenticated_snapshot_imports(snapshot):
+                spec.loader.exec_module(archived)
+            monkeypatch.setattr(materials, 'validation', archived)
         monkeypatch.setattr(cli, 'execute', execute_source)
         invoke = lambda: cli.main(['judge', '--exp', 'source-only',
             '--threshold-reason', 'explicit revised threshold', '--evidence-runtime', str(snapshot)])

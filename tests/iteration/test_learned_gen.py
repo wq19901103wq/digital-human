@@ -23,7 +23,7 @@ def test_feature_mode_keeps_branch_progression_and_retry_resume(tmp_path, monkey
     advances = iter(['smoke', 'development', 'development', 'development_accepted'])
     phases = []
 
-    def advance(name):
+    def advance(name, *, waiting=None):
         assert name == 'test'
         phase = next(advances)
         phases.append(phase)
@@ -32,6 +32,7 @@ def test_feature_mode_keeps_branch_progression_and_retry_resume(tmp_path, monkey
     monkeypatch.setattr(learned_gen.branches, 'advance', advance)
     monkeypatch.setattr(learned_gen.branches, 'round_of', lambda _: {'phase': phases[-1]})
     monkeypatch.setattr(learned_gen.experiment, 'load_experiment', lambda name: private / name)
+    monkeypatch.setattr(learned_gen.experiment, 'spec_of', lambda _: {'candidate_ref': 'g-candidate'})
     monkeypatch.setattr(learned_gen.experiment, 'state_of', lambda _: {})
     prepared = []
     monkeypatch.setattr(learned_gen, 'precompute', lambda *a: prepared.append(a))

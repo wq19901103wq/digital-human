@@ -264,8 +264,7 @@ def test_initialized_retrieval_protects_lifecycle_once_without_per_field_locks(t
     with ExitStack() as stack:
         stack.enter_context(pack_transport.indexed_source_transport(fewshot) if modern
                             else disk_history.disk_storage(few_shot))
-        candidate = (fewshot.open_session(source.directory / 'fewshot_pool.jsonl',
-                                         flags=dict.fromkeys(FLAGS, True))
+        candidate = (fewshot.open_session(source.directory / 'fewshot_pool.jsonl')
                      if modern else retriever(source, FLAGS))
         if modern:
             stack.callback(candidate.close)

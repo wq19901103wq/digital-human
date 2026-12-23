@@ -136,7 +136,8 @@ def test_explicit_fixed_entry_binds_complete_protocol_without_changing_pointers(
     admissions, prepared = [], []
     monkeypatch.setattr(branch_packs.gates, 'require_fixed_entry', lambda *args: admissions.append(args))
     monkeypatch.setattr(branch_packs, 'prepare_batch',
-                        lambda receipt, current, reuse: prepared.append((receipt, current, reuse)) or 'fixed-pack')
+                        lambda receipt, current, reuse, *, cache_only=False:
+                        prepared.append((receipt, current, reuse)) or 'fixed-pack')
     assert branch_packs.prepare_initial('validation', 6, 'old-gen', reuse_original_fixed=True,
         candidate_ref=candidate if explicit else None) == 'fixed-pack'
     receipt, current, source = prepared[0]

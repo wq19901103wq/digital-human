@@ -112,7 +112,9 @@ def test_reviewed_conversation_recipe_preserves_config_and_guards(env, recipe):
     for name in ('group_chat.md', 'friend.md'):
         assert (info['dir'] / 'scenarios' / name).read_bytes() == (env.gdir / 'scenarios' / name).read_bytes()
     guard.require_materials('d-test', [info['dir']])
-    assert training.mechanical_generator('d-test', env.cfg, recipe) == info['id']
+    assert training.generator_with_prompt_recipe('d-test', proposal['development_ref'], recipe) == info['id']
+    inherited = json.loads((env.gdir / 'learning.json').read_text())['evidence_files']
+    assert inherited.items() <= json.loads((info['dir'] / 'learning.json').read_text())['evidence_files'].items()
     generator = ReplyGenerator(load_settings(), info['config'], env.client,
         prompt_root=info['dir'], pool_path=env.source.directory / 'fewshot_pool.jsonl')
     case = env.source.roles['development'][0]
@@ -274,13 +276,28 @@ def test_unchanged_ids_cannot_reuse_changed_sources(env, change, entry):
     assert (env.root / 'pointers.json').read_bytes() == pointers
 
 
-@pytest.mark.parametrize('change', ['persona', 'evidence', 'raw', 'template', 'nested_meta'])
+@pytest.mark.parametrize('change', ['evidence', 'nested_meta'])
+def test_history_or_inventory_change_during_request_blocks_reuse_and_adoption(env, change):
+    directory = create(env)
+    path = (env.gdir.parent / 'g-0001-source.json' if change == 'evidence'
+            else env.gdir / 'scenarios/meta.json')
+    pointers = (env.root / 'pointers.json').read_bytes()
+    env.hook.append(lambda: path.write_text('changed'))
+    runner.run_gen_experiment(directory)
+    count = len(env.calls)
+    assert count > 0 and path.read_text() == 'changed'
+    with pytest.raises(ConfigError):
+        runner.run_gen_experiment(directory)
+    with pytest.raises(ConfigError):
+        promote.promote_gen(directory.name)
+    assert len(env.calls) == count and (env.root / 'pointers.json').read_bytes() == pointers
+
+
+@pytest.mark.parametrize('change', ['persona', 'raw', 'template'])
 def test_mutation_during_request_aborts_without_valid_checkpoint(env, change):
     directory = create(env)
     path = {'persona': env.gdir / 'persona.md',
-            'evidence': env.gdir.parent / 'g-0001-source.json',
-            'raw': env.source.directory / 'messages.jsonl', 'template': env.template,
-            'nested_meta': env.gdir / 'scenarios/meta.json'}[change]
+            'raw': env.source.directory / 'messages.jsonl', 'template': env.template}[change]
     env.hook.append(lambda: path.write_text((path.read_text() if path.exists() else '') + '\nchanged'))
     with pytest.raises(ConfigError, match='变化'):
         runner.run_gen_experiment(directory)

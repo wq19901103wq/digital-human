@@ -91,6 +91,13 @@ def test_group_selected_scope_keeps_original_top_three_and_private_prompt(env, m
     assert rerank_calls[-1] == ([row['id'] for row in rows], 3, 5000)
 
 
+@pytest.fixture(autouse=True)
+def offline_client(monkeypatch):
+    monkeypatch.setenv('DH_LLM_BASE_URL', 'https://example.invalid/api/coding')
+    monkeypatch.setenv('DH_LLM_API_KEY', 'synthetic')
+    monkeypatch.setattr(llm.urllib.request, 'urlopen', lambda *a, **kw: pytest.fail('unexpected request'))
+
+
 @pytest.fixture(params=[(None, None), ('latest3_latest1_v1', None),
                         ('latest3_latest1_v1', 'response_need_v1'),
                         ('latest3_latest1_v1', 'response_scale_v1')])

@@ -140,9 +140,9 @@ def test_workers_share_real_delivery_admission_once(delivered_library, monkeypat
     scans = []
     inspect = delivery.wiki_delivery.inspect
 
-    def counted(paths):
+    def counted(paths, *, selected_jobs=None):
         scans.append(paths)
-        return inspect(paths)
+        return inspect(paths, selected_jobs=selected_jobs)
 
     monkeypatch.setattr(delivery.wiki_delivery, 'inspect', counted)
     with prepared_libraries(ROOT):

@@ -140,7 +140,7 @@ def test_bad_runtime_does_not_prevent_the_other_job_launching(env, monkeypatch):
         write_json(directory / 'state.json', {'status': 'queued'})
     descriptor = jobs.directory(queue[0]) / 'runtime.json'
     write_json(descriptor, {**read_json(descriptor), 'manifest_sha256': 'wrong'})
-    monkeypatch.setattr(scheduler.branches, 'advance', lambda: [])
+    monkeypatch.setattr(scheduler.branches, 'advance', lambda *, waiting=None: [])
     monkeypatch.setattr(scheduler.training, 'pending', lambda: queue)
     commands = []
 
@@ -165,7 +165,7 @@ def test_retry_can_queue_a_standalone_pack(env, monkeypatch):
     job = {'kind': 'pack', 'id': 'standalone'}
     runtime.freeze(jobs.directory(job))
     scheduler.retry(job['kind'], job['id'])
-    monkeypatch.setattr(scheduler.branches, 'advance', lambda: [])
+    monkeypatch.setattr(scheduler.branches, 'advance', lambda *, waiting=None: [])
     monkeypatch.setattr(scheduler.training, 'pending', lambda: [])
     launched = []
 

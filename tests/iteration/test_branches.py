@@ -121,11 +121,13 @@ def tree(tmp_path, monkeypatch):
 
 
 def submit_gen(name, overrides):
-    return branches.submit(name, "gen", "单一改动", overrides=overrides)
+    return branches.submit(name, "gen", "单一改动", overrides=overrides,
+                           smoke=True, stage="fixed_test", auto_adopt=True)
 
 
 def submit_judge(name, overrides):
     return branches.submit(name, "judge", "单一改动", overrides=overrides,
+                           smoke=True, stage="fixed_test", auto_adopt=True,
                            development_pack="pack-calibration-test", validation_pack="pack-validation-test")
 
 
@@ -159,7 +161,8 @@ def test_worker_preflight_forwards_bounds_and_explicit_resume(monkeypatch):
     assert stopped.value.code == 75
     assert calls[0] == ('resume', directory)
     assert calls[1] == ('launch', directory, dict(instance=versions.PRIVATE.name, job='worker-test',
-        workers=4, seconds=360, kind='experiment', time_slice_seconds=600, preflight_cases=24))
+        workers=4, seconds=360, kind='experiment', time_slice_seconds=600, preflight_cases=24,
+        training_preflight_only=False))
 
 
 def test_worker_routes_service_wait_without_clearing_cancellation_early(monkeypatch):
@@ -226,6 +229,7 @@ def test_judge_branch_builds_validation_only_after_development_entry(tree, monke
     (tree / 'judge_eval/pack-validation-test/pack.json').unlink()
     acceptance.seal('d-0001', 2)
     branches.submit('sealed-judge', 'judge', 'human-selected model change',
+                    smoke=True, stage='fixed_test', auto_adopt=True,
                     overrides={'llm': {'model': 'j1'}}, development_pack='pack-calibration-test')
     jobs = branches.advance()
     assert acceptance.status('d-0001')['consumed'] == 0
@@ -325,9 +329,9 @@ def test_same_field_conflict_does_not_overwrite_winner(tree):
     submit_gen("a", {"llm": {"model": "mA"}})
     submit_gen("b", {"llm": {"model": "mB"}})
     fixed = pass_to_fixed()
-    for job in fixed:
-        finish(job, "adopt")
+    finish(next(job for job in fixed if "-a-" in job["id"]), "adopt")
     branches.advance()
+    assert branches.round_of("b/r-0001")["phase"] == "superseded"
     b = branches.round_of("b/r-0002")
     assert b["phase"] == "conflict" and "config.llm.model" in b["reason"]
     assert versions.current_generator("production")["config"]["llm"]["model"] == "mA"
@@ -410,10 +414,12 @@ def test_active_old_round_is_not_rewritten_on_new_production(tree, monkeypatch):
     ptr = versions.load_pointers()
     ptr["production_gen"] = new
     versions.save_pointers(ptr)
-    monkeypatch.setattr("src.infrastructure.storage.locked", lambda path: True)
-    assert branches.advance() == []
+    monkeypatch.setattr(branches.job_status, "locked", lambda path: True)
+    waiting = set()
+    assert branches.advance(waiting=waiting) == []
+    assert waiting == {(smoke['kind'], smoke['id'])}
     assert branches.round_of("a/r-0001") == original
-    monkeypatch.setattr("src.infrastructure.storage.locked", lambda path: False)
+    monkeypatch.setattr(branches.job_status, "locked", lambda path: False)
     finish(smoke)
     assert branches.advance()[0]["id"].endswith("r-0002-smoke")
 
@@ -457,7 +463,8 @@ def test_completed_candidate_can_enter_another_fixed_comparison(tree):
     fixed = pass_to_fixed()[0]
     finish(fixed, "reject")
     branches.advance()
-    branches.submit("b", "gen", "同一候选换分支", candidate_ref=proposal["candidate_ref"])
+    branches.submit("b", "gen", "同一候选换分支", candidate_ref=proposal["candidate_ref"],
+                    smoke=True, stage="fixed_test", auto_adopt=True)
     assert pass_to_fixed()[0]['id'].endswith('-fixed')
     assert experiment.state_of(experiment.load_experiment(fixed['id']))['verdict'] == 'reject'
 
@@ -552,7 +559,7 @@ def test_scheduler_reuses_material_validation_during_preparation(tree, monkeypat
             active.pop()
             events.append('exit')
 
-    def advance(name=None):
+    def advance(name=None, *, waiting=None):
         assert active == [True]
         advanced.append(name)
         if fails:
@@ -719,12 +726,14 @@ def test_case_drain_resume_preserves_successful_requests_and_rounds(tree, monkey
     assert not experiment.state_of(directory)['progress'].get('active_cases')
     saved = (directory / 'cases.jsonl').read_bytes()
     if stop_mode == 'time_slice':
-        assert len(saved.splitlines()) == 4
+        assert len(saved.splitlines()) == 2
     monkeypatch.setattr(parallel, 'wait', original_wait)
     runner.run_gen_experiment(directory, workers=2)
     assert (directory / 'cases.jsonl').read_bytes().startswith(saved)
     assert set(calls.values()) == {1}
-    assert sum(calls.values()) == 48
+    assert set(calls) == {(kind, str(case), model, draw)
+                          for kind in ('gen', 'judge') for case in range(6)
+                          for model in ('m0', 'mA') for draw in range(3)}
     state = experiment.state_of(directory)
     assert state['status'] == 'finished'
     assert state['metrics']['pairs'] == 6 and state['metrics']['failures'] == 0
@@ -862,7 +871,7 @@ def test_judge_pipeline_runs_real_scoring_and_reports_before_promotion(tree, mon
         if stage == "smoke":
             assert len(calls) == 4  # 两版各两题，不做补测
         elif stage == "dev":
-            assert "相对生产版达到固定准入门槛后再进入固定验收" in report._adoption_note(report._load_run(directory))
+            assert "采用状态以分支开发版与推全记录为准" in report._adoption_note(report._load_run(directory))
     assert branches.advance() == []
     assert versions.load_pointers()["production_judge"] != "j-0001"
     assert "本轮已推全" in report._adoption_note(report._load_run(directory))
@@ -909,6 +918,7 @@ def test_judge_legacy_fingerprint_does_not_block_fixed_reuse(tree):
     branches.advance()
     duplicate = versions.create_judge_version(info["config"], {"different": "origin"}, source_dir=info["dir"])
     branches.submit("b", "judge", "同模型换来源", candidate_ref=duplicate,
+                    smoke=True, stage="fixed_test", auto_adopt=True,
                     development_pack="pack-calibration-test", validation_pack="pack-validation-test")
     assert pass_to_fixed()[0]['id'].endswith('-fixed')
     assert experiment.state_of(directory)['verdict'] == 'reject'
@@ -1007,7 +1017,7 @@ def test_development_stage_limit_retains_winner_without_fixed_or_production(tree
     assert state['development']['candidate_ref'] == proposal['candidate_ref']
     assert versions.load_pointers() == before
     assert not list((tree / 'experiments').glob('*-fixed'))
-    next_proposal = submit_gen('limited', {'shots_char_budget': 200})
+    next_proposal = branches.submit('limited', 'gen', '调整示例预算', overrides={'shots_char_budget': 200})
     assert next_proposal['development_ref'] == proposal['candidate_ref']
     assert branches.status()[0]['stage_limit'] == 'development'
     with pytest.raises(ConfigError, match='stage limit'):
@@ -1273,7 +1283,7 @@ def test_revalidate_rejects_branch_without_accepted_development(monkeypatch, tre
 def test_development_pair_reuse_aggregates_once_then_uses_new_judge_for_fixed(tree):
     from src.iteration import development_reuse, measurements, protocol, record_contract
     branches.load_settings()['evaluation']['flip_verification']['extra_rounds_per_version'] = 0
-    p = submit_gen('carry', {'llm': {'model': 'new-generator'}})
+    p = branches.submit('carry', 'gen', '单一改动', overrides={'llm': {'model': 'new-generator'}})
     old = experiment.load_experiment(branches.advance('carry')[0]['id'])
 
     def record(i, b, c):

@@ -145,6 +145,7 @@ def test_full_history_retriever_requires_boundary_and_cannot_downgrade(tmp_path)
     selected = retriever.retrieve(query='问题', chat_name='例子', is_group=False, history_case=case(rows[2]))
     assert selected and all(eligible(r, case(rows[2])) for r in selected)
     gen = object.__new__(ReplyGenerator)
+    gen._cfg, gen._reranker_recall = {}, None
     gen._retriever, gen._max_shots, gen._budget = retriever, 3, 2500
     gen._learned, gen._reranker, gen._selection = None, None, None
     with pytest.raises(HistoryError):

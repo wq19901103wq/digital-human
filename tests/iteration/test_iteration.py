@@ -859,6 +859,8 @@ def test_development_promotion_rejects_invalid_evidence(priv, monkeypatch, mutat
     elif mutation == "failure":
         rows[-1]["status"] = "failed"
     elif mutation == "model":
+        from src.iteration import gates
+        monkeypatch.setattr(gates, 'verify_learning', gates.verify_materials)
         path = priv / "generators" / spec["candidate_ref"] / "persona.md"
         path.chmod(0o644)
         path.write_text("changed")

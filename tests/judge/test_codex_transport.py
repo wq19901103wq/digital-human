@@ -447,8 +447,8 @@ def test_real_frozen_client_rejects_tool_output_without_retry_or_success_cache(
             stdout=json.dumps({'type': 'item.completed', 'item': item}), stderr='')
 
     monkeypatch.setattr(corrected, 'subprocess', SimpleNamespace(run=execute))
-    monkeypatch.setattr(corrected.CodexJudgeClient, 'run', corrected.CodexJudgeClient.run)
-    monkeypatch.setattr(corrected.CodexJudgeClient, '_run', corrected.CodexJudgeClient._run)
+    monkeypatch.setattr(corrected, 'CodexJudgeClient', type('IsolatedClient', (corrected.CodexJudgeClient,), {}))
+    monkeypatch.setattr(cache, '_CODE_DIGEST_ALIASES', dict(cache._CODE_DIGEST_ALIASES))
     monkeypatch.setattr(transport, 'settings', lambda: transport.provider_config({'layers': []}))
     monkeypatch.setattr(tracing, 'note', lambda kind, data: events.append((kind, data)))
     directory = tmp_path / 'diagnostics'

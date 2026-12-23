@@ -169,7 +169,7 @@ def test_runner_overlaps_single_votes_and_reuses_scorers(priv, monkeypatch, work
 
     monkeypatch.setattr(runner, 'build_judge', lambda *args: Scorer())
     runner.run_gen_experiment(directory, workers=workers)
-    assert len(instances) == (2 if workers == 1 else 2 * (workers + 1))
+    assert len(instances) == 2 * workers
     assert len(seen) == 12
     assert len({item[2] for item in seen}) == 2 * workers
     rows, _ = runner._final_records(directory / 'cases.jsonl')
