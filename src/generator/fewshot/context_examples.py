@@ -29,6 +29,24 @@ def messages(context):
                  text=clean(m['text'])) for m in context[-8:]]
 
 
+def same_peer(case, row):
+    chat = case.get('source_span', {}).get('chat_id')
+    if not chat or row['source_span']['chat_id'] != chat:
+        return False
+    if case['chat_type'] == 'private':
+        return True
+    if not case.get('context') or not row.get('context_messages'):
+        return False
+    current, past = case['context'][-1], row['context_messages'][-1]
+    return bool(not current['is_self'] and not past['is_self'] and
+                current['sender'] and current['sender'] == past['sender'])
+
+
+def peer_bonus(case, row, window):
+    age = case['input_cutoff']['timestamp'] - row['source_span']['end_timestamp']
+    return .25 * same_peer(case, row) + .15 * max(0., 1 - age / window)
+
+
 def admission(mode, logits):
     if mode in ('one', 'two', 'three'):
         return min(len(logits), ('one', 'two', 'three').index(mode) + 1)
@@ -81,6 +99,8 @@ def render(gen, rows, tails, group):
             block = identity.examples(block, rows, ids)
             if group and gen._example_instruction:
                 block = apply_example_instruction(block, gen._example_instruction)
+            if gen.focus_reply:
+                block = block.replace('<response>', '<response focus="selected">重点参考以下本人回复的表达，不沿用事实：')
             parts = block.split('</example>')
             require(len(parts) == len(rows) + 1, 'Invalid example boundaries')
             for i, row in enumerate(rows):
@@ -150,33 +170,50 @@ class ContextIndex:
             mask &= ~np.isin(self.chats, case['history_excluded_chat_ids'])
         scores = self.bank @ self.encode(context)
         order = np.argsort(-scores, kind='stable')
+        order = order[mask[order]]
         rows, states, seen = [], [], set()
-        for pos in order[mask[order]]:
-            key = self.ids[pos]
-            if key in excluded:
-                continue
-            row = thaw_value(retriever.reference_examples([key])[0])
-            span = row['source_span']
-            if (row['relationship'] != case['chat_type'] or span['end_timestamp'] >= cutoff
-                    or row['source_provenance'] != 'before_automation_cutoff' or not eligible(row, case)
-                    or blocked.intersection(row['context_message_ids'] + row['reply_message_ids'])):
-                continue
-            draft = tuple(s for s in map(clean, row['reply']) if s)
-            if not draft or draft in seen:
-                continue
-            block, ids = retriever.render_selected([row], max_chars=gen._budget)
-            if ids != [key] or len(block) > gen._budget:
-                continue
-            seen.add(draft)
-            rows.append(row)
-            states.append(dict(messages=context, draft=list(draft)))
-            if len(rows) == 20:
-                break
+
+        def take(positions, limit, peer=False):
+            for pos in positions:
+                if len(rows) >= limit:
+                    break
+                key = self.ids[pos]
+                if key in excluded:
+                    continue
+                ref = retriever.reference_examples([key])[0]
+                if peer and not same_peer(case, ref):
+                    continue
+                row = thaw_value(ref)
+                span = row['source_span']
+                if (row['relationship'] != case['chat_type'] or span['end_timestamp'] >= cutoff
+                        or row['source_provenance'] != 'before_automation_cutoff' or not eligible(row, case)
+                        or blocked.intersection(row['context_message_ids'] + row['reply_message_ids'])):
+                    continue
+                draft = tuple(s for s in map(clean, row['reply']) if s)
+                if not draft or draft in seen:
+                    continue
+                block, ids = retriever.render_selected([row], max_chars=gen._budget)
+                if ids != [key] or len(block) > gen._budget:
+                    continue
+                seen.add(draft)
+                rows.append(row)
+                states.append(dict(messages=context, draft=list(draft)))
+
+        if getattr(gen, 'peer_window', 0):
+            start = case['input_cutoff']['timestamp'] - gen.peer_window
+            take(order[self.chats[order] == case['source_span']['chat_id']], 2, peer=True)
+            # One example can cover both quotas. Unused slots return to semantic recall.
+            old = sum(r['source_span']['end_timestamp'] < start for r in rows)
+            take(order[self.ends[order] >= start], old + 2)
+        take(order, 20)
         self.seal.check()
         return rows, states
 
 
 class ContextGenerator(ReplyGenerator):
+    peer_window = 0
+    focus_reply = False
+
     def __init__(self, settings, config, llm, *, index, scorer, **kwargs):
         switches = dict(config['retriever'])
         policy = switches.pop('candidate_scope')
@@ -186,6 +223,11 @@ class ContextGenerator(ReplyGenerator):
                 'Requires approved replay history and named speakers')
         self.index, self.scorer, self.mode = index, scorer, policy['mode']
         self.mask_numbers = policy.get('mask_example_numbers', False)
+        days = policy.get('peer_recent_days', 0)
+        self.focus_reply = policy.get('focus_reply', False)
+        require(type(days) is int and days >= 0 and type(self.focus_reply) is bool,
+                'Invalid context example options')
+        self.peer_window = days * 86400
 
     def _style_block(self, case, *, constraints=None):
         if self.mode == 'base':
@@ -199,16 +241,20 @@ class ContextGenerator(ReplyGenerator):
         cutoff = min(self.index.before, case['input_cutoff']['timestamp'])
         rows, inputs = self.index.retrieve(self, case, messages(case['context']), blocked, cutoff, excluded)
         scores = self.scorer.score(inputs)
-        ranked = sorted(zip(scores, rows), key=lambda pair: (-pair[0], pair[1]['id']))
+        bonuses = {r['id']: peer_bonus(case, r, self.peer_window) for r in rows} if self.peer_window else {}
+        ranked = sorted(zip(scores, rows), key=lambda pair: (
+            -(pair[0] + bonuses.get(pair[1]['id'], 0)), pair[1]['id']))
         count = admission('one' if self.mode in ('mixed', 'logical') else self.mode,
                           [score for score, _ in ranked])
         selected = [row for _, row in ranked[:count]]
-        tails = {r['id']: list(followup(self._history_sources, r, cutoff, blocked)) for r in selected}
+        tails = {r['id']: [] if self.focus_reply else list(followup(self._history_sources, r, cutoff, blocked))
+                 for r in selected}
         block, ids = render(self, selected, tails, case['chat_type'] == 'group')
         if self.mask_numbers:
             block = mask_example_numbers(block)
         tracing.note('retrieval', dict(enabled=True, selected_ids=ids, rendered=block,
                      mode=self.mode, ranked=[(r['id'], s) for s, r in ranked],
+                     **({'bonuses': bonuses} if bonuses else {}),
                      followups={key: [m['message_id'] for m in tails[key]] for key in ids}))
         return block
 
