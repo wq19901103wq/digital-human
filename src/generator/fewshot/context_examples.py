@@ -68,6 +68,11 @@ def compact(block):
                   replace, block, flags=re.S)
 
 
+def mask_example_numbers(block):
+    block = re.sub(r'(?<!\d)[1-9]\d{5}(?:18|19|20)\d{9}[\dXx](?!\d)', '[证件号]', block)
+    return re.sub(r'(?<!\d)(?:\+?86[ -]?)?1[3-9]\d[ -]?\d{4}[ -]?\d{4}(?!\d)', '[手机号]', block)
+
+
 def render(gen, rows, tails, group):
     identity = gen._builder.identity
     while rows:
@@ -180,6 +185,7 @@ class ContextGenerator(ReplyGenerator):
         require(self._history_sources and self._retriever and self._builder.identity,
                 'Requires approved replay history and named speakers')
         self.index, self.scorer, self.mode = index, scorer, policy['mode']
+        self.mask_numbers = policy.get('mask_example_numbers', False)
 
     def _style_block(self, case, *, constraints=None):
         if self.mode == 'base':
@@ -199,6 +205,8 @@ class ContextGenerator(ReplyGenerator):
         selected = [row for _, row in ranked[:count]]
         tails = {r['id']: list(followup(self._history_sources, r, cutoff, blocked)) for r in selected}
         block, ids = render(self, selected, tails, case['chat_type'] == 'group')
+        if self.mask_numbers:
+            block = mask_example_numbers(block)
         tracing.note('retrieval', dict(enabled=True, selected_ids=ids, rendered=block,
                      mode=self.mode, ranked=[(r['id'], s) for s, r in ranked],
                      followups={key: [m['message_id'] for m in tails[key]] for key in ids}))

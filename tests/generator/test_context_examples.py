@@ -44,6 +44,29 @@ def test_visible_history_only():
     assert compact('<message sender="A" identity="其他人">a\nb</message>') == '[其他人] A: a\n  b'
 
 
+@pytest.mark.parametrize('mask', [False, True])
+def test_three_examples_mask_numbers_after_including_followups(monkeypatch, mask):
+    from src.generator.fewshot import context_examples as examples
+    gen = ContextGenerator.__new__(ContextGenerator)
+    gen.mode, gen.mask_numbers, gen._history_sources = 'three', mask, None
+    rows = [dict(id=k) for k in 'abcd']
+    gen.index = SimpleNamespace(before=15, retrieve=lambda *args: (rows, []))
+    gen.scorer = SimpleNamespace(score=lambda inputs: [2, 3, -2, -1])
+    phone = '139' + '0' * 8
+    document = '999999' + '20000101' + '000X'
+    raw = f'{phone} 20万 <historical_followup>{document} +86 139-0000-0000</historical_followup>'
+    monkeypatch.setattr(examples, 'followup', lambda *args: [])
+    monkeypatch.setattr(examples, 'render', lambda gen, selected, tails, group:
+                        (raw, [row['id'] for row in selected]))
+    observed = {}
+    monkeypatch.setattr(examples.tracing, 'note', lambda key, values: observed.update(values))
+    block = gen._style_block(dict(case_id='q', context=[], chat_type='group',
+                                  context_message_ids=[], reply_message_ids=[], input_cutoff=dict(timestamp=10)))
+    assert observed['selected_ids'] == ['b', 'a', 'd']
+    assert observed['rendered'] == block
+    assert block == ('[手机号] 20万 <historical_followup>[证件号] [手机号]</historical_followup>' if mask else raw)
+
+
 def test_top_k_never_shows_overlapping_or_future_rows():
     case = dict(chat_type='private', source_span=dict(chat_id='same'), history_excluded_chat_ids=['other'],
                 context_message_ids=['q'], reply_message_ids=['target'], input_cutoff=dict(timestamp=10))
