@@ -23,6 +23,13 @@ GROUP_MATCHED_METHOD_PURPOSE = (
     '使用前结合当前上下文判断适用性，不能仅凭历史案例断定当前成因。'
     '示例中简单回应、追问或复读就结束的，不扩写成点评或另一个笑点。</purpose>'
 )
+GROUP_MATCHED_CONTENT_INSTRUCTION = 'group_matched_content_v1'
+GROUP_MATCHED_CONTENT_PURPOSE = (
+    '<purpose>把每个示例的前文和本人回复连起来看，先看本人当时在回谁、回应什么。'
+    '当前话头和条件相符时，优先借用本人回答里的观点、理由、办法、追问或接梗思路。'
+    '原话放在当前对话里仍然贴切，可以直接用。只适用一部分就只借那一点。'
+    '只碰巧提到相同词语时只参考措辞，不必硬套。接住话就停。</purpose>'
+)
 GROUP_MATCHED_METHOD_BOUNDARY = (
     '<boundary>不得复制示例中的具体笑点、数字、人物标签或虚构关系；'
     '不得把历史人物、经历、事件、状态或操作当成本轮事实，也不据此声称本人做过、看过或试过；'
@@ -32,6 +39,11 @@ GROUP_EXAMPLE_PURPOSES = {
     GROUP_EXAMPLE_INSTRUCTION: GROUP_EXAMPLE_PURPOSE,
     GROUP_ANSWER_MATCHED_INSTRUCTION: GROUP_ANSWER_MATCHED_PURPOSE,
     GROUP_MATCHED_METHOD_INSTRUCTION: GROUP_MATCHED_METHOD_PURPOSE,
+    GROUP_MATCHED_CONTENT_INSTRUCTION: GROUP_MATCHED_CONTENT_PURPOSE,
+}
+GROUP_EXAMPLE_TRUST = {
+    GROUP_MATCHED_METHOD_INSTRUCTION: 'style_and_applicable_methods',
+    GROUP_MATCHED_CONTENT_INSTRUCTION: 'style_and_applicable_content',
 }
 GROUP_EXAMPLE_CONTEXT = 'group_recent_turns_v1'
 GROUP_EXAMPLE_LATEST_TURN = 'group_latest_turn_v1'
@@ -39,8 +51,8 @@ GROUP_EXAMPLE_LATEST_TURN = 'group_latest_turn_v1'
 
 def apply_example_instruction(block, policy):
     block = re.sub(r'<purpose>[^<]*</purpose>', GROUP_EXAMPLE_PURPOSES[policy], block, count=1)
-    if policy == GROUP_MATCHED_METHOD_INSTRUCTION:
-        block = block.replace('trust="style_only"', 'trust="style_and_applicable_methods"', 1)
+    if policy in GROUP_EXAMPLE_TRUST:
+        block = block.replace('trust="style_only"', f'trust="{GROUP_EXAMPLE_TRUST[policy]}"', 1)
         block = re.sub(r'<boundary>[^<]*</boundary>', GROUP_MATCHED_METHOD_BOUNDARY, block, count=1)
     return block
 

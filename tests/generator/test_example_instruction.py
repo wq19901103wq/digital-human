@@ -98,6 +98,25 @@ def test_actual_requests_keep_examples_and_private_bytes(setup, chat_type, polic
     assert case == original
 
 
+@pytest.mark.parametrize('chat_type', ['private', 'group'])
+def test_content_guidance_keeps_context_reply_and_fact_boundaries(setup, chat_type):
+    generator, client = setup
+    case = {'case_id': 'current', 'chat_type': chat_type, 'context': [
+        {'sender': '顾客', 'text': '下周来吗', 'is_self': False}]}
+    for policy in (POLICY, 'group_matched_content_v1'):
+        generator(policy).generate(case, forced_reply=True)
+    original, candidate = client.calls
+    expected = deepcopy(original)
+    if chat_type == 'group':
+        body = candidate[1]['content']
+        purpose = body[body.index('<purpose>'):body.index('</purpose>') + len('</purpose>')]
+        assert '前文和本人回复' in purpose and '观点、理由、办法、追问' in purpose
+        expected[1]['content'] = expected[1]['content'].replace(NEW_PURPOSE, purpose, 1).replace(
+            'trust="style_only"', 'trust="style_and_applicable_content"', 1).replace(
+            OLD_BOUNDARY, MATCHED_METHOD_BOUNDARY, 1)
+    assert candidate == expected
+
+
 @pytest.mark.parametrize('policy', [True, False, 'unknown'])
 def test_unknown_instruction_rejected_at_initialization(setup, policy):
     generator, _ = setup
