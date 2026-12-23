@@ -114,6 +114,16 @@ def historical_pipeline(engine, snapshot):
         'wiki_revision_batch.py': 'dfa96ff82a3cdb66e279204d9ff1b65a1a32cd63395bbca96b6590ab537aea36'}
 
 
+@pytest.mark.parametrize('engine', HISTORICAL_ENGINES)
+def test_view_helper_preserves_only_exact_previous_revision_bindings(engine):
+    frozen = revision_batch.pipeline(engine) | {'wiki_revision_batch.py': revision_batch.PRE_VIEW_RUNNER_SHA256}
+    assert revision_batch.compatible_pipeline(frozen, engine)
+    frozen['knowledge_view.py'] = revision_batch.MIGRATED_SEMANTIC_PIPELINE['knowledge_view.py']
+    assert revision_batch.compatible_pipeline(frozen, engine)
+    for name in frozen:
+        assert not revision_batch.compatible_pipeline(frozen | {name: 'changed'}, engine)
+
+
 def revision_client(engine):
     if engine == 'roles_v1':
         from test_wiki_revision_roles import RoleClient

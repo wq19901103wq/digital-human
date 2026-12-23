@@ -31,6 +31,8 @@ PRE_CONNECTION_RUNNER_SHA256 = '53c03f095220a29bd1148b73ab1ed55369e9103320d45308
 PRE_OUTPUT_RUNNER_SHA256 = 'fbacd6d41ae62160828bfe45cf7ec69b82751f931aea4a4323f559748823790c'
 # Each entry lists (old, new) transitions oldest-first; the walker maps the
 # current file digest back through every registered generation.
+PRE_VIEW_RUNNER_SHA256 = '31e2778578e73db081fcd9e041be896337b16f895967c29a2b43f2234f886766'
+VIEW_WITH_EVIDENCE_FIELD = '847a38f8d2ed034896bed36a08bf243f5354db6f4baabbc5aa26b0495718d701'
 OUTPUT_IMPLEMENTATION_UPDATES = {
     'wiki_revision.py': [('9f4992d9829ab0047830912183633f23964b7dd64804d8a968607398b715aa06',
                           'd78f4087f4818f2d151e23aa73d7b807ee160d010aa6036169764deda2012672')],
@@ -130,6 +132,10 @@ def compatible_pipeline(frozen, engine):
     current = pipeline(engine)
     if frozen == current:
         return True
+    if current.get('knowledge_view.py') == VIEW_WITH_EVIDENCE_FIELD:
+        prior = current | {Path(__file__).name: PRE_VIEW_RUNNER_SHA256}
+        if frozen == prior or frozen == (prior | {'knowledge_view.py': MIGRATED_SEMANTIC_PIPELINE['knowledge_view.py']}):
+            return True
     current = previous_output_pipeline(current)
     if current is None:
         return False
@@ -165,6 +171,9 @@ def compatible_pipeline(frozen, engine):
 
 def previous_output_pipeline(current):
     previous = dict(current)
+    # Revision never calls the new evidence_field helper. Keep all other digests exact.
+    if previous.get('knowledge_view.py') == VIEW_WITH_EVIDENCE_FIELD:
+        previous['knowledge_view.py'] = MIGRATED_SEMANTIC_PIPELINE['knowledge_view.py']
     name = Path(wiki_revision_output.__file__).name
     if previous.pop(name, None) != sha256_file(Path(wiki_revision_output.__file__)):
         return None

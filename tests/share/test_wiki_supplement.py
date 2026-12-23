@@ -14,7 +14,7 @@ from src.share.wiki import wiki_supplement as supplement
 from src.infrastructure.config import sha256_file
 from src.infrastructure.storage import read_json
 from src.infrastructure.storage import write_json
-from test_wiki_batch import pre_feedback_pipeline
+from test_wiki_batch import pre_feedback_pipeline, registered_pipeline
 from test_wiki_repair import row, source
 
 
@@ -177,6 +177,9 @@ def test_scope_two_pass_cache_nonperson_root_and_locator_only_exports(tmp_path):
 @pytest.mark.parametrize('object_workers', [1, 3])
 @pytest.mark.parametrize('pre_feedback', [False, True])
 def test_supplement_resume_and_frozen_source_checks(tmp_path, monkeypatch, object_workers, pre_feedback):
+    if pre_feedback:
+        frozen_runtime = registered_pipeline(supplement.pipeline())
+        monkeypatch.setattr(supplement, 'pipeline', lambda: frozen_runtime)
     library = tmp_path / 'wiki'
     (library / 'groups').mkdir(parents=True)
     (library / 'topics').mkdir()
@@ -218,6 +221,9 @@ def test_supplement_resume_and_frozen_source_checks(tmp_path, monkeypatch, objec
 def test_supplement_service_block_preserves_parallel_body_and_resumes_only_gap(
         tmp_path, monkeypatch, failed_kind, pre_service):
     from src.judge import codex_transport
+    if pre_service:
+        frozen_runtime = registered_pipeline(supplement.pipeline())
+        monkeypatch.setattr(supplement, 'pipeline', lambda: frozen_runtime)
     library = tmp_path / 'wiki'
     (library / 'groups').mkdir(parents=True)
     (library / 'topics').mkdir()

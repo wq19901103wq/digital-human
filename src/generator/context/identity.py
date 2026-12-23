@@ -4,7 +4,6 @@ from html import escape
 from xml.etree import ElementTree as ET
 
 from src.infrastructure.config import ConfigError
-from .reply_source import prefix as source_prefix
 
 POLICY = 'named-self-v1'
 QUOTE_POLICY = 'group-visible-quote-v1'
@@ -35,6 +34,8 @@ class NamedIdentity:
         return '本人' if flag is True else '其他人' if flag is False else '身份未标明'
 
     def text(self, text, context, *, quote_policy=None):
+        from .reply_source import prefix as source_prefix
+
         def quote(match):
             name, content = match.groups()
             # A quote must match a visible source message. A matching display
@@ -65,6 +66,8 @@ class NamedIdentity:
         return _RPA_QUOTE.sub(observed_quote, rendered) if quote_policy == QUOTE_POLICY else rendered
 
     def line(self, message, context, *, quote_policy=None):
+        from .reply_source import prefix as source_prefix
+
         return (source_prefix(message) + f'[{self.role(message)}] {message.get("sender", "?")}: '
                 f'{self.text(message.get("text", ""), context, quote_policy=quote_policy)}')
 
