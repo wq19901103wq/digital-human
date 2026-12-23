@@ -90,7 +90,12 @@ def service_failure_reason(error):
 
 def _plain_429(detail):
     errors = detail.get('service_errors', [])
-    return (not set(detail.get('signals', [])) - {'rate_limit'} and not detail.get('tool_events')
+    extra = set(detail.get('signals', [])) - {'rate_limit'}
+    catalog_timeout = (detail.get('terminal_signals') == ['rate_limit']
+                       and extra == {'model_catalog_error', 'request_timeout'}
+                       and extra == set(detail.get('stderr_signals', []))
+                       and not detail.get('connection_errors'))
+    return ((not extra or catalog_timeout) and not detail.get('tool_events')
             and not detail.get('failure_kind') and bool(errors)
             and all(item.get('http_statuses') == [429]
                     and item.get('code') in (None, 'rate_limit_exceeded') for item in errors))

@@ -422,7 +422,7 @@ def test_tool_diagnostics_use_frozen_detection_without_private_payloads(event_ty
 
 
 @pytest.mark.parametrize('outcome', ['recovered', 'limited', 'quota', 'budget',
-                                     'adaptive', 'consecutive', 'shared', 'speedup', 'fixed'])
+                                     'adaptive', 'consecutive', 'shared', 'speedup', 'fixed', 'catalog'])
 def test_worker_may_retry_one_plain_429_through_original_budget(tmp_path, monkeypatch, outcome):
     from contextlib import nullcontext
     from src.iteration import control, pack_transport, worker_budget
@@ -432,7 +432,7 @@ def test_worker_may_retry_one_plain_429_through_original_budget(tmp_path, monkey
     monkeypatch.setattr(worker_budget.time, 'sleep', lambda s: clock.__setitem__(0, clock[0] + s))
     monkeypatch.setattr(control, 'check', lambda *args: None)
     monkeypatch.setattr(control, 'request', nullcontext)
-    adaptive = outcome in {'adaptive', 'consecutive', 'shared', 'speedup'}
+    adaptive = outcome in {'adaptive', 'consecutive', 'shared', 'speedup', 'catalog'}
     monkeypatch.setenv('DH_WORKER_RETRY_SINGLE_429', '0' if adaptive else '1')
     monkeypatch.setenv('DH_WORKER_ADAPTIVE_429', '1' if adaptive else '0')
 
@@ -440,14 +440,15 @@ def test_worker_may_retry_one_plain_429_through_original_budget(tmp_path, monkey
         if argv == ['codex', '--version']:
             return subprocess.CompletedProcess(argv, 0, stdout='codex-cli ' + transport.CLI_VERSION)
         calls.append((clock[0], kwargs['input']))
-        if (outcome in {'speedup', 'fixed'} or (outcome == 'recovered' and len(calls) == 2)
+        if (outcome in {'speedup', 'fixed'} or (outcome in {'recovered', 'catalog'} and len(calls) == 2)
                 or (outcome == 'adaptive' and len(calls) % 2 == 0)):
             Path(argv[argv.index('--output-last-message') + 1]).write_text('{"ok":true}')
             return subprocess.CompletedProcess(argv, 0, stdout='', stderr='')
         error = {'status_code': 429, 'message': 'HTTP 429 Too Many Requests'}
         if outcome == 'quota':
             error['code'] = 'insufficient_quota'
-        return subprocess.CompletedProcess(argv, 1, stderr='',
+        warning = 'failed to refresh available models: timeout' if outcome == 'catalog' else ''
+        return subprocess.CompletedProcess(argv, 1, stderr=warning,
             stdout=json.dumps({'type': 'turn.failed', 'error': error}))
 
     monkeypatch.setattr(corrected, 'subprocess', SimpleNamespace(run=execute))
@@ -462,9 +463,12 @@ def test_worker_may_retry_one_plain_429_through_original_budget(tmp_path, monkey
         if outcome in {'speedup', 'fixed'}:
             for i in range(21):
                 assert client.run(str(i)) == '{"ok":true}'
-        elif outcome == 'recovered':
+        elif outcome in {'recovered', 'catalog'}:
             assert client.run('same') == '{"ok":true}'
             transport.check_available(corrected)
+            if outcome == 'catalog':
+                report = json.loads(next((tmp_path / 'worker_budgets').glob('*.json')).read_text())
+                assert report['judge_backoffs'][0]['interval_seconds'] == 20
         elif outcome == 'budget':
             with pytest.raises(control.StopRequested, match='worker_request_budget_exhausted'):
                 client.run('same')
@@ -487,6 +491,21 @@ def test_worker_may_retry_one_plain_429_through_original_budget(tmp_path, monkey
         assert calls == ([(0, 'same')] if outcome in {'quota', 'budget', 'shared'}
                          else [(0, 'same'), (60, 'same')])
     assert json.loads(next((tmp_path / 'worker_budgets').glob('*.json')).read_text())['admitted_requests'] == len(calls)
+
+
+@pytest.mark.parametrize('message,code,warning', [
+    ('HTTP 429 request timed out', None, ''),
+    ('HTTP 429', 'insufficient_quota', ''),
+    ('HTTP 429', None, ' unauthorized'),
+    ('HTTP 429', None, ' certificate verify failed'),
+    ('HTTP 429 and HTTP 503', None, ''),
+    ('', None, ' HTTP 429'),
+])
+def test_catalog_timeout_does_not_mask_other_failures(message, code, warning):
+    result = subprocess.CompletedProcess([], 1,
+        stdout=json.dumps({'type': 'turn.failed', 'error': {'message': message, 'code': code}}),
+        stderr='failed to refresh available models: timeout' + warning)
+    assert not transport._plain_429(transport.failure_details(result))
 
 
 def test_agent_text_mentioning_tools_is_not_a_tool_event():
