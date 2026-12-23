@@ -154,7 +154,7 @@ def submit_saved_branch(saved, monkeypatch):
     monkeypatch.setattr(branches, 'load_settings', experiment.load_settings)
     write_json(saved.root / 'judge_eval/pack-calibration-test/pack.json', saved.pack)
     write_json(saved.root / 'judge_eval/pack-validation-test/pack.json', saved.pack)
-    return branches.submit('saved', 'judge', 'reuse saved observations',
+    return branches.submit('saved', 'judge', 'reuse saved observations', smoke=True,
         candidate_ref=saved.candidate['id'], development_pack='pack-calibration-test',
         validation_pack='pack-validation-test', saved_draw_manifest=str(saved.path))
 
@@ -362,7 +362,7 @@ def test_rebased_replay_rejects_source_change_after_loading(saved):
     path = saved.baseline['dir'] / 'prompt.md'
     path.chmod(0o644)
     path.write_text('changed')
-    with pytest.raises(ConfigError, match='材料变化'):
+    with pytest.raises(ConfigError, match='冻结输入变化'):
         player.get(saved.pack['rows'][0], 0, None)
 
 

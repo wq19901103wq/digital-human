@@ -1195,7 +1195,10 @@ def test_frozen_candidate_resume_reuses_version_and_formal_stage(tree, monkeypat
     assert proposal['candidate_ref'] == candidate and proposal['development_ref'] == base
     assert proposal['basis']['data'] == 'd-0001'
     assert len(list((tree / 'branches/frozen/revisions').glob('*.json'))) == 1
-    for changes in ({'base': candidate}, {'data': 'd-0002'}, {'stage': 'development'},
+    assert learned_gen.prepare(output, **{**args, 'stage': 'development'}) == candidate
+    assert read_json(tree / 'branches/frozen/state.json')['stage_limit'] == 'development'
+    assert learned_gen.prepare(output, **args) == candidate
+    for changes in ({'base': candidate}, {'data': 'd-0002'}, {'stage': 'unknown'},
                     {'candidate': base}, {'model': tmp_path / 'model'}):
         with pytest.raises(ConfigError):
             learned_gen.prepare(output, **{**args, **changes})
@@ -1223,10 +1226,11 @@ def test_workflow_resume_keeps_one_revision_and_versions_ranker(tree, monkeypatc
             else:
                 shutil.copyfile(path, dest)
         write_json(output / 'ranker/model.json', {'model': 'trained'})
-        write_json(output / 'ranker/provenance.json', {'proof': 'synthetic'})
+        write_json(output / 'ranker/provenance.json', {'model_directory': str(model.resolve())})
         return output
     monkeypatch.setattr(learned_gen.learned_sources, 'deploy', deploy)
-    monkeypatch.setattr(branches, '_accepted_source', lambda *a: {'candidate_ref': base, 'basis': basis})
+    monkeypatch.setattr(branches, '_accepted_source', lambda name, *a: {
+        'candidate_ref': base, 'basis': basis, 'branch': name})
     args = dict(model=tmp_path / 'model', base=base, source_branch=from_branch, name='learned', data='d-0001')
     first = learned_gen.prepare(tmp_path / 'workflow', **args)
     assert learned_gen.prepare(tmp_path / 'workflow', **args) == first
@@ -1239,7 +1243,7 @@ def test_workflow_resume_keeps_one_revision_and_versions_ranker(tree, monkeypatc
     jobs = branches.advance('learned')
     assert jobs and all('learned' in job['id'] for job in jobs)
     assert read_json(tree / 'branches/unrelated/state.json')['rounds'] == []
-    with pytest.raises(ConfigError, match='baseline changed'):
+    with pytest.raises(ConfigError, match='Existing branch differs'):
         learned_gen.prepare(tmp_path / 'other', **{**args, 'base': first})
     # A source's production promotion changes its basis, but the existing
     # model run can still resume the exact candidate frozen by its proposal.
@@ -1253,8 +1257,10 @@ def test_workflow_resume_keeps_one_revision_and_versions_ranker(tree, monkeypatc
     monkeypatch.setattr(versions, 'create_generator_version', forbidden)
     frozen = dict(candidate=first, base=base, name='learned', data='d-0001')
     assert learned_gen.prepare(output, **frozen) == first
+    assert learned_gen.prepare(output, **frozen, stage='fixed_test') == first
+    assert read_json(tree / 'branches/learned/state.json')['stage_limit'] == 'fixed_test'
     assert (output / 'manifest.json').read_bytes() == manifest_bytes
     for changes in ({'base': first}, {'candidate': base}, {'name': 'missing'},
-                    {'data': 'd-0002'}, {'stage': 'fixed_test'}):
+                    {'data': 'd-0002'}, {'stage': 'invalid'}):
         with pytest.raises(ConfigError):
             learned_gen.prepare(output, **{**frozen, **changes})

@@ -76,7 +76,8 @@ def test_registration_rejects_changed_parent_conditions(parents, change):
             altered['inherited']['config']['threshold'] = .99
         else:
             altered['inherited']['config_sha256'] = '0' * 64
-        save(versions.PRIVATE / 'judge_training' / 'utterance' / 'spec.json', altered)
+        study = read(versions.judge_dir(trained_ref)['dir'] / 'source_judge.json')['study']
+        save(versions.PRIVATE / 'judge_training' / study / 'spec.json', altered)
     else:
         target = versions.judge_dir(baseline_ref if change == 'asset' else trained_ref)['dir']
         target.chmod(0o755)

@@ -969,6 +969,7 @@
     "tests/iteration/test_wiki_search_supplement.py",
     "tests/iteration/test_wiki_search_training.py",
     "tests/iteration/test_wiki_supplement.py",
+    "tests/iteration/test_wiki_supplement_training.py",
     "tests/iteration/test_worker_budget.py",
     "tests/judge/test_citation_cues.py",
     "tests/judge/test_clarification_crosses.py",

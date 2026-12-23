@@ -88,8 +88,9 @@ def test_feature_breakdown_deduplicates_flags_and_does_not_double_count_overall_
             human_flagged=0, generated_flagged=1, helped_when_present=1, harmed_when_present=0)
 
 
-def verified_observation(status, with_background=False, output_variant=None, semantic_variant=False):
-    blind = {'relationship': 'group', 'option_A': ['我去过'], 'option_B': ['你去过吗'],
+def verified_observation(status, with_background=False, output_variant=None, semantic_variant=False,
+                         *, blind=None, base=.8):
+    blind = blind or {'relationship': 'group', 'option_A': ['我去过'], 'option_B': ['你去过吗'],
              'context_original': ['<context><message role="other">我去过</message></context>']}
     if with_background:
         blind['background'] = dict(lookup_mode='judge_self_wiki_v1',
@@ -100,8 +101,9 @@ def verified_observation(status, with_background=False, output_variant=None, sem
     payload = background_features.build_input(blind, blind.get('background',
         {'identities': [], 'facts': []}))
     proposed = response()
-    proposed['option_A']['attribution_checks'] = [dict(claim='我去过',
-        claim_mode='self_continuation', context_owner='other', context_refs=['context:0:0'],
+    other = next(row['ref'] for row in payload['context'] if row['role'] == 'other')
+    proposed['option_A']['attribution_checks'] = [dict(claim=blind['option_A'][0],
+        claim_mode='self_continuation', context_owner='other', context_refs=[other],
         alignment='owner_shift', reason='接续了其他人的经历')]
     attribution = {'context_attribution': []}
     verified = deepcopy(proposed)
@@ -110,8 +112,8 @@ def verified_observation(status, with_background=False, output_variant=None, sem
     if status == 'not_required':
         proposed['option_A']['attribution_checks'] = []
         attribution = verified = None
-    final, decision = ownership.decide_verified(.8, proposed, verified, payload)
-    op = observation('A', .8, final)
+    final, decision = ownership.decide_verified(base, proposed, verified, payload)
+    op = observation('A', base, final)
     op['events'][0]['data']['blind_case'] = blind
     client = dict(ownership_policy=ownership.VERIFIED_POLICY, ownership_stage='proposal',
                   ownership_adapter='a' * 64)

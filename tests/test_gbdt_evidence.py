@@ -475,7 +475,7 @@ def test_direct_gbdt_rejects_policy_only_derivation(direct_study, tmp_path):
         config = audit.read(derived / 'config.json')
         config[field] = value
         save(derived / 'config.json', config)
-        with pytest.raises(ConfigError, match='direct GBDT candidate policy'):
+        with pytest.raises(ConfigError, match='Judge background 必须显式冻结'):
             learning_guard.require_materials(audit.read(directory / 'spec.json')['data_ref'], [derived])
 
 

@@ -56,7 +56,7 @@ def test_dispatch_and_asset_binding(saved, case):
         FusionJudge({**cfg, 'fusion_file': '../fusion.json'}, directory)
     (directory / 'fusion.json').chmod(0o644)
     (directory / 'fusion.json').write_text('{}')
-    with pytest.raises(ConfigError, match='学习材料变化'):
+    with pytest.raises(ConfigError, match='冻结输入变化'):
         judge.is_ai(case, ['九点'])
     with pytest.raises(ConfigError, match='资产不匹配'):
         FusionJudge(cfg, directory)

@@ -211,9 +211,11 @@ def test_selector_scores_training_features_and_reuses_both_caches(tmp_path, monk
                                          count=2, budget=2500)
     assert sum(prompt.startswith(concern.INSTRUCTION) for prompt in calls) == int(enabled)
     count = len(calls)
+    assert len(checks) == 3 + 2 * count
+    checks.clear()
     assert selector.select(target, examples, count=2, budget=2500, retriever=Renderer(),
                            check=lambda: checks.append(True)) == selected
-    assert len(calls) == count and len(checks) == 4
+    assert len(calls) == count and len(checks) == 3
 
 
 def test_concern_comparison_seals_inputs_and_reuses_complete_run(tmp_path, monkeypatch):

@@ -145,5 +145,8 @@ def test_missing_independent_rounds_do_not_count_as_confirmation():
     assert records[0]['baseline_identified_final'] is True
     assert records[0]['candidate_identified_final'] is False
     assert tuning._initial_summary(records)['pending_confirmation'] == 0
-    with pytest.raises(ConfigError):
-        tuning.comparison_records(rows, index, [], [], [], 0)
+    single = tuning.comparison_records(rows, index, [False, True], [True, True], [.8, .8], 0)
+    assert single[0]['baseline_votes'] == [False] and single[0]['candidate_votes'] == [True]
+    assert tuning._initial_summary(single)['pending_confirmation'] == 0
+    with pytest.raises(ConfigError, match='zero .* or two extra rounds'):
+        tuning.comparison_records(rows, index, [], [], [], 1)

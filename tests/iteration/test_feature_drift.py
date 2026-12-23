@@ -1,4 +1,3 @@
-from copy import deepcopy
 from types import SimpleNamespace
 
 import numpy as np
@@ -12,6 +11,7 @@ from src.judge.scoring import ownership
 from scripts.evaluate_judge import cmd_feature_drift
 from test_identity_ablation import prepared, refined_study, study, case, layout, pair
 from test_gbdt_judge import document
+from test_ownership_report import verified_observation
 
 
 @pytest.fixture
@@ -101,15 +101,14 @@ def test_verified_ownership_is_replayed_separately_from_nonzero_gbdt_score(saved
     left[0, 0] = 1
     base = float(scorer.probability_a(left, right)[0])
     assert .5 < base < 1
-    proposed = dict(option_A=dict(attribution_checks=[dict(claim_mode='self_continuation',
-        context_owner='other', alignment='owner_shift', context_refs=['context:0:0'])]),
-        option_B=dict(attribution_checks=[]))
-    payload = dict(context=[dict(ref='context:0:0', role='other')])
-    verified = deepcopy(proposed)
-    probability, decision = ownership.decide_verified(base, proposed, verified, payload)
-    operation['events'].insert(-1, dict(kind='ownership_features', data=dict(input=payload,
-        parsed=proposed, verified=verified, decision=decision)))
-    operation['events'][-1]['data'].update(small_model_probability_a=probability, identified_ai=True)
+    blind = operation['events'][0]['data']['blind_case']
+    evidence = verified_observation('confirmed', blind=blind, base=base)['events'][1:]
+    operation['events'][-1:-1] = evidence
+    decision = evidence[0]['data']['decision']
+    probability = decision['probability_a']
+    assert probability < .5
+    operation['events'][-1]['data'].update(small_model_probability_a=probability, human_option='B',
+                                           identified_ai=True)
     operation['result']['identified_ai'] = True
     if damage == 'raw_probability':
         decision['base_probability_a'] += .01
@@ -130,16 +129,15 @@ def test_verified_ownership_is_replayed_separately_from_nonzero_gbdt_score(saved
     write_json(saved_cross.judge / 'config.json', config)
     second = source / 'traces' / f'{2:032x}.json'
     trace = read_json(second)
-    empty = dict(option_A=dict(attribution_checks=[]), option_B=dict(attribution_checks=[]))
-    _, unchanged = ownership.decide_verified(.5, empty, None, payload)
-    trace['operations'][0]['events'].insert(-1, dict(kind='ownership_features',
-        data=dict(input=payload, parsed=empty, verified=None, decision=unchanged)))
+    events = trace['operations'][0]['events']
+    events[-1:-1] = verified_observation('not_required',
+        blind=events[0]['data']['blind_case'], base=.5)['events'][1:]
     write_json(second, trace)
     report['evidence'][str(second.resolve())] = sha256_file(second)
     write_json(report_path, report)
     output = versions.PRIVATE / 'analysis' / 'cross'
     if damage:
-        with pytest.raises(ConfigError, match='归属纠正无法'):
+        with pytest.raises(ValueError, match='saved ownership decision differs from evidence recomputation'):
             drift.run(source, saved_cross.ablation, output)
         assert not output.exists()
     else:
