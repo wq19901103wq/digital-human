@@ -178,7 +178,7 @@ def history_memory_lane(output, *, required=True):
     state('waiting')
     try:
         with ExitStack() as stack:
-            with history_queue_waiter():
+            with history_queue_waiter(), _scheduling.history_admission_turn(output):
                 while slot is None:
                     control.check(output)
                     for index in range(capacity):
@@ -1795,7 +1795,7 @@ def history_queue_transport(args, snapshot, directory, driver):
         driver.case_time_slice = bounded
     try:
         write_once_json(directory / 'queue_transports' / (uuid.uuid4().hex + '.json'),
-            dict(schema=1, policy='contended_history_handoff_v1', runtime_ref=snapshot.name,
+            dict(schema=1, policy='fifo_history_handoff_v2', runtime_ref=snapshot.name,
                  bootstrap_sha256=sha256_file(Path(__file__)),
                  scheduling_sha256=sha256_file(Path(_scheduling.__file__)),
                  archive_driver_sha256=sha256_file(Path(driver.__file__)),

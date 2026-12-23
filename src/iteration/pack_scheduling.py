@@ -1,10 +1,11 @@
 """Scheduling for frozen case workers. Resolve business imports inside the active archive."""
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 import fcntl
 from functools import wraps
 from itertools import islice
 import math
 from pathlib import Path
+from tempfile import NamedTemporaryFile
 from threading import Lock
 import time
 
@@ -91,6 +92,39 @@ def history_queue_waiter():
             yield
         finally:
             fcntl.flock(stream, fcntl.LOCK_UN)
+
+
+@contextmanager
+def history_admission_turn(output):
+    """Only the oldest live waiter may compete for a history slot."""
+    from src.iteration import control, versions
+    from src.iteration.storage import file_lock
+
+    queue = versions.PRIVATE.parent / '.history_memory.queue'
+    with ExitStack() as lifetime:
+        # Register atomically. Later arrivals cannot appear in this snapshot.
+        with file_lock(queue / 'register.lock'):
+            ahead = list(queue.glob('*.ticket'))
+            ticket = lifetime.enter_context(NamedTemporaryFile(dir=queue, suffix='.ticket', delete=False))
+            lifetime.callback(Path(ticket.name).unlink, missing_ok=True)
+            fcntl.flock(ticket, fcntl.LOCK_EX)
+        for path in ahead:
+            try:
+                predecessor = path.open('r+b')
+            except FileNotFoundError:
+                continue
+            with predecessor:
+                while True:
+                    control.check(output)
+                    try:
+                        fcntl.flock(predecessor, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    except BlockingIOError:
+                        time.sleep(.1)
+                    else:
+                        # An unlinked ticket is normal. A crash can leave its name.
+                        path.unlink(missing_ok=True)
+                        break
+        yield
 
 
 def history_queue_contended():

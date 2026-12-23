@@ -21,7 +21,7 @@ def queue_root(tmp_path, monkeypatch):
 
 
 def _waiter_process(ready):
-    with pack_transport.history_queue_waiter():
+    with pack_transport.history_queue_waiter(), pack_transport._scheduling.history_admission_turn(versions.PRIVATE):
         ready.set()
         Event().wait(30)
 
@@ -41,6 +41,65 @@ def test_waiter_witness_counts_all_processes_and_clears_after_crash(queue_root):
         process.join(5)
     assert not process.is_alive()
     assert not pack_transport.history_queue_contended()
+
+
+def test_later_worker_cannot_take_a_free_slot_before_the_older_waiter(queue_root, monkeypatch):
+    first, second = queue_root / 'first', queue_root / 'second'
+    waiting, release, checked, overtook = Event(), Event(), Event(), Event()
+    original = control.check
+    order = []
+
+    def check(directory=None):
+        if directory == first:
+            waiting.set()
+            assert release.wait(5)
+        elif directory == second:
+            checked.set()
+        original(directory)
+
+    def run(directory):
+        with pack_transport.history_memory_lane(directory):
+            order.append(directory)
+            if directory == second:
+                overtook.set()
+
+    monkeypatch.setattr(control, 'check', check)
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        older = pool.submit(run, first)
+        try:
+            assert waiting.wait(5)
+            later = pool.submit(run, second)
+            assert checked.wait(5)
+            assert not overtook.wait(.2)
+        finally:
+            release.set()
+        older.result(timeout=5)
+        later.result(timeout=5)
+    assert order == [first, second]
+    assert not pack_transport.history_queue_contended()
+
+
+def test_cancel_behind_waiter_and_recover_after_its_process_exits(queue_root):
+    context = multiprocessing.get_context('fork')
+    ready = context.Event()
+    process = context.Process(target=_waiter_process, args=(ready,))
+    process.start()
+    try:
+        assert ready.wait(5)
+        cancelled = queue_root / 'cancelled'
+        cancelled.mkdir(parents=True)
+        control.cancel(cancelled)
+        with pytest.raises(control.StopRequested, match='cancelled'):
+            with pack_transport.history_memory_lane(cancelled):
+                pytest.fail('cancelled worker took a slot')
+        assert read_json(cancelled / 'memory_lane.json')['phase'] == 'idle'
+    finally:
+        process.terminate()
+        process.join(5)
+    assert not process.is_alive()
+    with pack_transport.history_memory_lane(queue_root / 'resumed'):
+        assert not pack_transport.history_queue_contended()
+    assert not list((queue_root.parent / '.history_memory.queue').glob('*.ticket'))
 
 
 @pytest.mark.parametrize('contended', [False, True])
@@ -135,6 +194,7 @@ def test_archived_driver_gets_queue_policy_without_changing_snapshot(queue_root,
     assert driver.history_memory_lane is original_lane and driver.case_time_slice is original_slice
     assert driver_path.read_bytes() == frozen
     receipt = read_json(next((directory / 'queue_transports').glob('*.json')))
+    assert receipt['policy'] == 'fifo_history_handoff_v2'
     assert receipt['cooperative'] and receipt['runtime_ref'] == snapshot.name
 
 
