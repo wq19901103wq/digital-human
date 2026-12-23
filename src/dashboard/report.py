@@ -165,6 +165,8 @@ def _generator_pipeline(config: dict) -> str:
                      'logical': '三路选稿，取逻辑题得分最高的完整回复。'}.get(mode, '')
         unit = '回复文本' if scope['policy'] == 'context_jev_v1' else '历史记录 ID'
         ranking = '逻辑题得分加同一对象和近期加分' if scope.get('peer_recent_days') else '逻辑题得分'
+        if scope.get('third_coverage'):
+            selection = '群聊保留前两例，第三到第五名按新增词段覆盖选一例。同分保留原顺序，放不下三例则沿用原选例。'
         extra = scope.get('supplemental_recall')
         recall = '最多召回 20 条'
         if extra:

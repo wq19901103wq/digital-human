@@ -1,4 +1,5 @@
 """Offline context retrieval, example admission and whole-draft reranking."""
+from collections import Counter
 import copy
 import json
 import math
@@ -36,6 +37,44 @@ def supplemental_recall(policy):
             and (extra['peer'] or extra['recent']) and (not extra['recent'] or extra['days'])
             and not policy.get('peer_recent_days'), 'Invalid supplemental recall settings')
     return extra
+
+
+def coverage_options(policy):
+    if 'third_coverage' not in policy:
+        return None
+    options = policy['third_coverage']
+    require(policy['mode'] == 'three' and isinstance(options, dict)
+            and options.keys() == {'skip_terms', 'skip_initial', 'skip_final'}
+            and all(isinstance(s, str) for s in options.values()),
+            'Third example coverage requires three examples and token filters')
+    return options
+
+
+def coverage_rank(context, ranked, options):
+    """Keep the top two, breaking coverage ties in the original ranking order."""
+    ignored = set(options['skip_terms'].split())
+
+    def terms(text):
+        text = re.sub(r'https?://\S+|@\S+|\[[^]]*\]|[\w.]+@openim:', ' ', text.lower())
+        words = re.findall(r'[\u4e00-\u9fa5a-z0-9]+', text)
+        pairs = {w[i:i+2] for w in words for i in range(len(w)-1)
+                 if not w[i:i+2].isdigit() and w[i] not in options['skip_initial']
+                 and w[i+1] not in options['skip_final']}
+        return (pairs - ignored) | set(re.findall(r'[\u4e00-\u9fa5][0-9]{1,3}(?![0-9])', text))
+
+    def recent(msgs):
+        return set().union(*(terms(m['text']) for m in msgs[-8:]))
+
+    query = recent(context)
+    hits = [query & (recent(r['context_messages']) | set().union(*map(terms, r['reply'])))
+            for _, r in ranked]
+    counts = Counter(t for row in hits for t in row)
+    covered = hits[0] | hits[1]
+
+    def gain(i):
+        return sum(counts[t] <= 6 or (len(t) >= 3 and t[-1].isdigit()) for t in hits[i] - covered)
+
+    return max(range(2, min(5, len(hits))), key=gain)
 
 
 def messages(context):
@@ -244,6 +283,7 @@ class ContextIndex:
 class ContextGenerator(ReplyGenerator):
     peer_window = 0
     focus_reply = False
+    third_coverage = None
     _shared_ranking = None
 
     def __init__(self, settings, config, llm, *, index, scorer, **kwargs):
@@ -262,6 +302,7 @@ class ContextGenerator(ReplyGenerator):
                 'Invalid context example options')
         self.peer_window = days * 86400
         self.supplemental = supplemental_recall(policy)
+        self.third_coverage = coverage_options(policy)
 
     def _rank_examples(self, case, blocked, cutoff, excluded):
         shared = self._shared_ranking
@@ -297,7 +338,17 @@ class ContextGenerator(ReplyGenerator):
         selected = [row for _, row in ranked[:count]]
         tails = {r['id']: [] if self.focus_reply else list(followup(self._history_sources, r, cutoff, blocked))
                  for r in selected}
-        block, ids = render(self, selected, tails, case['chat_type'] == 'group')
+        group = case['chat_type'] == 'group'
+        block, ids = render(self, selected, tails, group)
+        if group and self.third_coverage and len(ids) == 3 and len(ranked) > 3:
+            pos = coverage_rank(case['context'], ranked, self.third_coverage)
+            if pos != 2:
+                alt = ranked[pos][1]
+                tails[alt['id']] = ([] if self.focus_reply else
+                                    list(followup(self._history_sources, alt, cutoff, blocked)))
+                trial, shown = render(self, selected[:2] + [alt], tails, group)
+                if len(shown) == 3:
+                    block, ids = trial, shown
         if self.mask_numbers:
             block = mask_example_numbers(block)
         tracing.note('retrieval', dict(enabled=True, selected_ids=ids, rendered=block,
@@ -344,10 +395,11 @@ def offline_factory(config, judge_dir, cache_dir):
             'Unknown offline generation policy')
     resources = policy['resources']
     require(policy.keys() <= {'policy', 'mode', 'resources', 'mask_example_numbers', 'peer_recent_days',
-                              'focus_reply', 'supplemental_recall'}
+                              'focus_reply', 'supplemental_recall', 'third_coverage'}
             and resources.keys() == {'release', 'before', 'pool', 'files'}
             and resources['files'].keys() == {'encoder', 'index', 'tokenizer', 'vectors'},
             'Context ranking supports the base JEV release only. Unexpected options or assets')
+    coverage_options(policy)
     runtime = read_json(judge_dir / 'config.json')['runtime']
     return partial(ContextGenerator, index=ContextIndex(resources),
                    scorer=Scorer(runtime, resources['release'], cache_dir / 'context-jev'))

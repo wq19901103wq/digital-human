@@ -69,6 +69,38 @@ def test_three_examples_mask_numbers_after_including_followups(monkeypatch, mask
     assert block == ('[手机号] 20万 <historical_followup>[证件号] [手机号]</historical_followup>' if mask else raw)
 
 
+@pytest.mark.parametrize('kind,limit,expected', [
+    ('group', '', 'abd'), ('private', '', 'abc'), ('group', 'd', 'abc'), ('group', 'c', 'ab'),
+])
+def test_third_coverage_preserves_context_and_budget(monkeypatch, kind, limit, expected):
+    from src.generator.fewshot import context_examples as examples
+    options = dict(skip_terms='杂音', skip_initial='', skip_final='')
+    with pytest.raises(HistoryError):
+        examples.coverage_options(dict(mode='two', third_coverage=options))
+    gen = ContextGenerator.__new__(ContextGenerator)
+    gen.third_coverage = examples.coverage_options(dict(mode='three', third_coverage=options))
+    gen.policy, gen.mode, gen.mask_numbers = 'context_jev_v1', 'three', False
+    gen.index, gen._history_sources = SimpleNamespace(before=20), None
+    rows = [dict(id=k, reply=[txt], context_messages=[]) for k, txt in
+            zip('abcdef', ['公园', '游泳', '公园 杂音', '开门', '开门', '开门 票价'])]
+    ranked = [(6-i, r) for i, r in enumerate(rows)]
+    gen._rank_examples = lambda *args: (ranked, {})
+    monkeypatch.setattr(examples, 'followup', lambda _, r, *args: [dict(message_id=r['id'])])
+
+    def show(_, selected, tails, group):
+        ids = [r['id'] for r in selected if r['id'] != limit]
+        return ''.join(ids), ids
+    monkeypatch.setattr(examples, 'render', show)
+    observed = {}
+    monkeypatch.setattr(examples.tracing, 'note', lambda key, values: observed.update(values))
+    case = dict(case_id='q', context=[dict(text='公园 游泳 开门 票价 杂音')], chat_type=kind,
+                context_message_ids=[], reply_message_ids=[], input_cutoff=dict(timestamp=10))
+    assert gen._style_block(case) == expected
+    assert observed['followups'] == {k: [k] for k in expected}
+    assert [k for k, _ in observed['ranked']] == list('abcdef')
+    assert examples.coverage_rank([dict(text='杂音')], ranked, options) == 2
+
+
 def test_top_k_never_shows_overlapping_or_future_rows():
     case = dict(chat_type='private', source_span=dict(chat_id='same'), history_excluded_chat_ids=['other'],
                 context_message_ids=['q'], reply_message_ids=['target'], input_cutoff=dict(timestamp=10))
