@@ -4,7 +4,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from src.generator.fewshot import extraction, learned_selection, boosting
+from src.generator.fewshot import extraction, learned_selection
 from src.generator.generator import ReplyGenerator
 from src.infrastructure.config import ConfigError
 
@@ -20,6 +20,9 @@ def record(key, *, self_speaking=False, timestamp=100):
 
 
 def test_learned_selection_does_not_filter_by_inferred_question_direction(tmp_path, monkeypatch):
+    pytest.importorskip('xgboost')
+    from src.generator.fewshot import boosting
+
     target = record('target', timestamp=1000)
     rows = [record('opposing', self_speaking=True), record('same'), record('lower')]
     selector = learned_selection.LearnedSelector.__new__(learned_selection.LearnedSelector)

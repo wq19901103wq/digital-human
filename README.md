@@ -55,7 +55,7 @@ cat "$demo_dir/verification.json"
 
 - 每个实例在 `instances/<name>/` 独立保存数据、生成器、Judge、实验和版本指针。用 `DH_INSTANCE` 选择实例，配置默认从 [settings-default.yaml](config/settings-default.yaml) 读取。
 - 聊天、身份、人设、密钥、模型权重和调用记录保留在本机私有目录。公开示例和测试使用合成数据。
-- [后台服务](scripts/serve_dashboard.py) 默认监听 `127.0.0.1:8080`，使用 HTTP Basic 认证。首次启动生成的账号凭据保存在 `~/.config/digital-human/dashboard-auth.json`。远程访问请通过 HTTPS，勿把凭据放入链接。
+- [后台服务](scripts/serve_dashboard.py) 监听 `127.0.0.1:8080`。本机直接打开页面可免登录，代理转发的请求需要 HTTP Basic 认证。首次启动生成的凭据保存在 `~/.config/digital-human/dashboard-auth.json`。远程访问请通过 HTTPS，勿把凭据放入链接。
 
 ## 开发与维护
 

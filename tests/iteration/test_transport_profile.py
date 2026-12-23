@@ -11,12 +11,19 @@ from src.infrastructure import tracing
 from src.generator import disk_history
 from src.generator import history
 from src.generator.fewshot import provenance as learned_sources
-from src.generator.fewshot.training import report as ranker_report
 from src.generator.fewshot.training import samples as ranker_samples
 from src.generator.fewshot import shared_history
 from _reference_few_shot import few_shot
 from src.data.history import sources as history_sources
 from src.iteration import control, datasets, learning_guard, pack_transport, transport_profile
+
+
+@pytest.fixture
+def ranker_report():
+    # The archived history profiler instruments load_completed from the training package.
+    pytest.importorskip('torch')
+    from src.generator.fewshot.training import report
+    return report
 
 
 @pytest.fixture
@@ -80,7 +87,7 @@ def test_admission_failure_and_suppression_are_preserved(tmp_path):
         raise ValueError('suppressed')
 
 
-def test_instrument_restores_functions_and_separates_nested_times(tmp_path, monkeypatch):
+def test_instrument_restores_functions_and_separates_nested_times(tmp_path, monkeypatch, ranker_report):
     clock = [0.0]
     monkeypatch.setattr(transport_profile.time, 'monotonic', lambda: clock[0])
 
@@ -122,14 +129,18 @@ def test_instrument_restores_functions_and_separates_nested_times(tmp_path, monk
     (few_shot.PersonaFewShotRetriever, 'is_approved', 'history_pool_approval', True),
     (history_sources.HistorySources, 'role', 'history_role_validation', True),
     (learned_sources, 'reconstruct', 'ranker_reconstruction', True),
-    (ranker_report, 'load_completed', 'ranker_completed_sources', True),
+    ('ranker_report', 'load_completed', 'ranker_completed_sources', True),
     (ranker_samples, 'teacher_overlap', 'ranker_teacher_isolation', True),
     (datasets, 'static_sources', 'material_static_sources', False),
     (learning_guard.RunSeal, '__init__', 'material_seal_capture', False),
     (learning_guard.RunSeal, 'check', 'material_seal_check', False),
 ])
 def test_preparation_timings_preserve_calls_failures_and_restore(
-        tmp_path, monkeypatch, owner, method, metric, history_required):
+        tmp_path, monkeypatch, owner, method, metric, history_required, request):
+    if history_required:
+        report = request.getfixturevalue('ranker_report')
+        if owner == 'ranker_report':
+            owner = report
     clock = [0.0]
     monkeypatch.setattr(transport_profile.time, 'monotonic', lambda: clock[0])
     expected = object()
@@ -201,7 +212,7 @@ def test_batched_counter_does_not_add_timing_or_active_calls(tmp_path):
         max_seconds=0.0, active=0, active_peak=0)
 
 
-def test_internal_history_and_disk_load_times_are_separate_and_restored(tmp_path, monkeypatch, disk_reader):
+def test_internal_history_and_disk_load_times_are_separate_and_restored(tmp_path, monkeypatch, disk_reader, ranker_report):
     clock = [0.0]
     monkeypatch.setattr(transport_profile.time, 'monotonic', lambda: clock[0])
 
@@ -241,7 +252,7 @@ def test_internal_history_and_disk_load_times_are_separate_and_restored(tmp_path
         assert profile.metrics[name + '_miss']['count'] == 1
 
 
-def test_disk_profile_acquires_only_the_original_reader_lock(tmp_path):
+def test_disk_profile_acquires_only_the_original_reader_lock(tmp_path, ranker_report):
     profile = transport_profile.TransportProfile(tmp_path / 'profile.json', {})
     source = tmp_path / 'source.jsonl'
     source.write_text('{}\n')
@@ -267,7 +278,7 @@ def test_disk_profile_acquires_only_the_original_reader_lock(tmp_path):
 
 
 @pytest.mark.parametrize('cache_name', ['cache', 'features'])
-def test_disk_profile_records_failed_load_as_miss_not_hit(tmp_path, cache_name, disk_reader):
+def test_disk_profile_records_failed_load_as_miss_not_hit(tmp_path, cache_name, disk_reader, ranker_report):
     reader = disk_reader
     profile = transport_profile.TransportProfile(tmp_path / 'profile.json', {})
 
