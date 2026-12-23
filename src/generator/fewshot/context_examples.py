@@ -24,6 +24,18 @@ from .context_scores import Scorer, STYLE
 
 CONTEXT_POLICIES = ('context_jev_v1', 'context_jev_v2')
 MIXED_LOGIT_FLOOR = -math.log(4)
+SEMANTIC_LIMIT = 20
+
+
+def supplemental_recall(policy):
+    if 'supplemental_recall' not in policy:
+        return None
+    extra = policy['supplemental_recall']
+    require(isinstance(extra, dict) and extra.keys() == {'peer', 'recent', 'days'}
+            and all(type(n) is int and n >= 0 for n in extra.values())
+            and (extra['peer'] or extra['recent']) and (not extra['recent'] or extra['days'])
+            and not policy.get('peer_recent_days'), 'Invalid supplemental recall settings')
+    return extra
 
 
 def messages(context):
@@ -209,7 +221,22 @@ class ContextIndex:
             # One example can cover both quotas. Unused slots return to semantic recall.
             old = sum(r['source_span']['end_timestamp'] < start for r in rows)
             take(order[self.ends[order] >= start], old + 2)
-        take(order, 20)
+        take(order, SEMANTIC_LIMIT)
+        extra = getattr(gen, 'supplemental', None)
+        if extra:
+            # Keep the original batch intact. A shared hit consumes one slot only.
+            initial = len(rows)
+            if extra['peer']:
+                same_chat = self.chats[order] == case['source_span']['chat_id']
+                take(order[same_chat], initial + extra['peer'], peer=True)
+            split = len(rows)
+            if extra['recent']:
+                start = case['input_cutoff']['timestamp'] - extra['days'] * 86400
+                take(order[self.ends[order] >= start], split + extra['recent'])
+            tracing.note('supplemental_recall', dict(
+                semantic=[r['id'] for r in rows[:initial]],
+                peer=[r['id'] for r in rows[initial:split]],
+                recent=[r['id'] for r in rows[split:]]))
         self.seal.check()
         return rows, states
 
@@ -234,6 +261,7 @@ class ContextGenerator(ReplyGenerator):
         require(type(days) is int and days >= 0 and type(self.focus_reply) is bool,
                 'Invalid context example options')
         self.peer_window = days * 86400
+        self.supplemental = supplemental_recall(policy)
 
     def _rank_examples(self, case, blocked, cutoff, excluded):
         shared = self._shared_ranking
@@ -242,7 +270,10 @@ class ContextGenerator(ReplyGenerator):
             self.scorer.seal.check()
             return shared['ranking']
         rows, inputs = self.index.retrieve(self, case, messages(case['context']), blocked, cutoff, excluded)
-        scores = self.scorer.score(inputs)
+        # The existing score cache is keyed by the complete batch.
+        scores = self.scorer.score(inputs[:SEMANTIC_LIMIT])
+        if len(inputs) > SEMANTIC_LIMIT:
+            scores = scores + self.scorer.score(inputs[SEMANTIC_LIMIT:])
         bonuses = {r['id']: peer_bonus(case, r, self.peer_window) for r in rows} if self.peer_window else {}
         ranked = sorted(zip(scores, rows), key=lambda pair: (
             -(pair[0] + bonuses.get(pair[1]['id'], 0)), pair[1]['id']))
@@ -312,7 +343,8 @@ def offline_factory(config, judge_dir, cache_dir):
                                    'logical', 'mixed'),
             'Unknown offline generation policy')
     resources = policy['resources']
-    require(policy.keys() <= {'policy', 'mode', 'resources', 'mask_example_numbers', 'peer_recent_days', 'focus_reply'}
+    require(policy.keys() <= {'policy', 'mode', 'resources', 'mask_example_numbers', 'peer_recent_days',
+                              'focus_reply', 'supplemental_recall'}
             and resources.keys() == {'release', 'before', 'pool', 'files'}
             and resources['files'].keys() == {'encoder', 'index', 'tokenizer', 'vectors'},
             'Context ranking supports the base JEV release only. Unexpected options or assets')

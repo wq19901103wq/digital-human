@@ -6,7 +6,7 @@ import pytest
 
 from src.generator.fewshot.context_examples import (
     ContextGenerator, ContextIndex, admission, compact, followup, messages, offline_factory, peer_bonus,
-    same_peer, select,
+    same_peer, select, supplemental_recall,
 )
 from src.generator.generator import ReplyGenerator
 from src.generator.history import HistoryError
@@ -97,7 +97,7 @@ def test_top_k_never_shows_overlapping_or_future_rows():
     assert states == [dict(messages=[], draft=['ok'])]
 
 
-def test_peer_and_recent_recall_share_slots_and_keep_all_filters():
+def test_peer_and_recent_recall_share_slots_and_keep_all_filters(monkeypatch):
     def msg(sender):
         return dict(sender=sender, text='hi', is_self=False)
 
@@ -145,6 +145,40 @@ def test_peer_and_recent_recall_share_slots_and_keep_all_filters():
     assert not same_peer(case, lookup['both'])
     gen.peer_window = 0
     assert index.retrieve(gen, case, [], set(), 100, set())[0] == normal
+    case['context'][0]['is_self'] = False
+    case['input_cutoff']['timestamp'] = 86490
+    gen.policy = 'context_jev_v1'
+    gen.supplemental = supplemental_recall(dict(supplemental_recall=dict(peer=2, recent=2, days=1)))
+    observed = {}
+    monkeypatch.setattr('src.generator.fewshot.context_examples.tracing.note', observed.__setitem__)
+    rows, states = index.retrieve(gen, case, [], {'overlap', 'answer'}, 100, {'excluded'})
+    assert rows[:20] == normal
+    assert [r['id'] for r in rows[20:]] == ['both', 'peer', 'recent']
+    assert observed['supplemental_recall'] == dict(semantic=[r['id'] for r in normal],
+                                                  peer=['both', 'peer'], recent=['recent'])
+    assert [s['draft'] for s in states] == [r['reply'] for r in rows]
+    gen.policy = 'context_jev_v2'
+    rows, _ = index.retrieve(gen, case, [], {'overlap', 'answer'}, 100, {'excluded'})
+    assert [r['id'] for r in rows[20:]] == ['both', 'duplicate', 'recent']
+    assert 'namesake' not in observed['supplemental_recall']['peer']
+
+
+def test_supplemental_recall_preserves_score_batch_and_ranks_together():
+    gen = ContextGenerator.__new__(ContextGenerator)
+    rows = [dict(id=str(i)) for i in range(24)]
+    calls = []
+    gen.index = SimpleNamespace(retrieve=lambda *a: (rows, list(range(24))))
+    gen.scorer = SimpleNamespace(score=lambda batch: calls.append(batch) or batch)
+    ranked, bonuses = gen._rank_examples(dict(context=[]), set(), 0, set())
+    assert calls == [list(range(20)), list(range(20, 24))]
+    assert ranked[0] == (23, rows[23]) and not bonuses
+    assert supplemental_recall({}) is None
+    for extra in [None, {}, dict(peer=True, recent=2, days=1), dict(peer=1, recent=2, days=0),
+                  dict(peer=1, recent=-1, days=1)]:
+        with pytest.raises(HistoryError):
+            supplemental_recall(dict(supplemental_recall=extra))
+    with pytest.raises(HistoryError):
+        supplemental_recall(dict(peer_recent_days=1, supplemental_recall=dict(peer=1, recent=1, days=1)))
 
 
 def test_focus_marks_only_selected_replies_and_never_reads_followup(monkeypatch):

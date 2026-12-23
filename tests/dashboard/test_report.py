@@ -47,6 +47,10 @@ def test_context_ranker_is_distinct_from_paired_judge(tmp_path, policy, unit):
     page = report._configuration_html(run)
     assert unit in page and '未加载适配器' in page and '0.2' in page and '&lt;test&gt;' in page
     assert '配对 JEV 裁判' in page and 'a' * 12 in page and 'b' * 12 in page
+    scope['supplemental_recall'] = dict(peer=2, recent=3, days=7)
+    _write(run['instance_dir'] / 'generators/candidate/config.json', dict(retriever=dict(candidate_scope=scope)))
+    page = report._configuration_html(run)
+    assert '同一对象另取最多 2 条' in page and '近 7 天另取最多 3 条' in page
 
 
 def test_failed_smoke_is_not_running_or_a_quality_score(tmp_path):
