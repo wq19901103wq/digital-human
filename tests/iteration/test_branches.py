@@ -262,20 +262,29 @@ def pass_to_fixed():
     return branches.advance()
 
 
-def test_two_branches_roll_out_then_rebase_and_revalidate(tree):
+@pytest.mark.parametrize('other_finished', [False, True])
+def test_two_branches_roll_out_then_rebase_and_revalidate(tree, other_finished):
     original = versions.load_pointers()
-    submit_gen("a", {"llm": {"model": "mA"}})
-    submit_gen("b", {"shots_char_budget": 200})
+    for name, change in [('a', {"llm": {"model": "mA"}}), ('b', {"shots_char_budget": 200})]:
+        branches.submit(name, 'gen', 'single change', overrides=change,
+                        smoke=True, stage='fixed_test', auto_adopt=True)
     fixed = pass_to_fixed()
     assert len(fixed) == 2
     assert versions.load_pointers() == original  # 开发通过不争抢共享指针
     old_b = experiment.load_experiment(next(j["id"] for j in fixed if "-b-" in j["id"]))
     old_spec = (old_b / "spec.json").read_bytes()
-    for job in fixed:
-        finish(job, "adopt")
+    finish(next(job for job in fixed if "-a-" in job["id"]), "adopt")
+    if other_finished:
+        finish(next(job for job in fixed if "-b-" in job["id"]), "adopt")
     next_jobs = branches.advance()
     a = branches.round_of("a/r-0001")
     assert a["phase"] == "promoted"
+    if other_finished:
+        assert not next_jobs and branches.round_of("b/r-0001")["phase"] == "fixed_complete"
+        with pytest.raises(ConfigError, match="已过期"):
+            branches.promote_experiment(old_b.name)
+        assert versions.load_pointers()["production_gen"] == a["candidate_ref"]
+        return
     assert branches.round_of("b/r-0001")["phase"] == "superseded"
     b = branches.round_of("b/r-0002")
     assert b["baseline_ref"] == a["candidate_ref"]
@@ -1315,6 +1324,78 @@ def test_development_pair_reuse_aggregates_once_then_uses_new_judge_for_fixed(tr
     (old / 'cases.jsonl').write_bytes(previous + b'\n')
     with pytest.raises(ConfigError, match='source results changed'):
         development_reuse.verify(spec, rows)
+
+
+@pytest.mark.parametrize('prefix', [False, True])
+def test_rebased_development_preserves_pairs_and_original_judge_only_in_development(tree, prefix):
+    from src.iteration import development_reuse, measurements, protocol, record_contract
+    branches.load_settings()['evaluation']['flip_verification']['extra_rounds_per_version'] = 0
+
+    def hints(value, prior=()):
+        return dict(group_draft_hints=dict(prefix=list(prior), rules=[], repeat=value, fallback=value))
+
+    def add_pair(directory, i):
+        with record_contract.writer(directory) as append:
+            write_json(directory / 'traces' / f't-{i}.json', dict(case_id=str(i)))
+            append(dict(case_id=str(i), status='ok', trace_ref=f't-{i}', chat_type='group',
+                        identified_baseline=True, identified_candidate=False,
+                        baseline_latency_ms=1, candidate_latency_ms=1,
+                        flip_verified=dict(baseline_votes=[True], candidate_votes=[False],
+                                           baseline_identified_final=True, candidate_identified_final=False)))
+
+    change = hints('B') if prefix else {'shots_char_budget': 200}
+    first = branches.submit('feature', 'gen', 'single change', overrides=change,
+                            stage='fixed_test', auto_adopt=True)
+    original = experiment.load_experiment(branches.advance('feature')[0]['id'])
+    add_pair(original, 0)
+    old = original
+    if prefix:
+        judge = versions.create_judge_version({'mode': 'pairwise_llm', 'llm': {'model': 'j2'}}, {},
+                                              assets={'prompt.md': b'new'})
+        versions.save_pointers(dict(versions.load_pointers(), production_judge=judge))
+        branches.submit('feature', 'gen', 'change judge', candidate_ref=first['candidate_ref'],
+                        reuse_development=original.name)
+        old = experiment.load_experiment(branches.advance('feature')[0]['id'])
+    add_pair(old, 1)
+    with record_contract.writer(old) as append:
+        append(dict(case_id='2', status='failed', reason='timeout'))
+    production = submit_gen('independent', hints('A'))['candidate_ref']
+    versions.save_pointers(dict(versions.load_pointers(), production_gen=production))
+    with pytest.raises(ConfigError):
+        branches.submit('feature', 'gen', 'extra change', overrides=hints('B', ['X']) if prefix else
+                        {'shots_char_budget': 201}, reuse_development=old.name)
+    if prefix:
+        branches.submit('feature', 'gen', 'rebase', overrides=hints('B', ['A']),
+                        stage='fixed_test', auto_adopt=True, reuse_development=old.name)
+    new = experiment.load_experiment(branches.advance('feature')[0]['id'])
+    spec = experiment.spec_of(new)
+    assert spec['development_reuse']['experiment'] == old.name
+    assert spec['candidate_ref'] != first['candidate_ref']
+    assert measurements.apply_replay_safely(new) == dict(replayed=2, run=4)
+    assert not list(measurements.iter_side_measurements(new))
+    rows, retries = protocol.summarize_final_records(new / 'cases.jsonl')
+    assert retries == 0 and set(rows) == {'0', '1'}
+    assert rows['0']['development_source'] == dict(experiment=original.name,
+        judge_ref=first['basis']['production_judge'], baseline_ref=first['origin_ref'],
+        candidate_ref=first['candidate_ref'])
+    assert rows['1']['development_source']['experiment'] == old.name
+    for field, value in [('purpose_snapshot', {'changed': True}), ('record_contract', {}), ('judge_ref', 'j-invalid'),
+                         ('protocol', dict(spec['protocol'], force_reply=not spec['protocol']['force_reply']))]:
+        with pytest.raises(ConfigError):
+            development_reuse.verify({**spec, field: value}, rows)
+    for i in range(2, 6):
+        add_pair(new, i)
+    final, _ = protocol.summarize_final_records(new / 'cases.jsonl')
+    metrics = runner._metrics(list(final.values()), 6, 0)
+    experiment.finish(new, metrics, protocol.decide(metrics, 'development', spec['protocol']))
+    fixed = experiment.spec_of(experiment.load_experiment(branches.advance('feature')[0]['id']))
+    assert (fixed['baseline_ref'], fixed['candidate_ref']) == (production, spec['candidate_ref'])
+    assert fixed['fixed_entry']['net_win_confirmed'] == 6 and fixed['dataset'] == 'fixed_test'
+    assert 'fixed_reuse' not in fixed and 'development_reuse' not in fixed
+    with (original / 'cases.jsonl').open('ab') as stream:
+        stream.write(b'\n')
+    with pytest.raises(ConfigError, match='source results changed'):
+        development_reuse.verify(spec, final)
 
 
 def test_fixed_reuse_keeps_admission_and_only_fills_gaps(tree):

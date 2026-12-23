@@ -291,6 +291,27 @@ def _continue_fixed(state: dict, proposal: dict, current: dict, record: dict) ->
         development_comparison=receipt)
 
 
+def _carry_development(state, record):
+    """Continue the interrupted proposal, never select a source by score."""
+    if (not state['rounds'] or record['protocol'].get('flip_extra_rounds') != 0
+            or 'development_reuse' in record):
+        return
+    previous = round_of(f"{state['name']}/{state['rounds'][-1]}")
+    current, old = record['basis'], previous['basis']
+    if (previous['phase'] != 'superseded' or previous['revision'] != record['revision']
+            or previous.get('baseline_ref') != old['production_gen']
+            or record['baseline_ref'] != current['production_gen']
+            or old['production_gen'] == current['production_gen']
+            or any(old[key] != current[key] for key in ('data', 'production_judge'))):
+        return
+    source_id = _development_id(previous)
+    path = versions.PRIVATE / 'experiments' / source_id / 'cases.jsonl'
+    if path.exists() and any(row['status'] == 'ok' for row in protocol.summarize_final_records(path)[0].values()):
+        from . import development_reuse
+        record['development_reuse'] = development_reuse.source(
+            source_id, state['name'], current, record['candidate_ref'])
+
+
 def _new_round(state: dict, proposal: dict, current: dict) -> dict:
     rounds_dir = _root(state["name"]) / "rounds"
     rid = versions._next_id([p.stem for p in rounds_dir.glob("*.json")], "r")
@@ -331,6 +352,8 @@ def _new_round(state: dict, proposal: dict, current: dict) -> dict:
                          _create_version(state["kind"], merged, current["data"]))
             development_ref = proposal.get('development_ref', base_ref) if current == proposal['basis'] else base_ref
             record.update(baseline_ref=development_ref, candidate_ref=candidate)
+            if state["kind"] == "gen":
+                _carry_development(state, record)
             if state["kind"] == "judge":
                 from .branch_packs import prepare
                 record["packs"]["development"] = prepare(proposal["packs"]["development"], current, "development")
@@ -432,6 +455,8 @@ def _ensure_trial(record: dict, dataset: str) -> Path:
             spec['fixed_entry'] = entry
     if dataset == 'development' and 'development_reuse' in record:
         spec['development_reuse'] = record['development_reuse']
+        if 'rebase' in record['development_reuse']:
+            spec['single_change'] += '（开发成绩含原基线成功配对）'
     if dataset == 'fixed_test' and 'fixed_reuse' in record:
         spec['fixed_reuse'] = record['fixed_reuse']
     spec['evaluation_materials'] = gates.materials(spec)

@@ -62,7 +62,7 @@ def main():
     submit.add_argument("--saved-draw-manifest", help="复用已核验的开发观察；缺失轮次不请求模型")
     submit.add_argument("--revalidate", action="store_true",
                         help="重跑固定验收：仅限已通过开发晋级且候选未变（执行器演进后以当前代码验收）")
-    submit.add_argument('--reuse-development', help='生成器开发阶段沿用指定旧 Judge 实验的全部成功配对，缺题由当前 Judge 评分')
+    submit.add_argument('--reuse-development', help='生成器开发换 Judge 或重放原改动到新生产基线时，继承指定开发实验的成功配对，只补缺题')
     submit.add_argument('--reuse-fixed', help='配合 --revalidate 沿用原固定验收全部成功配对，仅补缺题')
     submit.add_argument("--from-branch", help="继承同条件下已通过的分支开发版作为对照和改动起点")
     run = sub.add_parser("run", help="调度分支已启用的阶段")
