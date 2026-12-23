@@ -50,6 +50,7 @@ def test_three_examples_mask_numbers_after_including_followups(monkeypatch, mask
     from src.generator.fewshot import context_examples as examples
     gen = ContextGenerator.__new__(ContextGenerator)
     gen.mode, gen.mask_numbers, gen._history_sources = 'three', mask, None
+    gen.policy = 'context_jev_v2'
     rows = [dict(id=k) for k in 'abcd']
     gen.index = SimpleNamespace(before=15, retrieve=lambda *args: (rows, []))
     gen.scorer = SimpleNamespace(score=lambda inputs: [2, 3, -2, -1])
@@ -90,7 +91,7 @@ def test_top_k_never_shows_overlapping_or_future_rows():
     session = SimpleNamespace(reference_examples=lambda keys: [lookup[k] for k in keys],
                               render_selected=lambda rs, max_chars: ('', [r['id'] for r in rs]))
     gen = SimpleNamespace(_history_sources=SimpleNamespace(hashes={'fewshot_pool.jsonl': 'pool'}),
-                          _retriever=session, _budget=1000)
+                          _retriever=session, _budget=1000, policy='context_jev_v2')
     selected, states = index.retrieve(gen, case, [], {'q', 'target'}, 10, {'banned'})
     assert [r['id'] for r in selected] == ['ok']
     assert states == [dict(messages=[], draft=['ok'])]
@@ -126,10 +127,14 @@ def test_peer_and_recent_recall_share_slots_and_keep_all_filters():
     session = SimpleNamespace(reference_examples=lambda keys: [lookup[k] for k in keys],
                               render_selected=lambda rs, max_chars: ('', [r['id'] for r in rs]))
     gen = SimpleNamespace(_history_sources=SimpleNamespace(hashes={'fewshot_pool.jsonl': 'pool'}),
-                          _retriever=session, _budget=1000, peer_window=10)
+                          _retriever=session, _budget=1000, peer_window=10, policy='context_jev_v1')
     rows, states = index.retrieve(gen, case, [], {'overlap', 'answer'}, 100, {'excluded'})
     assert [r['id'] for r in rows] == ['both', 'peer', 'recent'] + [str(i) for i in range(17)]
     assert [s['draft'] for s in states] == [r['reply'] for r in rows]
+    gen.policy = 'context_jev_v2'
+    rows, states = index.retrieve(gen, case, [], {'overlap', 'answer'}, 100, {'excluded'})
+    assert [r['id'] for r in rows] == ['both', 'duplicate'] + [str(i) for i in range(18)]
+    assert states[0] == states[1]
     assert peer_bonus(case, lookup['both'], 10) == pytest.approx(.325)
     assert peer_bonus(case, lookup['peer'], 10) == .25
     assert peer_bonus(case, lookup['recent'], 10) == 0
@@ -146,6 +151,7 @@ def test_focus_marks_only_selected_replies_and_never_reads_followup(monkeypatch)
     from src.generator.fewshot import context_examples as examples
     gen = ContextGenerator.__new__(ContextGenerator)
     gen.mode, gen.mask_numbers, gen.focus_reply, gen.peer_window = 'three', True, True, 10
+    gen.policy = 'context_jev_v2'
     gen._example_instruction = None
     gen._builder = SimpleNamespace(identity=SimpleNamespace(examples=lambda block, *_: block))
     gen._budget = 5000
@@ -190,3 +196,70 @@ def test_picker_only_observes_anonymous_context_and_complete_drafts(monkeypatch)
     assert len(seen) == 2 and len(seen[0]['messages']) == 8
     assert seen[0] == dict(messages=messages(case['context']), draft=['a'])
     assert seen[1]['draft'] == ['b', 'c'] and 'hidden' not in str(seen)
+
+
+def test_two_admissions_share_only_one_questions_ranking(monkeypatch):
+    from src.generator.fewshot import context_examples as examples
+    gen = ContextGenerator.__new__(ContextGenerator)
+    gen.mode, gen.policy = 'mixed', 'context_jev_v2'
+    gen.mask_numbers, gen.focus_reply = False, True
+    gen._check_request_sources = lambda _: None
+    calls, rendered = [], []
+    seal = SimpleNamespace(check=lambda: None)
+
+    def retrieve(branch, case, messages, blocked, cutoff, excluded):
+        calls.append((case['case_id'], blocked, cutoff, excluded))
+        return [dict(id='a'), dict(id='b')], ['rank']
+
+    def score(inputs, *question):
+        if inputs == ['rank']:
+            calls.append('rank')
+            return [3, 2]
+        return [0, 1, 2]
+
+    def generate(branch, case, forced, **options):
+        if branch.mode == 'base':
+            return dict(replies=['base'])
+        block = branch._style_block(case, constraints=options['constraints'])
+        rendered.append(block)
+        return dict(replies=[block])
+
+    gen.index = SimpleNamespace(before=20, retrieve=retrieve, seal=seal)
+    gen.scorer = SimpleNamespace(score=score, seal=seal)
+    monkeypatch.setattr(ReplyGenerator, 'generate', generate)
+    monkeypatch.setattr(examples, 'render', lambda gen, rows, *_: (''.join(r['id'] for r in rows), []))
+    for key in ('q1', 'q2'):
+        case = dict(case_id=key, context=[], context_message_ids=[key], reply_message_ids=['hidden'],
+                    input_cutoff=dict(timestamp=12), chat_type='private')
+        assert gen.generate(case, constraints=SimpleNamespace(excluded_ids={'skip'}))['replies'] == ['ab']
+    assert calls == [item for key in ('q1', 'q2')
+                     for item in ((key, {key, 'hidden'}, 12, {key, 'skip'}), 'rank')]
+    assert rendered == ['a', 'ab', 'a', 'ab']
+
+
+def test_context_ranking_rejects_unloaded_adapter():
+    policy = dict(policy='context_jev_v2', mode='mixed', resources=dict(adapter='unused'))
+    with pytest.raises(HistoryError, match='base JEV'):
+        offline_factory(dict(retriever=dict(candidate_scope=policy)), None, None)
+
+
+def test_base_scorer_traces_actual_questions_on_cache_hits(monkeypatch, tmp_path):
+    import json
+    from src.generator.fewshot import context_scores as scores
+    from src.infrastructure.config import sha256_file
+
+    program = tmp_path / 'jev_style_decision_mlx.py'
+    program.write_text('')
+    manifest = tmp_path / 'manifest.json'
+    manifest.write_text(json.dumps(dict(files={program.name: dict(sha256=sha256_file(program))})))
+    release = sha256_file(manifest)
+    scorer = scores.Scorer(dict(model=tmp_path, python='unused', model_sha256=release), release, tmp_path)
+    events = []
+    monkeypatch.setattr(scores.tracing, 'note', lambda key, data: events.append(data))
+    monkeypatch.setattr(scorer.worker, 'request', lambda cmd, request: [[1.]])
+    for question in (scores.LOGIC, scores.STYLE, scores.LOGIC):
+        assert scorer.score([{}], question) == [1.]
+    assert scorer.cache.counts['computed'] == 2
+    assert scorer.cache.counts['resumed'] == 1
+    assert events[0] == events[2] and events[0]['question_sha256'] != events[1]['question_sha256']
+    assert all(event['release'] == release and event['adapter'] is None for event in events)

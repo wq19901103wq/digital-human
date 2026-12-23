@@ -22,6 +22,9 @@ from src.judge.scoring.jev.adapter import clean
 
 from .context_scores import Scorer, STYLE
 
+CONTEXT_POLICIES = ('context_jev_v1', 'context_jev_v2')
+MIXED_LOGIT_FLOOR = -math.log(4)
+
 
 def messages(context):
     speakers = {}
@@ -62,7 +65,7 @@ def select(mode, logits, style):
     if mode == 'logical':
         return max(range(len(logits)), key=logits.__getitem__)
     require(mode == 'mixed' and len(style) == len(logits), 'Unsupported draft selector')
-    accepted = [i for i, value in enumerate(logits) if value >= -math.log(4)]
+    accepted = [i for i, value in enumerate(logits) if value >= MIXED_LOGIT_FLOOR]
     return max(accepted, key=style.__getitem__) if accepted else 0
 
 
@@ -190,12 +193,13 @@ class ContextIndex:
                         or blocked.intersection(row['context_message_ids'] + row['reply_message_ids'])):
                     continue
                 draft = tuple(s for s in map(clean, row['reply']) if s)
-                if not draft or draft in seen:
+                identity = draft if gen.policy == 'context_jev_v1' else key
+                if not draft or identity in seen:
                     continue
                 block, ids = retriever.render_selected([row], max_chars=gen._budget)
                 if ids != [key] or len(block) > gen._budget:
                     continue
-                seen.add(draft)
+                seen.add(identity)
                 rows.append(row)
                 states.append(dict(messages=context, draft=list(draft)))
 
@@ -213,11 +217,13 @@ class ContextIndex:
 class ContextGenerator(ReplyGenerator):
     peer_window = 0
     focus_reply = False
+    _shared_ranking = None
 
     def __init__(self, settings, config, llm, *, index, scorer, **kwargs):
         switches = dict(config['retriever'])
         policy = switches.pop('candidate_scope')
-        require(policy['policy'] == 'context_jev_v1', 'Unknown context ranking policy')
+        self.policy = policy['policy']
+        require(self.policy in CONTEXT_POLICIES, 'Unknown context ranking policy')
         super().__init__(settings, dict(config, retriever=switches), llm, **kwargs)
         require(self._history_sources and self._retriever and self._builder.identity,
                 'Requires approved replay history and named speakers')
@@ -229,6 +235,21 @@ class ContextGenerator(ReplyGenerator):
                 'Invalid context example options')
         self.peer_window = days * 86400
 
+    def _rank_examples(self, case, blocked, cutoff, excluded):
+        shared = self._shared_ranking
+        if shared:
+            self.index.seal.check()
+            self.scorer.seal.check()
+            return shared['ranking']
+        rows, inputs = self.index.retrieve(self, case, messages(case['context']), blocked, cutoff, excluded)
+        scores = self.scorer.score(inputs)
+        bonuses = {r['id']: peer_bonus(case, r, self.peer_window) for r in rows} if self.peer_window else {}
+        ranked = sorted(zip(scores, rows), key=lambda pair: (
+            -(pair[0] + bonuses.get(pair[1]['id'], 0)), pair[1]['id']))
+        if shared is not None:
+            shared['ranking'] = ranked, bonuses
+        return ranked, bonuses
+
     def _style_block(self, case, *, constraints=None):
         if self.mode == 'base':
             return super()._style_block(case, constraints=constraints)
@@ -239,11 +260,7 @@ class ContextGenerator(ReplyGenerator):
         if constraints is not None:
             excluded.update(constraints.excluded_ids)
         cutoff = min(self.index.before, case['input_cutoff']['timestamp'])
-        rows, inputs = self.index.retrieve(self, case, messages(case['context']), blocked, cutoff, excluded)
-        scores = self.scorer.score(inputs)
-        bonuses = {r['id']: peer_bonus(case, r, self.peer_window) for r in rows} if self.peer_window else {}
-        ranked = sorted(zip(scores, rows), key=lambda pair: (
-            -(pair[0] + bonuses.get(pair[1]['id'], 0)), pair[1]['id']))
+        ranked, bonuses = self._rank_examples(case, blocked, cutoff, excluded)
         count = admission('one' if self.mode in ('mixed', 'logical') else self.mode,
                           [score for score, _ in ranked])
         selected = [row for _, row in ranked[:count]]
@@ -253,7 +270,7 @@ class ContextGenerator(ReplyGenerator):
         if self.mask_numbers:
             block = mask_example_numbers(block)
         tracing.note('retrieval', dict(enabled=True, selected_ids=ids, rendered=block,
-                     mode=self.mode, ranked=[(r['id'], s) for s, r in ranked],
+                     mode=self.mode, policy=self.policy, ranked=[(r['id'], s) for s, r in ranked],
                      **({'bonuses': bonuses} if bonuses else {}),
                      followups={key: [m['message_id'] for m in tails[key]] for key in ids}))
         return block
@@ -265,9 +282,11 @@ class ContextGenerator(ReplyGenerator):
         require(forced_reply, 'Draft comparison requires forced replies')
         started = time.perf_counter()
         drafts = []
+        shared = {}
         for mode in ('base', 'one', 'dynamic'):
             branch = copy.copy(self)
             branch.mode = mode
+            branch._shared_ranking = shared
             item = branch.generate(case, forced_reply, **options)
             if item['replies'] not in drafts:
                 drafts.append(item['replies'])
@@ -278,7 +297,8 @@ class ContextGenerator(ReplyGenerator):
         chosen = select(self.mode, logits, style)
         self._check_request_sources(constraints)
         tracing.note('draft_selection', dict(mode=self.mode, drafts=drafts, logits=logits,
-                                              style=style, chosen=chosen))
+                                              style=style, chosen=chosen,
+                                              logic_floor=MIXED_LOGIT_FLOOR if style else None))
         return dict(replies=drafts[chosen], latency_ms=round(1000 * (time.perf_counter() - started), 3))
 
 
@@ -287,11 +307,15 @@ def offline_factory(config, judge_dir, cache_dir):
     if not isinstance(policy, dict):
         return ReplyGenerator
     from functools import partial
-    require(policy.get('policy') == 'context_jev_v1' and
+    require(policy.get('policy') in CONTEXT_POLICIES and
             policy.get('mode') in ('one', 'two', 'three', 'first', 'gate', 'dynamic', 'first50', 'gate50', 'dynamic50',
                                    'logical', 'mixed'),
             'Unknown offline generation policy')
     resources = policy['resources']
+    require(policy.keys() <= {'policy', 'mode', 'resources', 'mask_example_numbers', 'peer_recent_days', 'focus_reply'}
+            and resources.keys() == {'release', 'before', 'pool', 'files'}
+            and resources['files'].keys() == {'encoder', 'index', 'tokenizer', 'vectors'},
+            'Context ranking supports the base JEV release only. Unexpected options or assets')
     runtime = read_json(judge_dir / 'config.json')['runtime']
     return partial(ContextGenerator, index=ContextIndex(resources),
                    scorer=Scorer(runtime, resources['release'], cache_dir / 'context-jev'))

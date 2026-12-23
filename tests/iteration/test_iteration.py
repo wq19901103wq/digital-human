@@ -298,6 +298,28 @@ def test_promote_formal_production(priv, monkeypatch):
     assert pointers["production_gen"] == "g-0002"
 
 
+@pytest.mark.parametrize('retriever', [
+    dict(candidate_scope=dict(policy='context_jev_v1', mode='mixed')),
+    dict(candidate_scope='all_eligible_history_v1'),
+    dict(candidate_scope='all_eligible_history_v1', learned='pairwise_xgb_v1', enabled=False),
+])
+def test_offline_scope_can_develop_but_never_change_production(priv, retriever):
+    _write(priv / 'generators/g-offline/config.json', dict(retriever=retriever))
+    dev = dict(versions.load_pointers(), iteration_gen='g-offline')
+    versions.save_pointers(dev)
+    with pytest.raises(ConfigError, match='candidate_scope'):
+        versions.save_pointers(dict(dev, production_gen='g-offline', branch_promotions={'exp': 'g-offline'}))
+    assert versions.load_pointers() == dev
+    assert not (priv / 'production_history/gen.json').exists()
+
+
+def test_online_learned_scope_can_be_adopted(priv):
+    retriever = dict(candidate_scope='all_eligible_history_v1', learned='pairwise_xgb_v1')
+    _write(priv / 'generators/g-online/config.json', dict(retriever=retriever))
+    versions.save_pointers(dict(versions.load_pointers(), production_gen='g-online'))
+    assert versions.load_pointers()['production_gen'] == 'g-online'
+
+
 def _fixed_rejected_under_old_threshold(priv, monkeypatch):
     dev = _mk_dev_exp(priv, monkeypatch)
     _finish_exp(dev, 'merge_to_iteration_baseline')
@@ -442,6 +464,8 @@ def test_explicit_judge_selection_cannot_bypass_guards(priv, monkeypatch, proble
     if problem in ('data', 'gen', 'production', 'iteration'):
         key = {'data': 'data', 'gen': 'production_gen', 'production': 'production_judge',
                'iteration': 'iteration_judge'}[problem]
+        if problem == 'gen':
+            _write(priv / 'generators/changed/config.json', {})
         versions.save_pointers({**versions.load_pointers(), key: 'changed'})
     elif problem == 'entry':
         spec = experiment.spec_of(fixed)

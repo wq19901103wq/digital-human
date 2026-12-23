@@ -29,6 +29,9 @@ _validator = ContextVar("result_cache_validator", default=None)
 # ranker training remain valid. Aliased by exact bytes; any further edit gets
 # a fresh identity.
 _CODE_DIGEST_ALIASES = {
+    # Only extracted the online scope guard. Prompts and output parsing are identical.
+    "a3ac100758aa5acc2022ca82311bc6d597bc90c15ab69f0ff417755068443b1a":
+        "2d9507fd54913a9dc995c3bae6df7604c9ac97dbe142dc9230b78b9c8832f531",
     # Reviewed explicit source_participants_v1 rendering. Legacy messages and
     # output parsing are unchanged; new messages retain distinct cache keys.
     "5969906163561bff564bc06cd1f8a0e6a2556b1dceb4b07e1860989b3ce96783":

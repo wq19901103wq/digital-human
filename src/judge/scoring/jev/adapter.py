@@ -1,35 +1,20 @@
 """Judge scores from blind replies and the frozen shared feature channel."""
 import json
 import math
-import os
 from pathlib import Path
 import re
-import subprocess
-import atexit
-from threading import Lock
 import unicodedata
 
 from src.data.history.sources import digest
 from src.infrastructure import tracing
 from src.infrastructure.config import ConfigError, sha256_file
+from src.infrastructure.json_worker import JsonWorker
 from src.infrastructure.storage import read_json
 from src.iteration.materials.seals import RunSeal
 from src.judge.features import citation_features as channel
 
 
-_worker_lock = Lock()
-_worker = None
-
-
-def close_worker():
-    global _worker
-    if _worker is not None:
-        _worker.terminate()
-        _worker.wait()
-        _worker = None
-
-
-atexit.register(close_worker)
+_worker = JsonWorker()
 
 
 def require(value, reason):
@@ -134,24 +119,9 @@ class LocalJudge:
         payload = {k: dict(value, echo=[self.paired['echo'] if echo(s) else 0.0 for s in value['states']])
                    for k, value in inputs.items()}
         cmd = [self.profile['python'], '-I', '-B', str(worker), str(self.model), str(self.weights)]
-        env = dict(os.environ, HF_HUB_OFFLINE='1', TRANSFORMERS_OFFLINE='1',
-                   HF_HUB_DISABLE_TELEMETRY='1', TOKENIZERS_PARALLELISM='false')
-        global _worker
-        with _worker_lock:
-            if _worker is None or _worker.poll() is not None or _worker.args != cmd:
-                close_worker()
-                _worker = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True, env=env)
-            try:
-                _worker.stdin.write(json.dumps(dict(question=self.question, inputs=payload), allow_nan=False) + '\n')
-                _worker.stdin.flush()
-                for _ in inputs:
-                    line = _worker.stdout.readline()
-                    require(line, '本机 MLX 推理中断，保留已完成断点')
-                    self._material_seal.check()
-                    yield json.loads(line)
-            except BaseException:
-                close_worker()
-                raise
+        for result in _worker.request(cmd, dict(question=self.question, inputs=payload), len(inputs)):
+            self._material_seal.check()
+            yield result
 
     def complete(self):
         self._material_seal.check()

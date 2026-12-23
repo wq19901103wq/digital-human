@@ -19,6 +19,7 @@ from .. import cache, tracing
 from .fewshot import RecallSession, open_session
 from .persona import PersonaPromptBuilder
 from .history import HistoryError
+from .scopes import online_candidate_scope
 
 _logger = logging.getLogger("digital_human.generator")
 
@@ -190,12 +191,7 @@ class ReplyGenerator:
                 or not switches.get('reranker') or switches.get('reranker_recall')
                 or not switches.get('enabled', True)):
             raise ConfigError('reranker_scope requires group_selected_v1 and learned context_fit_v7 reranking')
-        candidate_scope = switches.get('candidate_scope')
-        if candidate_scope is not None:
-            if (candidate_scope != 'all_eligible_history_v1'
-                    or switches.get('learned') != 'pairwise_xgb_v1'
-                    or not switches.get('enabled', True)):
-                raise ConfigError('candidate_scope requires all_eligible_history_v1 and learned selection')
+        candidate_scope = online_candidate_scope(switches)
         if 'source_overlap_policy' in switches:
             from .learned_selection import POLICY, validate_source_overlap_policy
             overlap_policy = switches['source_overlap_policy']

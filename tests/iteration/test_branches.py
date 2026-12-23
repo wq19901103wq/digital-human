@@ -463,7 +463,8 @@ def test_completed_candidate_can_enter_another_fixed_comparison(tree):
 
 
 def test_promotion_receipt_recovers_crash_between_pointer_and_round(tree, monkeypatch):
-    submit_gen("a", {"llm": {"model": "mA"}})
+    branches.submit("a", "gen", "单一改动", overrides={"llm": {"model": "mA"}},
+                    smoke=True, stage="fixed_test", auto_adopt=True)
     fixed = pass_to_fixed()[0]
     finish(fixed, "adopt")
     save = branches._save_round

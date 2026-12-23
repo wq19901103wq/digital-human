@@ -130,8 +130,12 @@ def load_pointers() -> dict[str, Any]:
 
 @transaction
 def save_pointers(pointers: dict[str, Any]) -> None:
-    if POINTERS_PATH.exists():
-        before = load_pointers()
+    before = load_pointers() if POINTERS_PATH.exists() else {}
+    production = pointers.get('production_gen')
+    if production and production != before.get('production_gen'):
+        from src.generator.scopes import online_candidate_scope
+        online_candidate_scope(load_generator(production)['config'].get('retriever', {}))
+    if before:
         for kind in ('gen', 'judge'):
             key = 'production_' + kind
             if before.get('data') and before.get(key) and before[key] != pointers.get(key):
