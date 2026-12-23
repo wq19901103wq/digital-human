@@ -898,10 +898,12 @@ def service_pause_transport(adapter, directory, *, kind='experiment'):
     """Stop admission on a service block, then persist every admitted case."""
     from src.iteration import branch_packs, control, runner
     from src.judge import corrected
-    from src.llm import LLMError
+    from src.llm import LLMError, request as llm_request
     owner = branch_packs if kind == 'pack' else runner
-    if kind == 'experiment' and os.environ.get('DH_WORKER_RETRY_SINGLE_429') == '1':
+    adaptive = os.environ.get('DH_WORKER_ADAPTIVE_429') == '1' and control.request is not llm_request
+    if kind == 'experiment' and (adaptive or os.environ.get('DH_WORKER_RETRY_SINGLE_429') == '1'):
         corrected.subprocess.defer_single_429 = getattr(control.request, 'defer', None)
+        corrected.subprocess.adaptive_429 = adaptive and corrected.subprocess.defer_single_429 is not None
     original = owner.completed_map
     service_errors = []
     failed = object()

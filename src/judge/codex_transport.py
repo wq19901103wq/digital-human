@@ -467,6 +467,9 @@ class _TransportSubprocess:
         self._service_lock = Lock()
         self._blocked = None
         self.defer_single_429 = None
+        self.adaptive_429 = False
+        self._cooldowns = 0
+        self._retry_pending = False
         self._receipt_lock = Lock()
         self._recorded = False
         self._instructions = ContextVar('codex_judge_developer_instructions', default=None)
@@ -509,6 +512,7 @@ class _TransportSubprocess:
                          'private_failure_diagnostics': self._diagnostic_directory is not None,
                          'stop_on_service_failure': self._stop_on_service_failure,
                          'retry_single_429': self.defer_single_429 is not None,
+                         'adaptive_429': self.adaptive_429,
                          'feature_format_retry': {'enabled': self._feature_format_retry,
                              'max_attempts': FEATURE_FORMAT_ATTEMPTS if self._feature_format_retry else 1,
                              'scope': 'registered_validator_with_schema', 'exception': 'ValueError'},
@@ -566,14 +570,20 @@ class _TransportSubprocess:
         blocking = service_failure_reason(CodexTransportError(detail)) is not None
         if self._stop_on_service_failure and blocking:
             with self._service_lock:
-                if self._blocked is None and self.defer_single_429 and _plain_429(detail):
-                    self.defer_single_429(60)
-                    self.defer_single_429 = None
+                if (self._blocked is None and self.defer_single_429 and not self._retry_pending
+                        and self._cooldowns < (3 if self.adaptive_429 else 1) and _plain_429(detail)):
+                    self._retry_pending = True
+                    self._cooldowns += 1
+                    self.defer_single_429(60 * self._cooldowns, slow_down=self.adaptive_429)
                     detail['retry_after_cooldown'] = True
                 elif self._blocked is None:
                     self._blocked = detail
         if self._tracing is not None:
             self._tracing.note('codex_transport_failure', detail)
+
+    def retry_succeeded(self):
+        with self._service_lock:
+            self._retry_pending = False
 
 
 def _install_failure_diagnostics(module):
@@ -586,7 +596,10 @@ def _install_failure_diagnostics(module):
         for attempt in range(2):
             token = _failure_details.set(None)
             try:
-                return original(client, prompt, schema)
+                response = original(client, prompt, schema)
+                if attempt:
+                    module.subprocess.retry_succeeded()
+                return response
             except (RuntimeError, subprocess.TimeoutExpired) as error:
                 detail = _failure_details.get()
                 if detail is None:

@@ -66,11 +66,17 @@ def limited(directory, *, max_requests=None, seconds=None, min_interval=None, ll
         next_start = started
         cooldown_until = started
 
-        def defer(seconds):
-            nonlocal cooldown_until
+        def defer(seconds, *, slow_down=False):
+            nonlocal cooldown_until, interval
             with lock:
                 cooldown_until = max(cooldown_until, time.monotonic() + seconds)
                 report['judge_429_cooldown_seconds'] = seconds
+                if slow_down:
+                    interval = max(interval, min(60, interval * 2))
+                    report.setdefault('judge_backoffs', []).append(dict(
+                        at=time.time(), cooldown_seconds=seconds, interval_seconds=interval))
+                    write_json(path, report)
+                    print(f'Judge HTTP 429: pause {seconds}s, then space requests by {interval:g}s', flush=True)
 
         @contextmanager
         def paced_request():
