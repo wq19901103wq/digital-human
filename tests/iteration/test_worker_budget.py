@@ -61,6 +61,41 @@ def test_cooldown_defers_already_waiting_judge_without_delaying_llm(
         assert 'judge_backoffs' not in report
 
 
+def test_judge_speedup_resets_on_errors_and_ignores_pre_cooldown_results(tmp_path, requests, monkeypatch):
+    clock = [0.0]
+    monkeypatch.setattr(worker_budget.time, 'monotonic', lambda: clock[0])
+    monkeypatch.setattr(worker_budget.time, 'sleep', lambda s: clock.__setitem__(0, clock[0] + s))
+
+    def succeed(n):
+        for _ in range(n):
+            with control.request():
+                pass
+
+    with worker_budget.limited(tmp_path, min_interval=20.5, llm_min_interval=3):
+        control.request.adaptive_429 = True
+        succeed(9)
+        with pytest.raises(RuntimeError):
+            with control.request():
+                raise RuntimeError('transport failed')
+        succeed(9)
+        with llm.request():
+            pass
+        assert 'judge_speedups' not in saved_budget(tmp_path)
+        with control.request():
+            control.request.defer(60, slow_down=True)
+            clock[0] += 61
+        succeed(9)
+        assert 'judge_speedups' not in saved_budget(tmp_path)
+        succeed(1)
+        assert saved_budget(tmp_path)['judge_speedups'][0]['interval_seconds'] == pytest.approx(32.8)
+        succeed(90)
+        before = clock[0]
+        succeed(1)
+        assert clock[0] - before == pytest.approx(6)
+        control.request.defer(60, slow_down=True)
+        assert saved_budget(tmp_path)['judge_backoffs'][-1]['interval_seconds'] == 12
+
+
 def test_parallel_attempts_and_retries_share_allowance_without_holding_model_lock(tmp_path, requests):
     simultaneous = Barrier(4, timeout=5)
 

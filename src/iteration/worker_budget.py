@@ -63,12 +63,14 @@ def limited(directory, *, max_requests=None, seconds=None, min_interval=None, ll
         if interval is None:
             return request
         pace_lock = Lock()
-        next_start = started
+        last_start = -math.inf
         cooldown_until = started
+        successes = 0
 
         def defer(seconds, *, slow_down=False):
-            nonlocal cooldown_until, interval
+            nonlocal cooldown_until, interval, successes
             with lock:
+                successes = 0
                 cooldown_until = max(cooldown_until, time.monotonic() + seconds)
                 report['judge_429_cooldown_seconds'] = seconds
                 if slow_down:
@@ -78,24 +80,46 @@ def limited(directory, *, max_requests=None, seconds=None, min_interval=None, ll
                     write_json(path, report)
                     print(f'Judge HTTP 429: pause {seconds}s, then space requests by {interval:g}s', flush=True)
 
+        def completed(issued, ok):
+            nonlocal successes, interval
+            with lock:
+                if issued < cooldown_until:
+                    return
+                successes = successes + 1 if ok else 0
+                if successes == 10:
+                    successes = 0
+                    if interval > 6:
+                        interval = max(6, interval * 0.8)
+                        report.setdefault('judge_speedups', []).append(dict(
+                            at=time.time(), interval_seconds=interval))
+                        write_json(path, report)
+                        print(f'Judge 10 successes: space requests by {interval:g}s', flush=True)
+
         @contextmanager
         def paced_request():
-            nonlocal next_start
+            nonlocal last_start
             # Serialize admission only. Network calls and local scoring may overlap.
             with ExitStack() as active:
                 with pace_lock:
                     while True:
                         check()
                         with lock:
-                            remaining = max(next_start, cooldown_until) - time.monotonic()
+                            remaining = max(last_start + interval, cooldown_until) - time.monotonic()
                         if remaining <= 0:
                             break
                         time.sleep(min(remaining, 0.5))
                     active.enter_context(request())
-                    next_start = time.monotonic() + interval
-                yield
+                    issued = last_start = time.monotonic()
+                ok = False
+                try:
+                    yield
+                    ok = True
+                finally:
+                    if paced_request.adaptive_429:
+                        completed(issued, ok)
 
         paced_request.defer = defer
+        paced_request.adaptive_429 = False
         return paced_request
 
     if min_interval is not None:

@@ -904,6 +904,8 @@ def service_pause_transport(adapter, directory, *, kind='experiment'):
     if kind == 'experiment' and (adaptive or os.environ.get('DH_WORKER_RETRY_SINGLE_429') == '1'):
         corrected.subprocess.defer_single_429 = getattr(control.request, 'defer', None)
         corrected.subprocess.adaptive_429 = adaptive and corrected.subprocess.defer_single_429 is not None
+        if corrected.subprocess.adaptive_429:
+            control.request.adaptive_429 = True
     original = owner.completed_map
     service_errors = []
     failed = object()

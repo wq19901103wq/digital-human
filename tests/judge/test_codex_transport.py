@@ -422,7 +422,7 @@ def test_tool_diagnostics_use_frozen_detection_without_private_payloads(event_ty
 
 
 @pytest.mark.parametrize('outcome', ['recovered', 'limited', 'quota', 'budget',
-                                     'adaptive', 'consecutive', 'shared'])
+                                     'adaptive', 'consecutive', 'shared', 'speedup', 'fixed'])
 def test_worker_may_retry_one_plain_429_through_original_budget(tmp_path, monkeypatch, outcome):
     from contextlib import nullcontext
     from src.iteration import control, pack_transport, worker_budget
@@ -432,7 +432,7 @@ def test_worker_may_retry_one_plain_429_through_original_budget(tmp_path, monkey
     monkeypatch.setattr(worker_budget.time, 'sleep', lambda s: clock.__setitem__(0, clock[0] + s))
     monkeypatch.setattr(control, 'check', lambda *args: None)
     monkeypatch.setattr(control, 'request', nullcontext)
-    adaptive = outcome in {'adaptive', 'consecutive', 'shared'}
+    adaptive = outcome in {'adaptive', 'consecutive', 'shared', 'speedup'}
     monkeypatch.setenv('DH_WORKER_RETRY_SINGLE_429', '0' if adaptive else '1')
     monkeypatch.setenv('DH_WORKER_ADAPTIVE_429', '1' if adaptive else '0')
 
@@ -440,7 +440,8 @@ def test_worker_may_retry_one_plain_429_through_original_budget(tmp_path, monkey
         if argv == ['codex', '--version']:
             return subprocess.CompletedProcess(argv, 0, stdout='codex-cli ' + transport.CLI_VERSION)
         calls.append((clock[0], kwargs['input']))
-        if (outcome == 'recovered' and len(calls) == 2) or (outcome == 'adaptive' and len(calls) % 2 == 0):
+        if (outcome in {'speedup', 'fixed'} or (outcome == 'recovered' and len(calls) == 2)
+                or (outcome == 'adaptive' and len(calls) % 2 == 0)):
             Path(argv[argv.index('--output-last-message') + 1]).write_text('{"ok":true}')
             return subprocess.CompletedProcess(argv, 0, stdout='', stderr='')
         error = {'status_code': 429, 'message': 'HTTP 429 Too Many Requests'}
@@ -455,10 +456,13 @@ def test_worker_may_retry_one_plain_429_through_original_budget(tmp_path, monkey
     transport.install(corrected, stop_on_service_failure=True)
     client = corrected.CodexJudgeClient({'provider': 'codex_cli', 'model': 'test-model',
         'reasoning_effort': 'low', 'codex_cli_version': transport.CLI_VERSION, 'timeout_seconds': 30})
-    with worker_budget.limited(tmp_path, max_requests=1 if outcome == 'budget' else 8,
+    with worker_budget.limited(tmp_path, max_requests=1 if outcome == 'budget' else 21,
                                min_interval=10, llm_min_interval=None if outcome == 'shared' else 3), \
             pack_transport.service_pause_transport(transport, tmp_path):
-        if outcome == 'recovered':
+        if outcome in {'speedup', 'fixed'}:
+            for i in range(21):
+                assert client.run(str(i)) == '{"ok":true}'
+        elif outcome == 'recovered':
             assert client.run('same') == '{"ok":true}'
             transport.check_available(corrected)
         elif outcome == 'budget':
@@ -472,7 +476,11 @@ def test_worker_may_retry_one_plain_429_through_original_budget(tmp_path, monkey
                 client.run('same')
             with pytest.raises(transport.CodexServiceBlocked):
                 transport.check_available(corrected)
-    if outcome == 'adaptive':
+    if outcome in {'speedup', 'fixed'}:
+        gaps = [b[0] - a[0] for a, b in zip(calls, calls[1:])]
+        expected = [10] * 9 + [8] * 10 + [6.4] if outcome == 'speedup' else [10] * 20
+        assert gaps == pytest.approx(expected)
+    elif outcome == 'adaptive':
         assert calls == [(0, 'first'), (60, 'first'), (80, 'second'), (200, 'second'),
                          (240, 'third'), (420, 'third'), (480, 'same')]
     else:
