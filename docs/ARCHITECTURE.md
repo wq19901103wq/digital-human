@@ -99,6 +99,26 @@ Share 对消费配置的显式核验仍保留，不通过复制代码强行消�
 `fewshot/` 负责从有资格的历史示例中找候选、评分、选出进入提示词的少量示例。
 这里的“选例”就是选历史回复示例，不是抽取评估题目。
 
+| 从哪里开始 | 用途 |
+|---|---|
+| [session.py](../src/generator/fewshot/session.py) | 线上和常规离线请求共用的历史召回入口，已批准的示例池由 `prepare.py` 准备 |
+| [context_examples.py](../src/generator/fewshot/context_examples.py) | 仅用于离线对照的向量召回、样例准入、历史下文与完整草稿选择 |
+| [context_scores.py](../src/generator/fewshot/context_scores.py) | 单稿 JEV 打分，题面和模型身份记录在 `context_score` 事件中 |
+| [scopes.py](../src/generator/scopes.py) | 生成器加载和生产版本切换共用的候选范围检查。仅开发指针变更不会触发此检查 |
+| [runtime_layout.py](../src/generator/fewshot/runtime_layout.py) | 历史模型证明绑定的实现路径。归档重放按冻结版本读取 |
+
+离线选例在 `retriever.candidate_scope` 中显式指定策略。新对照使用 `context_jev_v2`，
+最多取 20 条不同 ID 的历史记录，允许不同上文有相同回复。旧 `context_jev_v1` 保留按清洗后的回复文本去重。
+两版都排除当前题、与题目消息重合的记录和时间截止点及之后的消息。常规展示最多再带 4 条历史下文，
+遇到时间或消息边界即停。聚焦回复模式省略下文。
+
+`logical` 和 `mixed` 会分别生成原版、单条示例和动态准入三路草稿。后两路在单次生成内共享检索与排序，
+各自决定准入和渲染。JEV 基座用逻辑题给示例和草稿打分。`logical` 取最高分，
+`mixed` 按逻辑分 0.2 筛选后用同一基座的拟人题选择，全未通过时保留原稿。
+这两种题面都使用 8-bit 基座。配对 Judge 从自身版本加载 LoRA 与融合权重，
+使用独立的评分缓存。两条路径仅复用 [JSON 行通信](../src/infrastructure/json_worker.py)，
+每次写入和每条完整响应各有 300 秒上限。超时回收进程，已写入的评分断点仍可复用。
+
 训练编排通过 `GenerationConstraints` 向 `build_prompt` / `generate` 逐题传入
 排除示例 ID 和来源核验函数，不修改召回器私有状态。约束覆盖普通召回、双路选取、
 已有模型评分和重排，以及最终示例展示；任何召回或核验失败都禁止降级生成。
@@ -171,8 +191,8 @@ embedding_runtime 留在原位置：这些入口或模型文件存在冻结字�
 |---|---|
 | 版本与生命周期 | versions、baseline、experiment、runner、acceptance |
 | 协议、结果与晋级 | protocol、record_contract、metrics、gates、promote |
-| 分支、任务与调度 | branches、branch_packs、jobs、scheduler、control、task_state、parallel、progress、journal |
-| 数据与材料保护 | datasets、data_guard、materials、material_compatibility |
+| 分支、任务与调度 | branches、branch_packs、jobs、scheduler、control、task_state、parallel、progress、journal。pack_scheduling 管理开发早停、队列等待与执行时间片，worker_budget 管理模型请求预算 |
+| 数据与材料保护 | datasets、data_guard、material_compatibility。materials/recipes 保存已审配方摘要，materials/validation 负责验证和复用 |
 | 归档与传输 | runtime、runtime_auth、pack_transport、generation_transport、retrieval_profile、retrieval_compare |
 | 训练与来源证据 | training、training_operations、training_evidence、learned_gen、gbdt_evidence、identity_training、identity_training_evidence、fusion、embedding_adoption、embedding_tuning |
 | 已有测量与复用 | measurements、draw_replay、generation_reuse、comparisons、reply_model_report |
@@ -211,7 +231,8 @@ pack_transport 按已认证 manifest 分流旧/新检索代际，混用或缺失
 
 ### Dashboard：展示，不产生实验真相
 
-`server.py` 负责 HTTP 与路由，`report.py` 负责派生报告，changes、version_view、
+`server.py` 负责 HTTP 与路由，`run_data.py` 读取实验并推导状态、统计和采用依据，
+`report.py` 渲染报告，changes、version_view、
 trace_view 负责对应视图。执行器不 import Dashboard：runner 写实验记录，由
 experiment.finish 保存指标与结论；命令入口在执行返回后调用 report.publish_safely。
 报告失败只记录展示错误，不回写实验失败或覆盖完成进度。模型、材料、协议

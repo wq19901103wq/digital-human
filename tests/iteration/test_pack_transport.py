@@ -285,6 +285,7 @@ def test_modern_dispatch_enforces_preflight_on_authenticated_archived_driver(tmp
                          'preflight': 'preflight_transports'}[selection]
     receipt = json.loads(next((directory / receipt_directory).glob('*.json')).read_text())
     assert receipt['preflight_cases'] == args.preflight_cases
+    assert receipt['scheduling_sha256'] == sha256_file(Path(pack_transport.__file__).with_name('pack_scheduling.py'))
     assert receipt['selection_policy'] == {'retry': 'latest_failed_records_only_v1',
         'retain': 'retain_latest_failed_records_v1', 'preflight': 'chat_strata_long_context_spread_v1'}[selection]
     assert receipt['runtime_ref'] == snapshot.name

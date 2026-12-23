@@ -37,6 +37,18 @@ def _run(tmp_path, *, kind='gen_ab', fixed=False, smoke=False, records=None, sta
     return exp, report._load_run(exp)
 
 
+@pytest.mark.parametrize('policy,unit', [('context_jev_v1', '回复文本'), ('context_jev_v2', '历史记录 ID')])
+def test_context_ranker_is_distinct_from_paired_judge(tmp_path, policy, unit):
+    _, run = _run(tmp_path)
+    scope = dict(policy=policy, mode='mixed', resources=dict(release='<test>'))
+    _write(run['instance_dir'] / 'generators/candidate/config.json', dict(retriever=dict(candidate_scope=scope)))
+    _write(run['instance_dir'] / 'judges/base/config.json',
+           dict(mode='jev_mlx', assets={'adapter.safetensors': 'a' * 64, 'features.safetensors': 'b' * 64}))
+    page = report._configuration_html(run)
+    assert unit in page and '未加载适配器' in page and '0.2' in page and '&lt;test&gt;' in page
+    assert '配对 JEV 裁判' in page and 'a' * 12 in page and 'b' * 12 in page
+
+
 def test_failed_smoke_is_not_running_or_a_quality_score(tmp_path):
     state = {'status': 'running', 'verdict': 'experiment_incomplete',
              'metrics': {'attempted': 5, 'pairs': 0, 'failures': 5, 'sign_p': 1.0}}
@@ -425,17 +437,17 @@ def test_history_status_filter_marks_promoted_failed_and_running(tmp_path):
 
 
 def test_baseline_summary_shows_branch_baselines_and_stage_limit(tmp_path):
-    """分支保留的开发版显示为分支基线；stage_limit 挡住的分支给出解除命令。"""
+    """分别展示分支保留的版本、评测阶段和采用设置。"""
     exp, _ = _run(tmp_path)
     instance = exp.parent.parent
     _write(instance / 'branches/gen-conversation/state.json', {
         'rounds': ['r-0003'], 'stage_limit': 'development',
         'development': {'candidate_ref': 'g-0020', 'experiment_id': 'branch-gen-conversation-r-0003-dev'}})
     _write(instance / 'branches/luna/state.json', {
-        'rounds': ['r-0001'],
+        'rounds': ['r-0001'], 'stage_limit': 'fixed_test', 'auto_adopt': True,
         'development': {'candidate_ref': 'j-0019', 'experiment_id': 'branch-luna-r-0001-dev'}})
     page = report._baseline_summary(instance)
     assert '分支基线' in page and 'gen-conversation' in page
     assert 'g-0020' in page and 'j-0019' in page
-    assert 'limit --stage fixed_test gen-conversation' in page
-    assert '🔒' in page
+    assert '开发对照 · 交付对照结果' in page
+    assert '已启用固定阶段 · 已启用自动采用' in page

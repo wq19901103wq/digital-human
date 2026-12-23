@@ -12,79 +12,19 @@ from urllib.parse import quote
 from zoneinfo import ZoneInfo
 
 from src.infrastructure import tracing
-from ..iteration import experiment, gates, promote, protocol
+from ..iteration import experiment, gates, protocol
 from ..judge import normalize_mode
 from ..iteration.progress import is_active
 from src.infrastructure.storage import atomic_write
 
 from .components import _e, _version_url, _version_link, _pre, _details, _badge, _title, _run_url
-from .read_scope import once, scope
+from .read_scope import scope
+from .run_data import (_current_run, _initial_net, _json, _load_run, _local_delta,
+                       _phase, _previous_task, _promoted, _reason, _runs, _status, _status_bucket)
 from .pack_metadata import summary as _pack_summary
 
 _UI = Path(__file__).resolve().parent
 _logger = logging.getLogger('digital_human.dashboard.report')
-_LABELS = {
-    'merge_to_iteration_baseline': ('开发评测达标', 'success'),
-    'adopt': ('固定验收通过', 'success'),
-    'reject': ('未达到采用条件', 'danger'),
-    'observe': ('改善不足，继续观察', 'warning'),
-}
-
-
-@once
-def _json(path: Path) -> dict:
-    return json.loads(path.read_text(encoding='utf-8')) if path.exists() else {}
-
-
-def _phase(spec: dict) -> tuple[str, str]:
-    if spec.get('comparison'):
-        return '专项判别比较', 'comparison'
-    if spec.get('smoke'):
-        return '连接检查', 'smoke'
-    if spec.get('material_repair') or spec.get('lr_retrain'):
-        return '重训控制实验', 'development'
-    if spec.get('dataset') == 'fixed_test':
-        return '固定验收', 'fixed'
-    if spec.get('purpose') == 'gen_optimization':
-        return '生成器策略优化', 'development'
-    return ('裁判抽样校准' if spec.get('kind') == 'judge_eval' else '生成器开发评测'), 'development'
-
-
-def _status(spec: dict, state: dict) -> tuple[str, str]:
-    if state.get('status') in ('paused', 'stopped', 'interrupted', 'queued'):
-        return {'paused': '已暂停', 'stopped': '已停止', 'interrupted': '已中断', 'queued': '等待执行'}[state['status']], 'neutral'
-    if (state.get('resolution') or {}).get('verified_by'):
-        return '历史失败 · 新配置已验证', 'neutral'
-    if is_active(state.get('progress') or {}):
-        return '运行中', 'success'
-    if state.get('verdict') == 'experiment_incomplete':
-        return '执行失败，待重试', 'danger'
-    if state.get('status') != 'finished':
-        return '尚未完成', 'neutral'
-    if spec.get('smoke'):
-        return '连接检查通过', 'success'
-    if gates.diagnostic_reason(spec):
-        return '诊断对比完成', 'neutral'
-    if spec.get('kind') == 'judge_eval' and state.get('verdict') == 'merge_to_iteration_baseline':
-        return '本轮校准达标', 'success'
-    return _LABELS.get(state.get('verdict'), ('已结束，暂无结论', 'neutral'))
-
-
-def _reason(spec: dict, state: dict) -> str:
-    if is_active(state.get('progress') or {}):
-        return '任务正在运行，以下识别率来自已完成的有效题，结束后才形成结论。'
-    resolution = state.get('resolution') or {}
-    if resolution.get('verified_by'):
-        return str(resolution.get('reason') or '同一组失败题已由新任务验证通过；原始失败结果保留。')
-    if spec.get('smoke') and state.get('status') == 'finished':
-        return '本次连接检查已完成，不形成效果改善或版本采用结论。'
-    if state.get('status') == 'finished' and gates.diagnostic_reason(spec):
-        return gates.diagnostic_reason(spec)
-    reason = str(state.get('reason') or '暂无最终结论；这里不代表后台进程一定仍在运行。')
-    if state.get('verdict') == 'merge_to_iteration_baseline':
-        reason = reason.replace('，并入开发基线', '，满足开发基线晋升条件')
-    # 历史账单沿用生成器措辞；裁判的优化方向是识别数上升。原文仍保留在诊断区。
-    return reason.replace('严格下降', '严格上升') if spec.get('kind') == 'judge_eval' else reason
 
 
 def _page(title: str, body: str, instance: str = '', live_url: str = '') -> str:
@@ -102,40 +42,6 @@ def _page(title: str, body: str, instance: str = '', live_url: str = '') -> str:
 
 def _stat(label: str, value: Any, foot: str) -> str:
     return f'<div class="stat"><div class="stat-label">{_e(label)}</div><strong class="stat-value">{_e(value)}</strong><div class="stat-foot">{_e(foot)}</div></div>'
-
-
-def _load_run(exp_dir: Path, include_records: bool = True) -> dict:
-    spec, state = experiment.spec_of(exp_dir), experiment.state_of(exp_dir)
-    review = promote.threshold_review(exp_dir)
-    if review:
-        state = {**state, 'verdict': review['decision']['verdict'],
-                 'reason': '按修订门槛复核：' + review['decision']['reason'] +
-                           '；原协议结论保留为 ' + review['original_verdict'],
-                 'threshold_review': review}
-    # 固定集报告只读汇总，不能把答案藏进折叠区或原始 JSON。
-    records = {}
-    if include_records and spec.get('dataset') != 'fixed_test':
-        records, _ = protocol.summarize_final_records(exp_dir / 'cases.jsonl')
-    metrics = state.get('metrics') or {}
-    progress = state.get('progress') or {}
-    if progress and state.get('status') != 'finished':
-        metrics = {**progress.get('counts', {}), 'attempted': progress.get('total', 0)}
-    attempted = metrics.get('attempted', metrics.get('n', spec.get('smoke_limit') or len(records)))
-    failures = metrics.get('failures', sum(r.get('status') == 'failed' for r in records.values()))
-    pairs = metrics.get('pairs', sum(r.get('status') != 'failed' for r in records.values()))
-    return {'spec': spec, 'state': state, 'metrics': metrics, 'records': list(records.values()),
-            'attempted': attempted, 'failures': failures, 'pairs': pairs, 'dir': exp_dir,
-            'instance_dir': exp_dir.parent.parent}
-
-
-@once
-def _runs(exp_root: Path) -> list[dict]:
-    items = [_load_run(p.parent, include_records=False) for p in exp_root.glob('*/spec.json')]
-    return sorted(items, key=lambda r: (r['spec'].get('created', ''), r['spec']['id']), reverse=True)
-
-
-def _current_run(runs: list) -> dict:
-    return next((r for r in runs if is_active(r['state'].get('progress') or {})), runs[0])
 
 
 def _error_html(run: dict) -> str:
@@ -215,6 +121,14 @@ def _feature_judge_pipeline(config: dict, features) -> str:
 
 def _judge_pipeline(config: dict, directory: Path) -> str:
     mode = normalize_mode(config.get('mode'))
+    if mode == 'jev_mlx':
+        assets = config.get('assets') or {}
+        def binding(key):
+            return _e(str(assets.get(key) or '未记录')[:12])
+        return ('<div class="judge-pipeline"><strong>配对 JEV 裁判</strong>'
+                '<p>按盲序比较真人与候选回复。配置中的权重摘要为 '
+                f'LoRA <code>{binding("adapter.safetensors")}</code> · '
+                f'特征融合 <code>{binding("features.safetensors")}</code>。</p></div>')
     llm = config.get('llm') or {}
     model_name = llm.get('model', '模型未记录')
     if mode != 'corrected_pairwise':
@@ -241,7 +155,19 @@ def _judge_pipeline(config: dict, directory: Path) -> str:
 
 
 def _generator_pipeline(config: dict) -> str:
-    enabled = (config.get('retriever') or {}).get('enabled', True)
+    retriever = config.get('retriever') or {}
+    enabled = retriever.get('enabled', True)
+    scope = retriever.get('candidate_scope')
+    if isinstance(scope, dict) and scope.get('policy') in ('context_jev_v1', 'context_jev_v2'):
+        mode = scope.get('mode')
+        release = str((scope.get('resources') or {}).get('release') or '未记录')[:12]
+        selection = {'mixed': '三路选稿，逻辑分达到 0.2 后按拟人题得分选择，全部未过时回到原稿。',
+                     'logical': '三路选稿，取逻辑题得分最高的完整回复。'}.get(mode, '')
+        unit = '回复文本' if scope['policy'] == 'context_jev_v1' else '历史记录 ID'
+        ranking = '逻辑题得分加同一对象和近期加分' if scope.get('peer_recent_days') else '逻辑题得分'
+        return ('<div class="generator-pipeline"><strong>离线上下文选例</strong>'
+                f'<p>最多召回 20 条，按{unit}去重。JEV 8-bit 基座 <code>{_e(release)}</code>，'
+                f'未加载适配器。按{ranking}排序，策略 <code>{_e(mode)}</code>。{selection}</p></div>')
     shots = config.get('max_shots_per_case', '未记录')
     budget = config.get('shots_char_budget', '未记录')
     style = f'风格召回：每题最多 {_e(shots)} 条示例，字数上限 {_e(budget)}。' if enabled else '本版本关闭风格示例召回。'
@@ -484,14 +410,6 @@ def _rate_cards(run: dict) -> str:
     return body
 
 
-def _previous_task(run: dict) -> dict | None:
-    order = (run['spec'].get('created', ''), run['spec']['id'])
-    for item in _runs(run['dir'].parent):
-        if item['spec'].get('kind') == run['spec'].get('kind') and (item['spec'].get('created', ''), item['spec']['id']) < order:
-            return item
-    return None
-
-
 def _delta_table(rows: list) -> str:
     if not rows:
         return ''
@@ -510,13 +428,6 @@ def _delta_html(title: str, delta: dict) -> str:
     if delta['metadata']:
         content += '<p class="help">以下是快照标记变化，评测输入以任务绑定的数据版本为准：</p>' + _delta_table(delta['metadata'])
     return heading + content
-
-
-def _local_delta(run: dict) -> dict:
-    from .changes import snapshot_delta
-    spec = run['spec']
-    return snapshot_delta(run['instance_dir'], 'judges' if spec.get('kind') == 'judge_eval' else 'generators',
-                          spec.get('baseline_ref', ''), spec.get('candidate_ref', ''))
 
 
 def _change_summary(run: dict) -> str:
@@ -610,15 +521,6 @@ def _dashboard_intro(runs: list, instance: str) -> str:
     resolved = sum(bool((r['state'].get('resolution') or {}).get('verified_by')) for r in failed)
     stats = f'<div class="summary-counts"><span>任务记录 <strong>{len(runs)}</strong></span><span>有效评测 <strong>{len(valid)}</strong></span><span>待处理失败 <strong>{len(failed) - resolved}</strong></span><span class="help">保留历史失败 {len(failed)} 条，其中 {resolved} 条已由新配置验证</span></div>'
     return hero + stats
-
-
-def _initial_net(run: dict) -> int | None:
-    """Initial net uses the same counts as initial accuracy, never confirmed votes."""
-    baseline = run['metrics'].get('identified_baseline')
-    candidate = run['metrics'].get('identified_candidate')
-    if not run['pairs'] or baseline is None or candidate is None:
-        return None
-    return candidate - baseline if run['spec'].get('kind') == 'judge_eval' else baseline - candidate
 
 
 def _history_rates(run: dict) -> str:
@@ -756,31 +658,6 @@ def _history_adoption(run: dict) -> str:
     if baseline:
         text += '；对照：' + '、'.join(baseline)
     return _e(text)
-
-
-def _status_bucket(spec: dict, state: dict) -> str:
-    """列表状态筛选桶：running / passed / failed / done（已完成其他）。"""
-    if is_active(state.get('progress') or {}) or state.get('status') != 'finished':
-        return 'running'
-    if state.get('verdict') == 'experiment_incomplete' and not (state.get('resolution') or {}).get('verified_by'):
-        return 'failed'
-    if state.get('verdict') in ('adopt', 'merge_to_iteration_baseline'):
-        return 'passed'
-    return 'done'
-
-
-def _promoted(run: dict, ptr: dict) -> bool:
-    """已晋升 = 指针切换或推全凭证等硬证据；数值达标（verdict）不算晋升。"""
-    spec = run['spec']
-    ref = spec.get('candidate_ref')
-    if not ref or spec.get('comparison'):
-        return False
-    if ptr.get('branch_promotions', {}).get(spec.get('id')) == ref:
-        return True
-    if spec.get('branch_round'):
-        return False
-    return any(ptr.get(key) == ref for key in
-               ('production_gen', 'iteration_gen', 'production_judge', 'iteration_judge'))
 
 
 @scope

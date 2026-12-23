@@ -345,7 +345,7 @@
       "rule": "后台来自实验记录，失败和暂停如实展示；采用状态读取共享指针及同基线的分支开发记录，固定答案不可出现在页面",
       "enforcement": "code",
       "code": [
-        "src/dashboard/report.py::_runs",
+        "src/dashboard/run_data.py::_runs",
         "src/dashboard/server.py::_AuditGuardHandler"
       ],
       "tests": [
