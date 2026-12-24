@@ -36,6 +36,7 @@ def private_server(tmp_path, monkeypatch):
 @pytest.mark.parametrize('method', ['GET', 'HEAD'])
 @pytest.mark.parametrize('path', [
     '/dashboard/index.html', '/api/live/demo', '/api/trace/demo/run/' + 'a' * 32,
+    '/instances/demo/experiments/example/index.html?from=mobile',
     '/dashboard/demo/versions/share/s-0005/index.html?view=attributes',
     '/instances/demo/share/s-0005/content/wiki.xml',
     '/instances/demo/share/s-0001/content/wiki.xml?download=1',
@@ -54,7 +55,18 @@ def test_anonymous_requests_are_rejected_before_dispatch(private_server, method,
     assert response.code == 401
     assert response.headers['WWW-Authenticate'].startswith('Basic ')
     assert 'no-store' in response.headers['Cache-Control']
-    assert response.read() == b''
+    body = response.read()
+    if '/index.html' in path:
+        assert response.headers.get_content_type() == 'text/html'
+        assert response.headers['Content-Disposition'] == 'inline'
+        assert int(response.headers['Content-Length']) > 0
+        if method == 'GET':
+            assert 'Safari' in body.decode()
+            assert b'demo' not in body and b'SYNTHETIC_PRIVATE' not in body
+        else:
+            assert body == b''
+    else:
+        assert body == b''
     assert not (root / 'dashboard').exists()
 
 

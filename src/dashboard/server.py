@@ -24,6 +24,17 @@ from . import auth
 
 ROOT = Path(__file__).resolve().parents[2]  # src/dashboard/server.py → 项目根
 
+_LOGIN_HELP = """<!doctype html>
+<html lang="zh-CN"><meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>请登录实验看板</title>
+<style>body{font:17px/1.7 system-ui;color:#203449;max-width:30em;margin:12vh auto;padding:0 24px}
+h1{font-size:1.45em}</style>
+<h1>请登录实验看板</h1>
+<p>在浏览器的登录框中输入看板账号和密码。</p>
+<p>如果没有弹出登录框，请点右上角的「…」，选择在 Safari 或系统浏览器中打开。</p>
+</html>""".encode('utf-8')
+
 
 def _instances_root():
     return Path(os.environ.get('DH_INSTANCES_ROOT', str(ROOT / 'instances'))).resolve()
@@ -49,10 +60,18 @@ class _AuditGuardHandler(http.server.SimpleHTTPRequestHandler):
         supplied = self.headers.get_all('Authorization', [])
         if len(supplied) == 1 and hmac.compare_digest(supplied[0].encode(), expected.encode()):
             return True
+        path = self.path.partition('?')[0]
+        page = path.startswith(('/dashboard/', '/instances/')) and path.endswith('/index.html')
+        body = _LOGIN_HELP if page else b''
         self.send_response(401)
         self.send_header('WWW-Authenticate', 'Basic realm="Private dashboard", charset="UTF-8"')
-        self.send_header('Content-Length', '0')
+        if page:
+            self.send_header('Content-Type', 'text/html; charset=utf-8')
+            self.send_header('Content-Disposition', 'inline')
+        self.send_header('Content-Length', str(len(body)))
         self.end_headers()
+        if body and self.command != 'HEAD':
+            self.wfile.write(body)
         return False
 
     def _local_direct(self) -> bool:
