@@ -135,22 +135,28 @@ def _digest(value):
 def _rpc(process, selector, pending, request, deadline):
     process.stdin.write(json.dumps(request) + '\n')
     process.stdin.flush()
+    # A configuration response may span thousands of pipe reads.
+    pending = bytearray(pending)
+    scanned = 0
     while time.monotonic() < deadline:
-        while b'\n' in pending:
-            line, pending = pending.split(b'\n', 1)
+        while (end := pending.find(b'\n', scanned)) >= 0:
+            line = pending[:end]
+            del pending[:end + 1]
+            scanned = 0
             if not line.strip():
                 continue
             response = json.loads(line)
             if response.get('id') == request['id']:
                 if 'error' in response:
                     raise RuntimeError(f'Codex configuration preflight rejected {request["method"]}')
-                return response['result'], pending
+                return response['result'], bytes(pending)
         if not selector.select(max(0, deadline - time.monotonic())):
             break
         chunk = os.read(process.stdout.fileno(), 65536)
         if not chunk:
             raise RuntimeError(f'Codex configuration preflight exited during {request["method"]}')
-        pending += chunk
+        scanned = len(pending)
+        pending.extend(chunk)
     raise TimeoutError(f'Codex configuration preflight timed out during {request["method"]}')
 
 

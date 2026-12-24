@@ -97,6 +97,20 @@ def test_configuration_rpc_preserves_pending_responses_and_skips_notifications()
     assert json.loads(process.stdin.getvalue()) == request
 
 
+def test_configuration_rpc_reads_fragmented_large_response(monkeypatch):
+    process = SimpleNamespace(stdin=io.StringIO(), stdout=SimpleNamespace(fileno=lambda: 1))
+    selector = SimpleNamespace(select=lambda timeout: [True])
+    payload = {'layers': ['例' * 90000]}
+    message = json.dumps({'id': 2, 'result': payload}, ensure_ascii=False).encode()
+    chunks = iter([b'ce"}\n\n' + message[:17],
+                   *(message[i:i + 257] for i in range(17, len(message), 257)),
+                   b'\nnext'])
+    monkeypatch.setattr(transport.os, 'read', lambda *args: next(chunks))
+    result, rest = transport._rpc(process, selector, b'{"method":"noti',
+                                  {'id': 2, 'method': 'config/read'}, transport.time.monotonic() + 10)
+    assert result == payload and type(rest) is bytes and rest == b'next'
+
+
 def test_configuration_rpc_error_does_not_expose_server_details():
     process = SimpleNamespace(stdin=io.StringIO())
     with pytest.raises(RuntimeError, match='rejected config/read') as error:
