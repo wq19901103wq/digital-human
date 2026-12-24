@@ -243,3 +243,39 @@ def test_draft_edit_preserves_silence_and_checks_prompts(isolated, monkeypatch):
     editor.response = '{"replies":[""]}'
     with pytest.raises(RuntimeError, match='Invalid edited'):
         gen.generate(isolated.case)
+
+
+@pytest.mark.parametrize('first,prompt', [('filler', 'alternate'), ('plain', 'normal')])
+def test_compact_draft_edit(isolated, monkeypatch, first, prompt):
+    import json
+
+    editor = type(isolated.client)()
+    monkeypatch.setattr(runtime, 'ChatClient', lambda settings, config: editor)
+    option = dict(turns=2, mask='Exampletown|[0-9]{6}', trigger='^filler', prompt='alternate')
+    config = {'draft_edit': {'model': {'model': 'example'}, 'prompt': 'normal', 'compact': option}}
+    gen = ReplyGenerator(isolated.settings, config, isolated.client, prompt_root=isolated.root,
+                         pool_path=isolated.root / 'fewshot_pool.jsonl')
+    original = [first, 'Aster at Exampletown']
+    draft = {'replies': original.copy()}
+    monkeypatch.setattr(runtime.cache, 'memo', lambda layer, key, produce: draft)
+    case = dict(isolated.case, context=[
+        dict(is_self=False, sender='Aster', text='omitted'),
+        dict(is_self=True, sender='Author', text='Aster at Exampletown'),
+        dict(is_self=False, sender='Aster', text='123456')])
+    editor.response = '{"replies":["⟦1⟧ at ⟦2⟧"]}'
+    assert gen.generate(case)['replies'] == ['Aster at Exampletown']
+    assert editor.calls[0][0]['content'] == prompt
+    payload = json.loads(editor.calls[0][1]['content'])
+    assert payload['context'] == '我 ⟦1⟧ at ⟦2⟧\n⟦1⟧ ⟦3⟧'
+    assert payload['replies'] == [first, '⟦1⟧ at ⟦2⟧']
+    assert draft['replies'] == original and not isolated.client.calls
+    for bad in ('⟦3⟧', '⟦9⟧', '⟦2⟧⟦1⟧', '⟦1⟧⟦1⟧', '⟦1'):
+        editor.response = json.dumps({'replies': [bad]})
+        assert gen.generate(case)['replies'] == original
+
+
+def test_compact_draft_edit_settings():
+    option = dict(turns=2, mask='hidden', trigger='^example', prompt='alternate')
+    for bad in (dict(turns=0), dict(trigger='['), dict(mask=''), dict(prompt=None)):
+        with pytest.raises(ConfigError, match='compact'):
+            runtime._CompactEdit({**option, **bad})

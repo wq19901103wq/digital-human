@@ -103,6 +103,59 @@ class _ReferenceRetriever:
         return self._wrapped.retrieve(**{**kwargs, 'reference_ids': self._ids})
 
 
+class _CompactEdit:
+    """Project the last few turns and the draft into one local alias namespace."""
+
+    def __init__(self, config):
+        if (not isinstance(config, dict) or set(config) != {'turns', 'mask', 'trigger', 'prompt'}
+                or type(config['turns']) is not int or config['turns'] <= 0
+                or any(not isinstance(config[k], str) or not config[k].strip()
+                       for k in ('mask', 'trigger', 'prompt'))):
+            raise ConfigError('Invalid compact draft edit settings')
+        self.turns = config['turns']
+        self.prompt = config['prompt']
+        try:
+            self.mask = re.compile(r'⟦[^⟧]*⟧|(?:' + config['mask'] + ')')
+            self.trigger = re.compile(config['trigger'])
+        except re.error as exc:
+            raise ConfigError('Invalid compact draft edit pattern') from exc
+
+    def prepare(self, context, replies):
+        from .context.reply_source import prefix
+        names = {str(m['sender']) for m in context if m.get('sender')} - {'我'}
+        pattern = self.mask
+        if names:
+            pattern = re.compile(pattern.pattern + '|' + '|'.join(map(re.escape, sorted(names, key=len, reverse=True))))
+        aliases = {}
+
+        def token(text):
+            return aliases.setdefault(text, f'⟦{len(aliases) + 1}⟧')
+
+        def mask(text):
+            return pattern.sub(lambda m: token(m.group()) if m.group() else '', text)
+
+        lines = []
+        for m in context[-self.turns:]:
+            speaker = '我' if m.get('is_self') is True else token(str(m.get('sender') or '?'))
+            lines.append(f"{prefix(m)}{speaker} {mask(m.get('text') or '')}")
+        projected = [mask(r) for r in replies]
+        return lines, projected, {v: k for k, v in aliases.items()}
+
+    @staticmethod
+    def restore(replies, projected, aliases):
+        marker = re.compile(r'⟦[0-9]+⟧')
+        pending = iter(marker.findall(''.join(projected)))
+        restored = []
+        for text in replies:
+            for token in marker.findall(text):
+                if token not in aliases or token not in pending:
+                    return None
+            if re.search('[⟦⟧]', marker.sub('', text)):
+                return None
+            restored.append(marker.sub(lambda m: aliases[m.group()], text))
+        return restored
+
+
 class ReplyGenerator:
     def __init__(
         self,
@@ -119,14 +172,17 @@ class ReplyGenerator:
         self._settings = settings
         self._cfg = gen_cfg
         self._draft_editor = None
+        self._compact_edit = None
         edit = gen_cfg.get('draft_edit')
         if edit is not None:
-            if (not isinstance(edit, dict) or set(edit) != {'model', 'prompt'}
+            if (not isinstance(edit, dict) or set(edit) - {'compact'} != {'model', 'prompt'}
                     or not isinstance(edit['prompt'], str) or not edit['prompt'].strip()
                     or not isinstance(edit['model'], dict) or not edit['model'].get('model')):
                 raise ConfigError('draft_edit requires a model configuration and prompt')
             if gen_cfg.get('context_projection') or gen_cfg.get('context_bot_history'):
                 raise ConfigError('draft_edit requires unprojected context')
+            if 'compact' in edit:
+                self._compact_edit = _CompactEdit(edit['compact'])
             self._draft_editor = ChatClient(settings, edit['model'])
         # 单客户端或 {"private":…, "group":…}；按 case 聊天类型选择
         self._llm = llm if isinstance(llm, dict) else {"private": llm, "group": llm}
@@ -499,17 +555,27 @@ class ReplyGenerator:
         # The generation cache holds only the first pass. The editor's own
         # request key includes its model, instructions, context and exact draft.
         from .context.reply_source import prefix
-        context = []
-        for message in case.get('context', []):
-            flag = message.get('is_self')
-            speaker = '我'
-            if flag is not True:
-                role = '[其他人]' if flag is False else '[身份未标明]'
-                speaker = role + str(message.get('sender') or '?')
-            context.append(f"{prefix(message)}{speaker} {message.get('text', '')}")
-        payload = dict(chat_type=case['chat_type'], self='我', context='\n'.join(context),
-                       replies=draft['replies'])
-        messages = [{'role': 'system', 'content': self._cfg['draft_edit']['prompt']},
+        prompt = self._cfg['draft_edit']['prompt']
+        history = case.get('context', [])
+        replies = draft['replies']
+        compact = self._compact_edit
+        triggered = False
+        if compact:
+            triggered = any(compact.trigger.search(r) for r in replies)
+            if triggered:
+                prompt = compact.prompt
+            context, replies, aliases = compact.prepare(history, replies)
+        else:
+            context = []
+            for message in history:
+                flag = message.get('is_self')
+                speaker = '我'
+                if flag is not True:
+                    role = '[其他人]' if flag is False else '[身份未标明]'
+                    speaker = role + str(message.get('sender') or '?')
+                context.append(f"{prefix(message)}{speaker} {message.get('text', '')}")
+        payload = dict(chat_type=case['chat_type'], self='我', context='\n'.join(context), replies=replies)
+        messages = [{'role': 'system', 'content': prompt},
                     {'role': 'user', 'content': json.dumps(payload, ensure_ascii=False)}]
         if review_prompt is not None and review_prompt(copy.deepcopy(messages)) is not True:
             raise ConfigError('draft edit prompt review was not approved')
@@ -519,10 +585,17 @@ class ReplyGenerator:
         parsed = self._validate(self._parse(raw), False)
         if parsed is None:
             raise RuntimeError('Invalid edited reply')
+        invalid_alias = False
+        if compact:
+            restored = compact.restore(parsed['replies'], replies, aliases)
+            invalid_alias = restored is None
+            if not invalid_alias:
+                parsed['replies'] = restored
         fallback = forced_reply and not parsed['replies']
         tracing.note('draft_edit', dict(original=draft['replies'], edited=parsed['replies'],
-                                        forced_fallback=fallback))
-        return draft if fallback else {**draft, **parsed}
+                                        forced_fallback=fallback, triggered=triggered,
+                                        invalid_alias=invalid_alias))
+        return draft if fallback or invalid_alias else {**draft, **parsed}
 
     def _generate(self, messages, client, forced_reply, *,
                   constraints: GenerationConstraints | None = None):

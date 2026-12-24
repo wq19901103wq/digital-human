@@ -30,6 +30,8 @@ _validator = ContextVar("result_cache_validator", default=None)
 # a fresh identity.
 _CODE_DIGEST_ALIASES = {
     # The optional editor runs after the unchanged first-pass generation cache.
+    "6b9c75aa9c210d5346634e078c9d5a157ee9fb5e52061f0d35b9a893bb29ecf6":
+        "2d9507fd54913a9dc995c3bae6df7604c9ac97dbe142dc9230b78b9c8832f531",
     "c14996e63a3aa36b28ee4c59cba80614f057a505610bf9eb5c5f4264428aed4a":
         "2d9507fd54913a9dc995c3bae6df7604c9ac97dbe142dc9230b78b9c8832f531",
     # Only extracted the online scope guard. Prompts and output parsing are identical.
