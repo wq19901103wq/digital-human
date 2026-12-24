@@ -118,6 +118,16 @@ class ReplyGenerator:
         share = require_runtime(gen_cfg, consumer='gen')
         self._settings = settings
         self._cfg = gen_cfg
+        self._draft_editor = None
+        edit = gen_cfg.get('draft_edit')
+        if edit is not None:
+            if (not isinstance(edit, dict) or set(edit) != {'model', 'prompt'}
+                    or not isinstance(edit['prompt'], str) or not edit['prompt'].strip()
+                    or not isinstance(edit['model'], dict) or not edit['model'].get('model')):
+                raise ConfigError('draft_edit requires a model configuration and prompt')
+            if gen_cfg.get('context_projection') or gen_cfg.get('context_bot_history'):
+                raise ConfigError('draft_edit requires unprojected context')
+            self._draft_editor = ChatClient(settings, edit['model'])
         # 单客户端或 {"private":…, "group":…}；按 case 聊天类型选择
         self._llm = llm if isinstance(llm, dict) else {"private": llm, "group": llm}
         self.source_check = None
@@ -480,7 +490,39 @@ class ReplyGenerator:
         if tool_background is not None:
             tool_background.check()
         self._check_request_sources(constraints)
+        if self._draft_editor is not None and result['replies']:
+            result = self._edit_draft(case, result, forced_reply, constraints, review_prompt)
+            self._check_request_sources(constraints)
         return {**result, "latency_ms": round((time.perf_counter() - started) * 1000, 3)}
+
+    def _edit_draft(self, case, draft, forced_reply, constraints, review_prompt):
+        # The generation cache holds only the first pass. The editor's own
+        # request key includes its model, instructions, context and exact draft.
+        from .context.reply_source import prefix
+        context = []
+        for message in case.get('context', []):
+            flag = message.get('is_self')
+            speaker = '我'
+            if flag is not True:
+                role = '[其他人]' if flag is False else '[身份未标明]'
+                speaker = role + str(message.get('sender') or '?')
+            context.append(f"{prefix(message)}{speaker} {message.get('text', '')}")
+        payload = dict(chat_type=case['chat_type'], self='我', context='\n'.join(context),
+                       replies=draft['replies'])
+        messages = [{'role': 'system', 'content': self._cfg['draft_edit']['prompt']},
+                    {'role': 'user', 'content': json.dumps(payload, ensure_ascii=False)}]
+        if review_prompt is not None and review_prompt(copy.deepcopy(messages)) is not True:
+            raise ConfigError('draft edit prompt review was not approved')
+        self._check_request_sources(constraints)
+        with cache.validation(lambda raw: self._validate(self._parse(raw), False) is not None):
+            raw = self._draft_editor.chat(messages, json_mode=True)
+        parsed = self._validate(self._parse(raw), False)
+        if parsed is None:
+            raise RuntimeError('Invalid edited reply')
+        fallback = forced_reply and not parsed['replies']
+        tracing.note('draft_edit', dict(original=draft['replies'], edited=parsed['replies'],
+                                        forced_fallback=fallback))
+        return draft if fallback else {**draft, **parsed}
 
     def _generate(self, messages, client, forced_reply, *,
                   constraints: GenerationConstraints | None = None):

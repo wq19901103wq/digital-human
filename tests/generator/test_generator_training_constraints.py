@@ -196,3 +196,50 @@ def test_original_source_check_override_preserves_request_constraints(isolated, 
         with pytest.raises(ConfigError, match='source changed'):
             generator.generate(isolated.case, constraints=constraints)
         assert len(isolated.client.calls) == 1
+
+
+@pytest.mark.parametrize('forced,edited,expected', [
+    (True, ['reply'], ['reply']),
+    (True, [], ['synthetic reply']),
+    (False, [], []),
+])
+def test_draft_edit_after_cached_generation(isolated, monkeypatch, forced, edited, expected):
+    import json
+    calls = []
+
+    class Editor:
+        def chat(self, messages, json_mode):
+            calls.append(messages)
+            return json.dumps({'replies': edited})
+
+    monkeypatch.setattr(runtime, 'ChatClient', lambda settings, config: Editor())
+    config = {'draft_edit': {'model': {'model': 'example'}, 'prompt': 'synthetic instruction'}}
+    gen = ReplyGenerator(isolated.settings, config, isolated.client, prompt_root=isolated.root,
+                         pool_path=isolated.root / 'fewshot_pool.jsonl')
+    draft = {'replies': ['synthetic reply']}
+    monkeypatch.setattr(runtime.cache, 'memo', lambda layer, key, produce: draft)
+    case = dict(isolated.case, human_reply=['hidden'], context=[
+        dict(is_self=True, sender='author', text='hello'),
+        dict(is_self=False, sender='other', text='question', extra='hidden')])
+    assert gen.generate(case, forced_reply=forced)['replies'] == expected
+    assert draft == {'replies': ['synthetic reply']} and not isolated.client.calls
+    assert len(calls) == 1 and 'hidden' not in str(calls)
+    assert json.loads(calls[0][1]['content']) == dict(
+        chat_type='private', self='我', context='我 hello\n[其他人]other question', replies=draft['replies'])
+
+
+def test_draft_edit_preserves_silence_and_checks_prompts(isolated, monkeypatch):
+    editor = type(isolated.client)()
+    monkeypatch.setattr(runtime, 'ChatClient', lambda settings, config: editor)
+    config = {'draft_edit': {'model': {'model': 'example'}, 'prompt': 'synthetic instruction'}}
+    gen = ReplyGenerator(isolated.settings, config, isolated.client, prompt_root=isolated.root,
+                         pool_path=isolated.root / 'fewshot_pool.jsonl')
+    isolated.client.response = '{"replies":[]}'
+    assert gen.generate(isolated.case, False)['replies'] == [] and not editor.calls
+    isolated.client.response = '{"replies":["draft"]}'
+    with pytest.raises(ConfigError, match='edit prompt'):
+        gen.generate(isolated.case, review_prompt=lambda m: m[0]['content'] != 'synthetic instruction')
+    assert not editor.calls
+    editor.response = '{"replies":[""]}'
+    with pytest.raises(RuntimeError, match='Invalid edited'):
+        gen.generate(isolated.case)

@@ -29,6 +29,9 @@ _validator = ContextVar("result_cache_validator", default=None)
 # ranker training remain valid. Aliased by exact bytes; any further edit gets
 # a fresh identity.
 _CODE_DIGEST_ALIASES = {
+    # The optional editor runs after the unchanged first-pass generation cache.
+    "c14996e63a3aa36b28ee4c59cba80614f057a505610bf9eb5c5f4264428aed4a":
+        "2d9507fd54913a9dc995c3bae6df7604c9ac97dbe142dc9230b78b9c8832f531",
     # Only extracted the online scope guard. Prompts and output parsing are identical.
     "a3ac100758aa5acc2022ca82311bc6d597bc90c15ab69f0ff417755068443b1a":
         "2d9507fd54913a9dc995c3bae6df7604c9ac97dbe142dc9230b78b9c8832f531",
