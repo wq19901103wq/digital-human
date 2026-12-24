@@ -5,4 +5,7 @@ _ADAPTERS = {'jev_mlx': jev}
 
 
 def adapter_for(mode):
+    if mode == 'jev_joint_mlx':
+        from .jev import joint
+        return joint
     return _ADAPTERS.get(mode)
