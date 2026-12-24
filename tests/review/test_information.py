@@ -56,3 +56,48 @@ def test_frozen_prompt_and_background_provenance_survive_retry():
     data = json.loads(messages[1]['content'])
     assert data['previous_checks'] == [dict(decision='revise')] and not data['available_tools']
     assert result['decision'] == 'accept' and result['checks'] == rows
+
+
+@pytest.mark.parametrize('result,status', [
+    (dict(matches=[]), 'no_matches'),
+    (dict(matches=[], fallback=dict(query='站台')), 'no_matches'),
+    (dict(matches=[], error='OperationalError'), 'unavailable'),
+])
+def test_history_without_messages_cannot_be_cited(result, status):
+    empty = dict(name='search_chat_history', arguments=dict(query='站台'), result=result)
+    hit = dict(name='search_chat_history', result=dict(matches=[dict(messages=[dict(text='三号站台')])]))
+    client = Mock()
+    bad = check('三号', 'tool:0', '"matches": []')
+    good = check('三号', 'tool:1', '三号站台')
+    client.chat.side_effect = [json.dumps(dict(checks=[row])) for row in (bad, good)]
+    reviewed = review_information(dict(context=[dict(text='哪个站台')]), ['三号'], client,
+                                  remaining=0, web_enabled=False, tool_results=[empty, hit])
+    assert reviewed['checks'] == [good]
+    turns = client.chat.call_args.args[0]
+    tools = json.loads(turns[1]['content'])['tool_results']
+    assert tools[0] == dict(name='search_chat_history', arguments=empty['arguments'], status=status)
+    assert tools[1]['source_id'] == 'tool:1'
+    assert '不可引用' in turns[0]['content'] and '不可引用' in turns[-1]['content']
+    assert 'source_id' not in empty and empty['result'] == result
+
+
+def test_empty_history_can_still_require_revision_from_context():
+    client = Mock()
+    client.chat.return_value = json.dumps(dict(checks=[check('已到', 'context:0', '打算去', '仅是计划')]))
+    reviewed = review_information(dict(context=[dict(text='打算去')]), ['已到'], client,
+                                  remaining=1, web_enabled=False,
+                                  tool_results=[dict(name='search_chat_history', result=dict(matches=[]))])
+    assert reviewed['decision'] == 'revise'
+    assert client.chat.call_count == 1
+
+
+@pytest.mark.parametrize('quote', ['"matches": []', '站台'])
+def test_repeated_invalid_history_quote_rejects_only_this_draft(quote):
+    client = Mock()
+    rows = [check('好', 'context:0', '出发'), check('到了', 'tool:1', quote)]
+    client.chat.return_value = json.dumps(dict(checks=rows))
+    with pytest.raises(DraftRejected, match='连续两次无效'):
+        review_information(dict(context=[dict(text='出发')]), ['好', '到了'], client, remaining=0,
+                           web_enabled=False, tool_results=[dict(name='search_wiki', result={}),
+                               dict(name='search_chat_history', result=dict(matches=[], fallback=dict(query='站台')))])
+    assert client.chat.call_count == 2

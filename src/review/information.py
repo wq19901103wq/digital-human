@@ -21,7 +21,6 @@ def review_information(case, replies, client, *, remaining, web_enabled, tool_re
     if prompt is None:
         prompt = INFORMATION_PROMPT.read_text(encoding='utf-8')
     context = [dict(message, source_id=f'context:{i}') for i, message in enumerate(case['context'])]
-    results = [dict(call, source_id=f'tool:{i}') for i, call in enumerate(tool_results)]
     sources = {message['source_id']: [message['text']] for message in context}
 
     def texts(value):
@@ -34,7 +33,24 @@ def review_information(case, replies, client, *, remaining, web_enabled, tool_re
             for item in value:
                 yield from texts(item)
 
-    sources.update({call['source_id']: list(texts(call['result'])) for call in results})
+    results = []
+    history_notice = ''
+    for i, call in enumerate(tool_results):
+        result = call['result']
+        if call.get('name') == 'search_chat_history':
+            matches = result.get('matches') if isinstance(result, dict) and not result.get('error') else None
+            if not isinstance(matches, list) or not matches:
+                results.append(dict(name=call['name'], arguments=call.get('arguments', {}),
+                                    status='no_matches' if matches == [] else 'unavailable'))
+                history_notice = ('聊天查询 no_matches 表示未搜到，unavailable 表示查询失败。'
+                                  '两者都不能证明事情没有发生。无 source_id 的查询及其参数、状态不可引用。'
+                                  '请引用相关上文或其他有效来源的逐字原文，草稿中缺少依据的事实仍须退回修改。')
+                continue
+        source_id = f'tool:{i}'
+        results.append(dict(call, source_id=source_id))
+        sources[source_id] = list(texts(result))
+    if history_notice:
+        prompt += '\n' + history_notice
     people = [dict(row, source_id=f'background:{i}') for i, row in enumerate(people_material)]
     sources.update({row['source_id']: list(texts(row)) for row in people})
     self_profile = [dict(row, source_id=f'self_profile:{i}')
@@ -92,8 +108,8 @@ def review_information(case, replies, client, *, remaining, web_enabled, tool_re
                 return result
             record.status = 'invalid'
         turns.extend([dict(role='assistant', content=raw), dict(role='user',
-            content='核对无效。按原顺序逐条核对全部 replies，reply 须逐字相同；只返回 checks JSON。每条 evidence 引用本轮 source_id 和其中逐字存在的原话，不能引用草稿、此前核对或其他材料。每条 analysis 非空，合计不超过1800字；accept 理由为空，revise 理由非空且合计不超过800字。')])
-    raise RuntimeError('已有信息核对连续两次无效')
+            content='核对无效。' + history_notice + '按原顺序逐条核对全部 replies，reply 须逐字相同；只返回 checks JSON。每条 evidence 引用本轮 source_id 和其中逐字存在的原话，不能引用草稿、此前核对或其他材料。每条 analysis 非空，合计不超过1800字；accept 理由为空，revise 理由非空且合计不超过800字。')])
+    raise DraftRejected('已有信息核对连续两次无效')
 
 
 def revision_messages(parsed, review, remaining, revisions):
