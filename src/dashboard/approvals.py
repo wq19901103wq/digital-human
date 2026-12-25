@@ -59,6 +59,15 @@ def sample(spec: dict, row: dict, side: str, pack_gen: str) -> dict | None:
                 replies=draft, author='ai', label='owner_approved')
 
 
+def _stage_sample(spec: dict, row: dict, stage: str, replies: list) -> dict | None:
+    if not re.fullmatch(r'[a-z][a-z0-9-]*', stage) or stage in ('baseline', 'candidate', 'human'):
+        raise ValueError('Invalid draft stage')
+    example = sample(spec, dict(row, candidate_replies=replies), 'candidate', '')
+    if example:
+        example['source']['stage'] = stage
+    return example
+
+
 def save(run: Path, request: dict) -> None:
     spec = experiment.spec_of(run)
     if spec.get('dataset') != 'development' or spec.get('id') != run.name:
@@ -69,7 +78,10 @@ def save(run: Path, request: dict) -> None:
         raise LookupError('Missing case')
     original, pack_gen = inputs(run.parent.parent, spec)
     row = {**original.get(key, {}), **final[key]}
-    example = sample(spec, row, request['side'], pack_gen)
+    if 'stage' in request:
+        example = _stage_sample(spec, row, request['stage'], request['replies'])
+    else:
+        example = sample(spec, row, request['side'], pack_gen)
     if not example or digest(example) != request['token']:
         raise LookupError('Draft changed')
     _record(run, example, request['token'], request['approved'])
@@ -91,7 +103,8 @@ def _pages(root: Path) -> Path:
     return root / '.cache' / 'approval-pages'
 
 
-def publish_page(instance: Path, spec: dict, numbered_rows: dict, *, pilot: bool = False) -> dict:
+def publish_page(instance: Path, spec: dict, numbered_rows: dict, *, pilot: bool = False,
+                 stages: dict | None = None) -> dict:
     """Opt in one development page. The browser gets opaque IDs, never training inputs."""
     if (spec.get('dataset') != 'development' or spec.get('kind') != 'gen_ab'
             or not re.fullmatch(r'[\w-]+', spec['id'])):
@@ -110,6 +123,17 @@ def publish_page(instance: Path, spec: dict, numbered_rows: dict, *, pilot: bool
             token = digest(example)
             drafts[token] = example if pilot else dict(case_id=str(row['case_id']), side=side)
             marks[f'{n}-{side}'] = token
+        for stage, replies in (stages or {}).get(n, {}).items():
+            example = _stage_sample(spec, row, stage, replies)
+            if not example:
+                continue
+            if replies == row.get('candidate_replies'):
+                # The selected draft may also appear in the editing history.
+                marks[f'{n}-{stage}'] = marks[f'{n}-candidate']
+                continue
+            token = digest(example)
+            drafts[token] = example if pilot else dict(case_id=str(row['case_id']), stage=stage, replies=replies)
+            marks[f'{n}-{stage}'] = token
     page = digest([instance.name, run.name])
     folder = _pages(instance.parent)
     folder.mkdir(mode=0o700, parents=True, exist_ok=True)

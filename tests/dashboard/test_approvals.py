@@ -181,3 +181,34 @@ def test_share_is_limited_to_published_development_drafts(private_server, pilot)
     with pytest.raises(HTTPError) as err:
         send(choice)
     assert err.value.code == 409 and send(page) == []
+
+@pytest.mark.parametrize('pilot', [False, True])
+def test_each_draft_is_bound_to_its_own_stage(private_server, pilot):
+    _, root, _ = private_server
+    exp, _ = _run(root, records=[ROW])
+    spec = json.loads((exp / 'spec.json').read_bytes())
+    if pilot:
+        spec['id'] = 'pilot-stages'
+    instances = root / 'instances'
+    stages = {'initial': ['first'], 'edit-1': ['second'], 'edit-2': ROW['candidate_replies'], 'empty': []}
+    def publish():
+        return approvals.publish_page(exp.parent.parent, spec, {1: ROW}, stages={1: stages}, pilot=pilot)
+    page = publish()
+    marks = page.pop('marks')
+    assert '1-empty' not in marks and marks['1-edit-2'] == marks['1-candidate']
+    assert len(set(marks.values())) == 4 and 'first' not in json.dumps(page)
+    def select(stage, approved=True):
+        approvals.page_action(instances, dict(page, token=marks['1-'+stage], approved=approved))
+    for name in ('initial', 'edit-1'):
+        select(name)
+        path = exp.parent.parent / approvals.DIRECTORY / spec['id'] / (marks['1-'+name]+'.json')
+        saved = json.loads(path.read_bytes())
+        assert saved['source']['stage'] == name and saved['replies'] == stages[name]
+        assert saved['context'] == ROW['context'] and saved['author'] == 'ai'
+        assert 'human_reply' not in saved
+    select('edit-1',False)
+    assert approvals.page_action(instances,page) == [marks['1-initial']]
+    stages['edit-1'] = ['replacement']
+    assert publish()['marks']['1-initial'] == marks['1-initial']
+    with pytest.raises(LookupError):
+        select('edit-1')
