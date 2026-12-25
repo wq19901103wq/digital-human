@@ -1,7 +1,10 @@
 """Explicit owner approvals for generated drafts, isolated from experiment records."""
 from __future__ import annotations
 
+import hmac
 import json
+import re
+import secrets
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -69,12 +72,83 @@ def save(run: Path, request: dict) -> None:
     example = sample(spec, row, request['side'], pack_gen)
     if not example or digest(example) != request['token']:
         raise LookupError('Draft changed')
+    _record(run, example, request['token'], request['approved'])
+
+
+def _record(run: Path, example: dict, token: str, approved: bool) -> None:
     folder = directory(run)
     folder.parent.mkdir(mode=0o700, exist_ok=True)
     folder.mkdir(mode=0o700, exist_ok=True)
-    path = folder / (request['token'] + '.json')
+    path = folder / (token + '.json')
     with file_lock(folder / '.lock'):
-        if not request['approved']:
+        if not approved:
             path.unlink(missing_ok=True)
         elif not path.exists():
             write_json(path, dict(example, approved_at=datetime.now(timezone.utc).isoformat()))
+
+
+def _pages(root: Path) -> Path:
+    return root / '.cache' / 'approval-pages'
+
+
+def publish_page(instance: Path, spec: dict, numbered_rows: dict, *, pilot: bool = False) -> dict:
+    """Opt in one development page. The browser gets opaque IDs, never training inputs."""
+    if (spec.get('dataset') != 'development' or spec.get('kind') != 'gen_ab'
+            or not re.fullmatch(r'[\w-]+', spec['id'])):
+        raise ValueError('Only development comparisons can be shared')
+    run = instance / 'experiments' / spec['id']
+    if pilot and (not run.name.startswith('pilot-') or run.exists()):
+        raise ValueError('Use a separate pilot ID')
+    if not pilot and experiment.spec_of(run) != spec:
+        raise ValueError('Wrong experiment')
+    drafts, marks = {}, {}
+    for n, row in numbered_rows.items():
+        for side in ('baseline', 'candidate'):
+            example = sample(spec, row, side, '')
+            if not example:
+                continue
+            token = digest(example)
+            drafts[token] = example if pilot else dict(case_id=str(row['case_id']), side=side)
+            marks[f'{n}-{side}'] = token
+    page = digest([instance.name, run.name])
+    folder = _pages(instance.parent)
+    folder.mkdir(mode=0o700, parents=True, exist_ok=True)
+    path = folder / (page + '.json')
+    previous = json.loads(path.read_bytes()) if path.is_file() else {}
+    key = previous.get('key') or secrets.token_urlsafe(32)
+    current = dict(instance=instance.name, run=run.name, key=key, pilot=pilot, drafts=drafts)
+    if current != previous:
+        write_json(path, current)
+    return dict(page=page, key=key, marks=marks)
+
+
+def page_action(root: Path, data: dict) -> list[str] | None:
+    """Check the page capability before reading state or applying an exact draft choice."""
+    if (not isinstance(data, dict) or set(data) not in ({'page', 'key'}, {'page', 'key', 'token', 'approved'})
+            or not isinstance(data['page'], str) or not re.fullmatch('[0-9a-f]{64}', data['page'])
+            or not isinstance(data['key'], str)):
+        raise ValueError
+    path = _pages(root) / (data['page'] + '.json')
+    if not path.is_file():
+        raise PermissionError
+    page = json.loads(path.read_bytes())
+    if not hmac.compare_digest(page['key'].encode(), data['key'].encode()):
+        raise PermissionError
+    run = root / page['instance'] / 'experiments' / page['run']
+    drafts = page['drafts']
+    if 'token' not in data:
+        folder = directory(run)
+        return [p.stem for p in folder.glob('*.json') if p.stem in drafts]
+    token = data['token']
+    if not isinstance(token, str) or type(data['approved']) is not bool:
+        raise ValueError
+    draft = drafts.get(token)
+    if not draft:
+        raise LookupError
+    if page['pilot']:
+        if digest(draft) != token or draft['source']['dataset'] != 'development':
+            raise LookupError
+        _record(run, draft, token, data['approved'])
+    else:
+        save(run, dict(draft, token=token, approved=data['approved']))
+    return None

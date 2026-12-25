@@ -123,12 +123,13 @@ class _AuditGuardHandler(http.server.SimpleHTTPRequestHandler):
         return str(ROOT.joinpath(*parts))
 
     def do_POST(self):  # noqa: N802
-        if not self._authorized():
+        shared = self.path == '/api/page-approvals'
+        if not shared and not self._authorized():
             return
         from . import approvals
         path = unquote(urlsplit(self.path).path)
         match = re.fullmatch(r'/api/approvals/([\w-]+)/([\w-]+)', path)
-        if not match:
+        if not shared and not match:
             self.send_error(404)
             return
         host = self.headers.get('Host', '')
@@ -138,10 +139,11 @@ class _AuditGuardHandler(http.server.SimpleHTTPRequestHandler):
             self.send_error(403)
             return
         root = _instances_root()
-        run = root / match[1] / 'experiments' / match[2]
-        if run.resolve() != run or not (run / 'spec.json').is_file():
-            self.send_error(404)
-            return
+        if not shared:
+            run = root / match[1] / 'experiments' / match[2]
+            if run.resolve() != run or not (run / 'spec.json').is_file():
+                self.send_error(404)
+                return
         if self.headers.get_content_type() != 'application/json':
             self.send_error(415)
             return
@@ -150,7 +152,7 @@ class _AuditGuardHandler(http.server.SimpleHTTPRequestHandler):
             if not 0 < length <= 4096 or self.headers.get('Transfer-Encoding'):
                 raise ValueError
             request = json.loads(self.rfile.read(length))
-            if (not isinstance(request, dict) or set(request) != {'case_id', 'side', 'approved', 'token'}
+            if not shared and (not isinstance(request, dict) or set(request) != {'case_id', 'side', 'approved', 'token'}
                     or type(request['approved']) is not bool
                     or not all(isinstance(request[k], str) for k in ('case_id', 'side', 'token'))):
                 raise ValueError
@@ -158,14 +160,28 @@ class _AuditGuardHandler(http.server.SimpleHTTPRequestHandler):
             self.send_error(400)
             return
         try:
-            approvals.save(run, request)
+            if shared:
+                state = approvals.page_action(root, request)
+                if state is not None:
+                    blob = json.dumps(state).encode()
+                    self.send_response(200)
+                    self.send_header('Content-Type', 'application/json')
+                    self.send_header('Content-Length', str(len(blob)))
+                    self.end_headers()
+                    self.wfile.write(blob)
+                    return
+            else:
+                approvals.save(run, request)
+        except ValueError:
+            self.send_error(400)
+            return
         except PermissionError:
             self.send_error(403)
             return
         except LookupError:
             self.send_error(409, 'Reload the current draft')
             return
-        except (OSError, ValueError):
+        except OSError:
             self.send_error(503, 'Unable to save feedback')
             return
         self.send_response(204)

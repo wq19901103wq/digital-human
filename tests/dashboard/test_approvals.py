@@ -135,3 +135,49 @@ def test_mobile_tap_refresh_and_undo(private_server):
             assert not list(root.glob('instances/demo/reply-approvals/*/*.json'))
         finally:
             browser.close()
+
+@pytest.mark.parametrize('pilot', [False, True])
+def test_share_is_limited_to_published_development_drafts(private_server, pilot):
+    base, root, _ = private_server
+    exp, _ = _run(root, records=[ROW])
+    instance = exp.parent.parent
+    spec = json.loads((exp / 'spec.json').read_bytes())
+    if pilot:
+        spec['id'] = 'pilot-example'
+    with pytest.raises(ValueError):
+        approvals.publish_page(instance, dict(spec, dataset='fixed_test'), {1: ROW}, pilot=pilot)
+    page = approvals.publish_page(instance, spec, {1: ROW, 2: dict(ROW, status='failed')}, pilot=pilot)
+    marks = page.pop('marks')
+    assert set(marks) == {'1-baseline', '1-candidate'} and 'Want tea?' not in json.dumps(page)
+
+    def send(data, **headers):
+        fields = {'Content-Type': 'application/json', 'Origin': base, 'X-DH-Action': 'approve-reply',
+                  'X-Forwarded-For': '127.0.0.1', **headers}
+        with urlopen(Request(base + '/api/page-approvals', headers=fields, data=json.dumps(data).encode())) as r:
+            return json.load(r) if r.status == 200 else r.status
+
+    token = marks['1-candidate']
+    choice = dict(page, token=token, approved=True)
+    for patch, headers, code in [
+        ({'key': ''}, {}, 403), ({'page': '0' * 64}, {}, 403), ({'token': '../bad'}, {}, 409),
+        ({'replies': ['override']}, {}, 400), ({'approved': 'true'}, {}, 400),
+        ({}, {'Origin': 'https://other.invalid'}, 403), ({}, {'X-DH-Action': ''}, 403),
+    ]:
+        with pytest.raises(HTTPError) as err:
+            send({**choice, **patch}, **headers)
+        assert err.value.code == code
+    assert send(page) == []
+    assert send(choice) == 204
+    assert send(page) == [token]
+    item = instance / approvals.DIRECTORY / spec['id'] / (token + '.json')
+    saved = json.loads(item.read_bytes())
+    assert saved['context'] == ROW['context'] and saved['replies'] == ROW['candidate_replies']
+    assert 'human_reply' not in saved and saved['source']['side'] == 'candidate'
+    assert send(dict(choice, approved=False)) == 204 and not item.exists()
+    if pilot:
+        approvals.publish_page(instance, spec, {1: dict(ROW, candidate_replies=['updated'])}, pilot=True)
+    else:
+        _write(exp / 'cases.jsonl', json.dumps(dict(ROW, candidate_replies=['updated'])))
+    with pytest.raises(HTTPError) as err:
+        send(choice)
+    assert err.value.code == 409 and send(page) == []
