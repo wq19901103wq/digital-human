@@ -1,4 +1,4 @@
-"""Explicit owner approvals for generated drafts, isolated from experiment records."""
+"""Explicit owner feedback for generated drafts, isolated from experiment records."""
 from __future__ import annotations
 
 import hmac
@@ -31,7 +31,7 @@ def inputs(instance: Path, spec: dict) -> tuple[dict, str]:
 
 def directory(run: Path) -> Path:
     folder = run.parent.parent / DIRECTORY / run.name
-    if folder.parent.is_symlink() or folder.is_symlink():
+    if folder.parent.is_symlink() or folder.is_symlink() or (folder / 'rejected').is_symlink():
         raise ValueError('Invalid feedback directory')
     return folder
 
@@ -84,19 +84,32 @@ def save(run: Path, request: dict) -> None:
         example = sample(spec, row, request['side'], pack_gen)
     if not example or digest(example) != request['token']:
         raise LookupError('Draft changed')
-    _record(run, example, request['token'], request['approved'])
+    _record(run, example, request)
 
 
-def _record(run: Path, example: dict, token: str, approved: bool) -> None:
+def _record(run: Path, example: dict, request: dict) -> None:
+    # The original approval-only client cannot revoke an unseen rejection.
+    rating = request.get('rating') if 'rating' in request else ('approved' if request['approved'] else 'unapprove')
+    if rating not in ('approved', 'rejected', 'clear', 'unapprove'):
+        raise ValueError('Invalid rating')
     folder = directory(run)
     folder.parent.mkdir(mode=0o700, exist_ok=True)
     folder.mkdir(mode=0o700, exist_ok=True)
-    path = folder / (token + '.json')
+    name = request['token'] + '.json'
+    positive = folder / name
+    negative = folder / 'rejected' / name
     with file_lock(folder / '.lock'):
-        if not approved:
-            path.unlink(missing_ok=True)
-        elif not path.exists():
-            write_json(path, dict(example, approved_at=datetime.now(timezone.utc).isoformat()))
+        if rating in ('clear', 'unapprove'):
+            positive.unlink(missing_ok=True)
+            if rating == 'clear':
+                negative.unlink(missing_ok=True)
+            return
+        path, opposite = (positive, negative) if rating == 'approved' else (negative, positive)
+        if not path.exists():
+            path.parent.mkdir(mode=0o700, exist_ok=True)
+            stamp = {rating + '_at': datetime.now(timezone.utc).isoformat()}
+            write_json(path, dict(example, label='owner_' + rating, **stamp))
+        opposite.unlink(missing_ok=True)
 
 
 def _pages(root: Path) -> Path:
@@ -146,9 +159,12 @@ def publish_page(instance: Path, spec: dict, numbered_rows: dict, *, pilot: bool
     return dict(page=page, key=key, marks=marks)
 
 
-def page_action(root: Path, data: dict) -> list[str] | None:
+def page_action(root: Path, data: dict) -> list[str] | dict[str, str] | None:
     """Check the page capability before reading state or applying an exact draft choice."""
-    if (not isinstance(data, dict) or set(data) not in ({'page', 'key'}, {'page', 'key', 'token', 'approved'})
+    fields = ({'page', 'key'}, {'page', 'key', 'ratings'}, {'page', 'key', 'token', 'approved'},
+              {'page', 'key', 'token', 'rating'})
+    if (not isinstance(data, dict) or set(data) not in fields
+            or ('ratings' in data and data['ratings'] is not True)
             or not isinstance(data['page'], str) or not re.fullmatch('[0-9a-f]{64}', data['page'])
             or not isinstance(data['key'], str)):
         raise ValueError
@@ -162,9 +178,19 @@ def page_action(root: Path, data: dict) -> list[str] | None:
     drafts = page['drafts']
     if 'token' not in data:
         folder = directory(run)
-        return [p.stem for p in folder.glob('*.json') if p.stem in drafts]
+        if not folder.exists():
+            return {} if data.get('ratings') else []
+        with file_lock(folder / '.lock'):
+            positive = [p.stem for p in folder.glob('*.json') if p.stem in drafts]
+            if not data.get('ratings'):
+                return positive
+            ratings = dict.fromkeys(positive, 'approved')
+            ratings.update({p.stem: 'rejected' for p in (folder / 'rejected').glob('*.json') if p.stem in drafts})
+            return ratings
     token = data['token']
-    if not isinstance(token, str) or type(data['approved']) is not bool:
+    if (not isinstance(token, str)
+            or ('approved' in data and type(data['approved']) is not bool)
+            or ('rating' in data and data['rating'] not in ('approved', 'rejected', 'clear'))):
         raise ValueError
     draft = drafts.get(token)
     if not draft:
@@ -172,7 +198,8 @@ def page_action(root: Path, data: dict) -> list[str] | None:
     if page['pilot']:
         if digest(draft) != token or draft['source']['dataset'] != 'development':
             raise LookupError
-        _record(run, draft, token, data['approved'])
+        _record(run, draft, data)
     else:
-        save(run, dict(draft, token=token, approved=data['approved']))
+        field = 'rating' if 'rating' in data else 'approved'
+        save(run, dict(draft, token=token, **{field: data[field]}))
     return None

@@ -173,7 +173,29 @@ def test_share_is_limited_to_published_development_drafts(private_server, pilot)
     saved = json.loads(item.read_bytes())
     assert saved['context'] == ROW['context'] and saved['replies'] == ROW['candidate_replies']
     assert 'human_reply' not in saved and saved['source']['side'] == 'candidate'
+    ratings = dict(page, ratings=True)
+    assert send(ratings) == {token: 'approved'}
+    down = dict(page, token=token, rating='rejected')
+    for bad in [dict(down, rating='wrong'), dict(down, rating=False), dict(down, approved=True),
+                dict(down, replies=['override']), dict(page, ratings='true')]:
+        with pytest.raises(HTTPError) as err:
+            send(bad)
+        assert err.value.code == 400
+    assert send(down) == 204 and not item.exists()
+    assert send(page) == [] and send(ratings) == {token: 'rejected'}
+    rejected = item.parent / 'rejected' / item.name
+    original = rejected.read_bytes()
+    saved = json.loads(original)
+    assert saved['label'] == 'owner_rejected' and saved['author'] == 'ai'
+    assert 'rejected_at' in saved and 'approved_at' not in saved and 'human_reply' not in saved
+    assert saved['replies'] == ROW['candidate_replies'] and saved['context'] == ROW['context']
+    assert rejected.stat().st_mode & 0o077 == 0
+    assert send(down) == 204 and rejected.read_bytes() == original
+    assert send(dict(choice, approved=False)) == 204 and rejected.exists()
+    assert send(dict(down, rating='approved')) == 204 and not rejected.exists() and item.exists()
     assert send(dict(choice, approved=False)) == 204 and not item.exists()
+    assert send(down) == 204 and send(dict(down, rating='clear')) == 204
+    assert send(ratings) == {} and not rejected.exists()
     if pilot:
         approvals.publish_page(instance, spec, {1: dict(ROW, candidate_replies=['updated'])}, pilot=True)
     else:
@@ -181,6 +203,9 @@ def test_share_is_limited_to_published_development_drafts(private_server, pilot)
     with pytest.raises(HTTPError) as err:
         send(choice)
     assert err.value.code == 409 and send(page) == []
+    with pytest.raises(HTTPError) as err:
+        send(down)
+    assert err.value.code == 409 and send(ratings) == {}
 
 @pytest.mark.parametrize('pilot', [False, True])
 def test_each_draft_is_bound_to_its_own_stage(private_server, pilot):
