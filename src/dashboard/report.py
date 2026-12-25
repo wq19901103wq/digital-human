@@ -17,6 +17,7 @@ from ..judge import normalize_mode
 from ..iteration.progress import is_active
 from src.infrastructure.storage import atomic_write
 
+from . import approvals
 from .components import _e, _version_url, _version_link, _pre, _details, _badge, _title, _run_url
 from .read_scope import scope
 from .run_data import (_current_run, _initial_net, _json, _load_run, _local_delta,
@@ -811,13 +812,15 @@ def _case_result(row: dict, judge: bool) -> tuple[str, str]:
     return _comparison(row.get(keys[0]), row.get(keys[1]), judge)
 
 
-def _reply(label: str, replies: list | None, css: str = '', result: str = '') -> str:
+def _reply(label: str, replies: list | None, css: str = '', result: str = '', action: str = '') -> str:
     content = ''.join(f'<p>{_e(reply)}</p>' for reply in replies or []) or '<p class="muted">未记录回复</p>'
     footer = f'<p class="reply-result">初测：{_e(result)}</p>' if result else ''
-    return f'<div class="reply {css}"><div class="reply-label">{_e(label)}</div>{content}{footer}</div>'
+    return f'<div class="reply {css}"><div class="reply-label">{_e(label)}</div>{content}{footer}{action}</div>'
 
 
-def _case_html(row: dict, index: int, judge: bool, raw: list[dict], trace_base: str = '') -> str:
+def _case_html(row: dict, index: int, judge: bool, raw: list[dict], trace_base: str = '',
+               actions: dict | None = None) -> str:
+    actions = actions or {}
     anchor = 'case-' + quote(str(row['case_id']), safe='')
     links = (f'<span class="case-actions"><a data-case-link href="#{anchor}" '
              f'aria-label="打开第 {index} 题的直达链接">题目链接</a>'
@@ -861,10 +864,14 @@ def _case_html(row: dict, index: int, judge: bool, raw: list[dict], trace_base: 
     keys = ('baseline_correct', 'candidate_correct') if judge else ('identified_baseline', 'identified_candidate')
     b, c = row.get(keys[0]), row.get(keys[1])
     if judge:
-        body += _reply('交给两版裁判识别的 AI 回复', row.get('ai_replies'))
+        body += _reply('交给两版裁判识别的 AI 回复', row.get('ai_replies'), action=actions.get('ai', ''))
         body += '<div class="reply-grid">' + _reply('对照裁判 · 初测', [_identified(b, True)]) + _reply('候选裁判 · 初测', [_identified(c, True)], 'candidate') + '</div>'
     else:
-        body += '<div class="reply-grid">' + _reply('对照生成器回复', row.get('baseline_replies'), result=_identified(b, False)) + _reply('候选生成器回复', row.get('candidate_replies'), 'candidate', _identified(c, False)) + '</div>'
+        body += ('<div class="reply-grid">'
+                 + _reply('对照生成器回复', row.get('baseline_replies'), result=_identified(b, False),
+                          action=actions.get('baseline', ''))
+                 + _reply('候选生成器回复', row.get('candidate_replies'), 'candidate', _identified(c, False),
+                          actions.get('candidate', '')) + '</div>')
     flip = row.get('flip_verified')
     verification = '<h3>补测与最终判定</h3>'
     if row.get('status') == 'failed':
@@ -911,14 +918,8 @@ def _cases_html(run: dict) -> str:
             row = json.loads(line)
             histories.setdefault(str(row['case_id']), []).append(row)
     judge = run['spec'].get('kind') == 'judge_eval'
-    inputs = {}
-    if judge and run['spec'].get('pack_ref'):
-        pack = _json(run['instance_dir'] / 'judge_eval' / run['spec']['pack_ref'] / 'pack.json')
-        inputs = {str(r['case_id']): r for r in pack.get('rows', [])}
-    elif run['spec'].get('data_ref'):
-        source = run['instance_dir'] / 'data' / run['spec']['data_ref'] / 'dev_pool.jsonl'
-        if source.exists():
-            inputs = {str(r['case_id']): r for r in map(json.loads, filter(str.strip, source.read_text(encoding='utf-8').splitlines()))}
+    inputs, pack_gen = approvals.inputs(run['instance_dir'], run['spec'])
+    approved = {p.stem for p in approvals.directory(run['dir']).glob('*.json')}
     ordinals = {cid: index for index, cid in enumerate(inputs, 1)}
     if ordinals:
         records.sort(key=lambda row: ordinals.get(str(row['case_id']), len(ordinals) + 1))
@@ -932,11 +933,23 @@ def _cases_html(run: dict) -> str:
     body += '<p class="help">展开每题查看消息角色、来源、实际提示词、模型返回、裁判特征和补测过程。点击“复制链接”可分享具体题目，打开链接会自动定位并展开。长调用记录点击后加载；历史任务未保存的细节会明确标注。</p>'
     if judge:
         body += '<p class="help">识别正确表示裁判正确分辨真人与 AI 回复。筛选和题目标签按最终判定；有补测时采用补测结果，详情保留初测判定。</p>'
+    body += '<p class="help">认可一份 AI 回复后，会在本机保存这份回复和上文，供后续训练筛选。可以同时认可两版，也可以撤销。</p>'
     body += _list_controls('搜索聊天内容、回复或 case ID', options)
     for index, row in enumerate(records, 1):
         merged = {**inputs.get(str(row['case_id']), {}), **row}
         trace_base = f'/api/trace/{quote(run["instance_dir"].name, safe="")}/{quote(run["spec"]["id"], safe="")}'
-        body += _case_html(merged, ordinals.get(str(row['case_id']), index), judge, histories.get(str(row['case_id']), []), trace_base)
+        actions = {}
+        for side in (('ai',) if judge else ('baseline', 'candidate')):
+            example = approvals.sample(run['spec'], merged, side, pack_gen)
+            if example:
+                token = approvals.digest(example)
+                active = token in approved
+                text = '✓ 已认可 · 撤销' if active else '本人认可'
+                actions[side] = (f'<div class="approval"><button type="button" class="button" '
+                                 f'data-approval="{token}" data-side="{side}" aria-pressed="{str(active).lower()}">'
+                                 f'{text}</button><span role="status"></span></div>')
+        body += _case_html(merged, ordinals.get(str(row['case_id']), index), judge,
+                           histories.get(str(row['case_id']), []), trace_base, actions)
     return body + _pager() + '</section>'
 
 
@@ -1116,6 +1129,9 @@ def live_payload(instance_dir: Path, run_id: str = '', *, cases_revision: str = 
         revision += ':' + str((run['state'].get('progress') or {}).get('trace_ref') or '')
         revision += ':' + ','.join(sorted(item.get('trace_ref', '') for item in
                                          ((run['state'].get('progress') or {}).get('active_cases') or {}).values()))
+        if run['spec'].get('dataset') == 'development':
+            folder = approvals.directory(directory)
+            revision += ':' + str(folder.stat().st_mtime_ns if folder.exists() else 0)
         if revision != cases_revision:
             regions['cases'] = _cases_html(_load_run(directory))
         return {'regions': regions, 'cases_revision': revision}

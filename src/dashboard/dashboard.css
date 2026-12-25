@@ -73,3 +73,10 @@ details{border:1px solid var(--line);border-radius:8px;background:#fff;margin:12
 .history .change-table td { min-width: 0; width: auto; white-space: normal; text-align: left; }
 @media(max-width:1000px) { .mechanism-grid { grid-template-columns: 1fr; } }
 @media(max-width:600px) { .mechanism-steps, .mechanism-steps.split-models { grid-template-columns: 1fr; } .change-table th, .change-table td { padding: 8px; font-size: 12px; } }
+.approval { display:flex; align-items:center; flex-wrap:wrap; gap:8px; margin-top:12px }
+.approval .button { color:var(--accent); border:1px solid #adcfc7; background:white; line-height:1.4; padding:8px 14px; min-height:38px; font-size:14px; font-weight:600 }
+.approval .button:hover { background:#eaf5f1 }
+.approval .button[aria-pressed=true] { color:white; border-color:var(--accent); background:var(--accent) }
+.approval .button:disabled { cursor:wait; opacity:.65 }
+.approval [role=status] { color:#526575; font-size:12px }
+@media(max-width:520px){.approval .button { min-height:44px }}

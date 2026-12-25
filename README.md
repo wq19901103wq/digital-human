@@ -117,6 +117,7 @@ cat "$demo_dir/verification.json"
 
 - 每个实例在 `instances/<name>/` 独立保存数据、生成器、Judge、实验和版本指针。用 `DH_INSTANCE` 选择实例，配置默认从 [settings-default.yaml](config/settings-default.yaml) 读取。
 - 聊天、身份、人设、密钥、模型权重和调用记录保留在本机私有目录。公开示例和测试使用合成数据。
+- 在开发实验的逐题详情中，点 AI 回复下方的「本人认可」即可保存整组草稿，再点可撤销。每条有效认可保存在该实例的 `reply-approvals/<实验 ID>/` 下，每份 JSON 含聊天上文、AI 回复、题目与版本来源、认可时间及 `owner_approved` 标签。撤销会移除对应文件。未来训练时应按来源去重并隔离评测集，保留 AI 作者标记。此操作不启动训练，也不影响实验成绩。
 - [后台服务](scripts/serve_dashboard.py) 监听 `127.0.0.1:8080`。本机直接打开页面可免登录，代理转发的请求需要 HTTP Basic 认证。首次启动生成的凭据保存在 `~/.config/digital-human/dashboard-auth.json`。远程访问请通过 HTTPS，勿把凭据放入链接。
 
 ## 开发与维护

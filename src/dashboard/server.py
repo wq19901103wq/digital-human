@@ -122,6 +122,55 @@ class _AuditGuardHandler(http.server.SimpleHTTPRequestHandler):
             return str(_instances_root().parent.joinpath(*parts))
         return str(ROOT.joinpath(*parts))
 
+    def do_POST(self):  # noqa: N802
+        if not self._authorized():
+            return
+        from . import approvals
+        path = unquote(urlsplit(self.path).path)
+        match = re.fullmatch(r'/api/approvals/([\w-]+)/([\w-]+)', path)
+        if not match:
+            self.send_error(404)
+            return
+        host = self.headers.get('Host', '')
+        if (self.headers.get_all('X-DH-Action') != ['approve-reply']
+                or self.headers.get('Origin') not in (f'http://{host}', f'https://{host}')
+                or self.headers.get('Sec-Fetch-Site', 'same-origin') != 'same-origin'):
+            self.send_error(403)
+            return
+        root = _instances_root()
+        run = root / match[1] / 'experiments' / match[2]
+        if run.resolve() != run or not (run / 'spec.json').is_file():
+            self.send_error(404)
+            return
+        if self.headers.get_content_type() != 'application/json':
+            self.send_error(415)
+            return
+        try:
+            length = int(self.headers.get('Content-Length', '0'))
+            if not 0 < length <= 4096 or self.headers.get('Transfer-Encoding'):
+                raise ValueError
+            request = json.loads(self.rfile.read(length))
+            if (not isinstance(request, dict) or set(request) != {'case_id', 'side', 'approved', 'token'}
+                    or type(request['approved']) is not bool
+                    or not all(isinstance(request[k], str) for k in ('case_id', 'side', 'token'))):
+                raise ValueError
+        except (ValueError, RecursionError):
+            self.send_error(400)
+            return
+        try:
+            approvals.save(run, request)
+        except PermissionError:
+            self.send_error(403)
+            return
+        except LookupError:
+            self.send_error(409, 'Reload the current draft')
+            return
+        except (OSError, ValueError):
+            self.send_error(503, 'Unable to save feedback')
+            return
+        self.send_response(204)
+        self.end_headers()
+
     def do_GET(self):  # noqa: N802
         if not self._authorized():
             return
@@ -268,7 +317,8 @@ class _AuditGuardHandler(http.server.SimpleHTTPRequestHandler):
                 self.send_error(403, 'Use the purpose view; full history contains sealed answers')
                 return None
         # 实录只经按实验规格审计的接口提供，不能绕过接口直接读取或列目录。
-        if 'traces' in real_parts or '.cache' in real_parts:
+        from .approvals import DIRECTORY
+        if 'traces' in real_parts or '.cache' in real_parts or DIRECTORY in real_parts:
             self.send_error(403, 'Use the case details view')
             return None
         if len(real_parts) >= 5 and real_parts[0] == 'instances' and real_parts[2] == 'experiments' and real_parts[-1] == 'cases.jsonl':

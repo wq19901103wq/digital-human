@@ -164,6 +164,43 @@ function updateClocks() {
     el.textContent = `本步骤已用时 ${Math.floor(seconds / 60)} 分 ${seconds % 60} 秒`;
   });
 }
+let approvalVersion = 0;
+let savingApprovals = 0;
+async function saveApproval(button) {
+  if (button.disabled) return;
+  const approved = button.getAttribute('aria-pressed') !== 'true';
+  const status = button.nextElementSibling;
+  const endpoint = document.body.dataset.liveUrl.replace('/api/live/', '/api/approvals/');
+  const controller = new AbortController();
+  const timeout = setTimeout(() => controller.abort(), 12000);
+  approvalVersion++;
+  savingApprovals++;
+  button.disabled = true;
+  status.textContent = '保存中…';
+  try {
+    const response = await fetch(endpoint, {
+      method:'POST', credentials:'same-origin', redirect:'error', signal:controller.signal,
+      headers:{'Content-Type':'application/json', 'X-DH-Action':'approve-reply'},
+      body:JSON.stringify({case_id:button.closest('[data-case-id]').dataset.caseId,
+        side:button.dataset.side, token:button.dataset.approval, approved})
+    });
+    if (response.status === 409) {
+      status.textContent = '草稿已更新，请刷新后重试';
+      return;
+    }
+    if (response.status !== 204) throw new Error('Approval failed');
+    button.setAttribute('aria-pressed', String(approved));
+    button.textContent = approved ? '✓ 已认可 · 撤销' : '本人认可';
+    status.textContent = approved ? '已保存' : '已撤销';
+  } catch {
+    status.textContent = '保存未确认，请刷新检查';
+  } finally {
+    clearTimeout(timeout);
+    button.disabled = false;
+    savingApprovals--;
+    approvalVersion++;
+  }
+}
 let refreshing = false;
 let casesRevision = '';
 let configRevision = '';
@@ -171,6 +208,7 @@ async function refreshLive() {
   const endpoint = document.body.dataset.liveUrl;
   if (!endpoint || refreshing) return;
   refreshing = true;
+  const beforeApproval = approvalVersion;
   const status = document.querySelector('[data-live-status]');
   const controller = new AbortController();
   const timeout = setTimeout(() => controller.abort(), 10000);
@@ -179,6 +217,7 @@ async function refreshLive() {
     const response = await fetch(`${endpoint}?${query}`, {cache:'no-store', signal:controller.signal});
     if (!response.ok) throw new Error(`HTTP ${response.status}`);
     const payload = await response.json();
+    if (savingApprovals || beforeApproval !== approvalVersion) return;
     document.querySelectorAll('[data-live-region]').forEach(region => {
       const html = payload.regions[region.dataset.liveRegion];
       if (html !== undefined) updateRegion(region, html);
@@ -199,6 +238,9 @@ async function refreshLive() {
     refreshing = false;
   }
 }
+if (location.protocol === 'file:') {
+  document.querySelectorAll('.approval').forEach(node => node.remove());
+}
 initLists();
 revealLinkedCase();
 window.addEventListener('hashchange', () => { revealedCaseHash = ''; revealLinkedCase(); });
@@ -206,6 +248,11 @@ document.addEventListener('toggle', event => {
   if (event.target.matches('[data-trace-url],.case')) refreshOpenTraces();
 }, true);
 document.addEventListener('click', event => {
+  const approve = event.target.closest('[data-approval]');
+  if (approve) {
+    saveApproval(approve);
+    return;
+  }
   const copy = event.target.closest('[data-copy-case-link]');
   if (copy) {
     event.preventDefault();
