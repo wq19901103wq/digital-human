@@ -16,12 +16,15 @@ class GroupPhrases:
         limits = (self.seconds, self.group_turns, self.group_seconds, self.recent_turns, self.recent_seconds)
         terms = config.get('prefixes')
         cues = config.get('cues', [])
+        standalone = config.get('standalone', [])
         if (not isinstance(self.hint, str) or not self.hint.strip() or '<' in self.hint or '>' in self.hint
                 or any(type(n) is not int or n <= 0 for n in limits)
                 or not isinstance(terms, list) or not terms or not isinstance(cues, list)
-                or not all(isinstance(t, str) and t.strip() for t in terms + cues)):
+                or not all(isinstance(t, str) and t.strip() for t in terms + cues)
+                or not isinstance(standalone, list) or not all(t in cues and t not in terms for t in standalone)):
             raise ConfigError('Invalid online group phrase settings')
         self.prefixes = set(terms)
+        self.standalone = set(standalone)
         self.terms = self.prefixes.union(cues)
         pattern = '|'.join(map(re.escape, sorted(self.terms, key=len, reverse=True)))
         self.head = re.compile(r'^\s*(' + pattern + r')(?:[\s,，。!！?？…~～]+|$)')
@@ -63,12 +66,13 @@ class GroupPhrases:
             builder._group_draft_hints = original
 
     def trim(self, replies, blocked):
-        """Only strip detached fillers. Cues can suppress examples but carry meaning."""
+        """Only strip detached fillers or explicitly selected whole reactions."""
         result = []
         limited = set(blocked)
         for bubble in replies:
             while bubble and (match := self.head.match(bubble)):
-                if match[1] not in self.prefixes or match[1] not in limited:
+                whole = match[1] in self.standalone and match.end() == len(bubble)
+                if match[1] not in limited or not (whole or match[1] in self.prefixes):
                     limited.update(self.terms)
                     break
                 bubble = bubble[match.end():]

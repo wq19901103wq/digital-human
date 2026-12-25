@@ -1435,3 +1435,14 @@ def test_spacing_counts_turns_not_bubbles_and_expires():
     assert policy.blocked(sends, 'a', 1000) == {'哇哦','哎呀'}
     assert policy.blocked(sends, 'a', 4700) == set()
     assert policy.trim(['哇哦', '哎呀 到了'], set()) == ['哇哦', '到了']
+
+def test_selected_reaction_only_drops_as_a_whole_bubble():
+    policy = draft_module.GroupPhrases(dict(prefixes=['哇哦'], cues=['真棒', '收到'], standalone=['真棒'],
+        hint='直接回应', group_seconds=900, group_turns=3, repeat_seconds=5400, recent_seconds=300, recent_turns=2))
+    blocked = policy.blocked([('a', 100, '真棒！')], 'a', 101)
+    assert policy.trim(['真棒！'], set()) == ['真棒！']
+    assert policy.trim(['真棒！', '收到'], blocked) == ['收到']
+    assert policy.trim(['哇哦 真棒！'], blocked) == []
+    assert policy.trim(['哇哦 真棒，你哪天回来'], blocked) == ['真棒，你哪天回来']
+    assert policy.trim(['这次真棒', '“真棒”'], blocked) == ['这次真棒', '“真棒”']
+    assert policy.trim(['真棒'], policy.blocked([('a', 100, '真棒')], 'a', 5500)) == ['真棒']
