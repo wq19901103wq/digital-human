@@ -1388,3 +1388,50 @@ def test_unknown_group_participation_rejected_before_model(env):
     with pytest.raises(ConfigError, match='group_participation'):
         draft_module.DraftRuntime('draft-test', generator_ref=generator_ref)
     assert not env.client.calls
+
+def test_observed_group_phrase_spacing_uses_confirmed_turns_only(env):
+    config = dict(prefixes=['哎呀', '哇哦'], cues=['明白了'], hint='直接回应本轮问题',
+                  group_seconds=1800, group_turns=4, repeat_seconds=3600, recent_seconds=600, recent_turns=2)
+    write_json(env.root / 'group-phrases.json', config)
+    hints = dict(prefix=[], rules=[], fallback='平时的口吻示范', repeat='平时的口吻示范')
+    write_json(env.gdir / 'config.json', dict(env.config, context_reply_source=SOURCE_POLICY, group_draft_hints=hints))
+    runtime = draft_module.DraftRuntime('draft-test', sent_replies=[])
+    def run(text, at, chat='group', source='observed-synthetic-group'):
+        env.client.replies = text
+        history = [dict(text='哎呀', sender='自己', is_self=True, timestamp=at-1, time_basis='recorded'),
+                   dict(text='到了吗', sender='朋友', is_self=False, timestamp=at, time_basis='first_observed')]
+        return runtime.draft(dict(request_id='request', input=payload(
+            kind='observed', chat_type=chat, source_chat_id=source, context=history)))
+    try:
+        assert run(['哎呀 到了'], 145000)['replies'] == ['哎呀 到了']
+        assert '平时的口吻示范' in str(env.client.calls[-1])
+        assert run(['哎呀 到了'], 145001)['replies'] == ['哎呀 到了']
+        runtime.update_sent_replies([dict(source_chat_id='observed-synthetic-group', timestamp=145002, text='哎呀 到了')])
+        assert run(['哎呀！', '哇哦，到门口了', '你在哪'], 145003)['replies'] == ['到门口了', '你在哪']
+        assert '平时的口吻示范' not in str(env.client.calls[-1])
+        assert '直接回应本轮问题' in str(env.client.calls[-1])
+        assert run(['哎呀'], 145004)['status'] == 'silence'
+        assert run(['哇哦'], 145005, source='other-synthetic-group')['status'] == 'silence'
+        assert run(['明白了'], 145006)['replies'] == ['明白了']
+        assert run(['哎呀这个词怎么写', '“哎呀”是他原话'], 145007)['replies'] == ['哎呀这个词怎么写', '“哎呀”是他原话']
+        assert run(['哎呀'], 145008, chat='private', source='source-0')['replies'] == ['哎呀']
+        assert run(['哎呀，到了'], 146803)['replies'] == ['到了']
+        assert '平时的口吻示范' in str(env.client.calls[-1])
+        assert run(['哇哦 到了'], 146804)['replies'] == ['哇哦 到了']
+        assert run(['哎呀'], 148602)['replies'] == ['哎呀']
+        assert '平时的口吻示范' in str(env.client.calls[-1])
+        assert len(env.client.calls) == 11
+    finally:
+        runtime.close()
+
+
+def test_spacing_counts_turns_not_bubbles_and_expires():
+    policy = draft_module.GroupPhrases(dict(prefixes=['哇哦', '哎呀'], cues=[], hint='简短回复',
+        group_seconds=1800, group_turns=4, repeat_seconds=3600, recent_seconds=600, recent_turns=2))
+    sends = [('a', 900, '哇哦'), ('a', 950, '一句'), ('a', 950, '两句'), ('a', 1100, '哎呀')]
+    assert policy.blocked(sends, 'b', 1000) == {'哇哦','哎呀'}
+    sends.append(('a', 970, '再聊'))
+    assert policy.blocked(sends, 'b', 1000) == {'哇哦'}
+    assert policy.blocked(sends, 'a', 1000) == {'哇哦','哎呀'}
+    assert policy.blocked(sends, 'a', 4700) == set()
+    assert policy.trim(['哇哦', '哎呀 到了'], set()) == ['哇哦', '到了']

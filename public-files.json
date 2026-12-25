@@ -500,6 +500,7 @@
     "src/generator/fewshot_ranker/supplemental.py",
     "src/generator/fewshot_ranker/training.py",
     "src/generator/generator.py",
+    "src/generator/group_phrases.py",
     "src/generator/history.py",
     "src/generator/history_eligibility.py",
     "src/generator/history_sources.py",

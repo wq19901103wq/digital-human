@@ -1,15 +1,17 @@
 """Explicit-instance draft runtime; no sender, bot, dashboard or pointer writes."""
-from contextlib import ExitStack
+from contextlib import ExitStack, nullcontext
 
 from src.data.history import sources
 from src.data.sent_replies import POLICY as SOURCE_POLICY
 from src.generator.context.reply_source import INSTRUCTION as SOURCE_INSTRUCTION
 from src.data.history.sources import digest, require
 from src.generator.generator import ReplyGenerator
+from src.generator.group_phrases import GroupPhrases
 from src.generator.online import open_online_session
 from src.generator.participation import INSTRUCTION, POLICY, group_instruction
 from src.generator.context.timeline import INSTRUCTION as TIME_INSTRUCTION, POLICY as TIME_POLICY
 from src.infrastructure.config import load_settings, valid_name
+from src.infrastructure.storage import read_json
 from src.iteration import runtime, versions
 from src.iteration.materials import seals, validation
 from src.iteration.pack_transport import evidence_watch_transport, online_history_transport
@@ -65,6 +67,12 @@ class DraftRuntime:
                 self.binding['fewshot_account'] = self.inputs.self_account_binding
             if self.inputs.sent_replies_binding is not None:
                 self.binding['sent_replies'] = self.inputs.sent_replies_binding
+            self.phrases = None
+            settings_path = versions.PRIVATE / 'group-phrases.json'
+            if source_policy == SOURCE_POLICY and settings_path.is_file():
+                policy = read_json(settings_path)
+                self.phrases = GroupPhrases(policy)
+                self.binding['group_phrases'] = digest(policy)
         except BaseException:
             self.close()
             raise
@@ -80,8 +88,17 @@ class DraftRuntime:
         case = self.inputs.create(request['input'])
         with evidence_watch_transport(runtime, sources, seals, request_owner=self.generator), \
                 self.inputs.generation(case, source_overlap=self.source_overlap):
-            result = self.generator.generate(case, forced_reply=False, review_prompt=review_prompt)
+            blocked = None
+            hints = nullcontext()
+            if self.phrases and case.get('input_kind') == 'observed' and case['chat_type'] == 'group':
+                blocked = self.phrases.blocked(self.inputs._sent_reply_index.sends, case['source_chat_id'],
+                                               case['input_cutoff']['timestamp'])
+                hints = self.phrases.prompt(self.generator._builder, blocked)
+            with hints:
+                result = self.generator.generate(case, forced_reply=False, review_prompt=review_prompt)
         replies = result['replies']
+        if blocked is not None:
+            replies = self.phrases.trim(replies, blocked)
         return {'request_id': request_id, 'binding': self.binding, 'draft_only': True, 'sent': False,
                 'status': 'draft' if replies else 'silence', 'replies': replies,
                 'latency_ms': result['latency_ms'], 'input_sha256': case._fingerprint,
