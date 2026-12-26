@@ -869,7 +869,12 @@ def install_judge_transport(snapshot, directory, driver, *, stop_on_service_fail
     from src.judge import codex_transport, corrected
     adapter = load_external_module('_digital_human_codex_transport',
         Path(__file__).resolve().parents[1] / 'judge' / 'codex_transport.py')
-    adapter.settings()
+    from src.iteration import versions
+    from src.infrastructure.storage import read_json
+    spec = read_json(directory / 'spec.json', default={})
+    if (spec.get('kind') != 'gen_ab' or
+            versions.judge_dir(spec['judge_ref'])['config'].get('mode') not in ('jev_mlx', 'jev_joint_mlx')):
+        adapter.settings()
     authentication = load_external_module('_digital_human_runtime_auth_receipt',
                                          Path(__file__).with_name('runtime_auth.py'))
     adapter.install(corrected, expected_root=snapshot,

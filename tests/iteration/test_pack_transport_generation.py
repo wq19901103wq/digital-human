@@ -302,8 +302,15 @@ def test_promotion_material_reuse_requires_authenticated_validation(tmp_path, ma
             pytest.fail('must not adopt using validation outside the archive')
 
 
-def test_default_modern_worker_installs_provenance_and_preserves_timeouts(tmp_path, monkeypatch):
+@pytest.mark.parametrize('mode', [None, 'jev_mlx', 'jev_joint_mlx', 'pairwise_llm'])
+def test_default_modern_worker_installs_provenance_and_preserves_timeouts(tmp_path, monkeypatch, mode):
     from src.judge import codex_transport, corrected, judge
+    from src.iteration import versions
+    if mode:
+        (tmp_path / 'job').mkdir()
+        (tmp_path / 'job/spec.json').write_text(json.dumps(dict(
+            kind='gen_ab', judge_ref='j-local', trigger_preflight=False)))
+        monkeypatch.setattr(versions, 'judge_dir', lambda ref: dict(config=dict(mode=mode)))
     monkeypatch.setattr(judge, '_build_judge', judge._build_judge)
     from src.iteration.runtime_auth import file_digest
     original_init = type('Client', (), {'__init__': lambda self: None}).__init__
@@ -351,9 +358,9 @@ def test_default_modern_worker_installs_provenance_and_preserves_timeouts(tmp_pa
         return module
 
     monkeypatch.setattr(pack_transport, 'load_external_module', load)
-    assert pack_transport.dispatch_worker(SimpleNamespace(kind='pack', timeout_seconds=0), tmp_path,
-        tmp_path / 'job', 'fewshot') == 'default-worker'
-    assert preflights == ['checked']
+    args = SimpleNamespace(kind='experiment' if mode else 'pack', timeout_seconds=0)
+    assert pack_transport.dispatch_worker(args, tmp_path, tmp_path / 'job', 'fewshot') == 'default-worker'
+    assert preflights == ([] if mode in ('jev_mlx', 'jev_joint_mlx') else ['checked'])
 
 
 def test_transport_preflight_stops_before_archived_worker(tmp_path, monkeypatch):
