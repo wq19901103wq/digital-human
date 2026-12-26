@@ -86,7 +86,7 @@ class ReplyPipeline:
                 gen._check_request_sources(constraints)
                 result = self.guard.review(row, draft, timeout=timeout)
                 if result is None:
-                    raise RuntimeError('冻结的单稿审核不可用')
+                    return None
                 scores[key] = result
             return scores[key]['score']
 
@@ -132,6 +132,7 @@ class ReplyPipeline:
             replies = gen._edit_draft(row, dict(replies=replies), False, constraints, review_prompt)['replies']
         if self.phrases and kind == 'group':
             replies = self.phrases.trim(replies, blocked)
+        evidence = [*base.get('evidence', []), *evidence]
         valid = gen._validate(dict(replies=replies), False)
         if valid is None:
             raise RuntimeError('策略返回的气泡格式无效')
@@ -146,4 +147,6 @@ class ReplyPipeline:
         if check['decision'] != 'accept':
             return finish('block', stage='information')
         value = score(row, replies, self.policy.get(kind, {}).get('score_timeout_seconds', 150))
+        if value is None:
+            raise RuntimeError('冻结的单稿审核不可用')
         return finish(scores[tuple(replies)]['decision'], stage='pointwise', score=value)

@@ -554,8 +554,24 @@ class ReplyGenerator:
         tool_background = self._background if getattr(self._background, 'tool_mode', False) else None
         if tool_background is not None:
             key['wiki'] = tool_background.cache_binding(case)
-            produce = lambda: tool_background.generate(case, messages, client, forced_reply,
-                                                       lambda: self._check_request_sources(constraints))
+            if draft_material is not None:
+                def produce():
+                    base_evidence = []
+                    proxy = copy.copy(tool_background)
+
+                    def record_search(case_arg, query, top_k=3):
+                        res = tool_background.search(case_arg, query, top_k=top_k)
+                        base_evidence.append(dict(name='search_wiki',
+                            arguments=dict(query=query, top_k=top_k), result=res))
+                        return res
+
+                    proxy.search = record_search
+                    out = proxy.generate(case, messages, client, forced_reply,
+                                         lambda: self._check_request_sources(constraints))
+                    return {**out, 'evidence': base_evidence}
+            else:
+                produce = lambda: tool_background.generate(case, messages, client, forced_reply,
+                                                           lambda: self._check_request_sources(constraints))
         else:
             produce = lambda: self._generate(messages, client, forced_reply, **options)
         result = cache.memo("generation", key if identity else None, produce)

@@ -140,3 +140,122 @@ def test_pipeline_requires_bound_runtime_and_nonforced_protocol(env, monkeypatch
     config['reply_pipeline']['runtime_sha256'] = '0' * 64
     with pytest.raises(ConfigError, match='冻结'):
         reply_policy.resolve(config, settings)
+
+
+@pytest.mark.parametrize('mode', ['candidate_unavailable', 'base_timeout_recovers', 'all_unavailable'])
+def test_score_unavailability_only_blocks_when_final_review_unavailable(env, monkeypatch, mode):
+    source, config = setup_version(env, monkeypatch, 'private')
+    raw = {'kind': 'messages', 'chat_type': 'private'}
+    case = source.roles['development'][0]
+    raw.update(chat_name=case['chat_name'], context=case['context'], source_chat_id=case['source_chat_id'])
+    judged = []
+
+    class Transport:
+        def __init__(self, settings, model):
+            self.model_name = model['model']
+
+        def chat(self, messages, **options):
+            system = messages[0]['content']
+            if self.model_name == 'synthetic-model':
+                return json.dumps(dict(replies=['换一个回答']))
+            if system == pipeline.INFORMATION_PROMPT.read_text(encoding='utf-8'):
+                data = json.loads(messages[1]['content'])
+                return json.dumps(dict(checks=[dict(
+                    reply=data['replies'][0], decision='accept', analysis='ok', reason='',
+                    evidence=[dict(source='context:0', quote='问题')])]))
+            return json.dumps(dict(replies=['初稿']))
+
+    def worker(self, command, payload, *, timeout):
+        draft_text = payload['states'][0]['draft']
+        judged.append(draft_text)
+        if mode == 'all_unavailable' or draft_text == ['换一个回答'] or (
+                mode == 'base_timeout_recovers' and draft_text == ['初稿'] and judged.count(['初稿']) == 1):
+            raise TimeoutError('synthetic score worker timeout')
+        score = 4.0 if draft_text == ['初稿'] else -4.0
+        return [dict(standalone=[score, score])]
+
+    monkeypatch.setattr(pointwise.JsonWorker, 'request', worker)
+    monkeypatch.setattr(pipeline, 'ChatClient', Transport)
+    monkeypatch.setattr(draft, 'build_clients', Transport)
+    live = draft.DraftRuntime('draft-test', generator_ref='g-0001')
+    try:
+        if mode != 'all_unavailable':
+            out = live.draft(dict(request_id='score-keep-' + mode, input=raw))
+            assert out['replies'] == ['初稿'] and out['pipeline']['decision'] == 'allow'
+            assert out['pipeline']['route'] == 'keep_score'
+            assert ['换一个回答'] in judged
+            if mode == 'base_timeout_recovers':
+                assert judged.count(['初稿']) == 2
+        else:
+            with pytest.raises(RuntimeError, match='单稿审核不可用'):
+                live.draft(dict(request_id='score-fail-final', input=raw))
+    finally:
+        live.close()
+
+
+def test_pipeline_review_receives_base_wiki_tool_evidence(env, monkeypatch):
+    source, config = setup_version(env, monkeypatch, 'private')
+    case = source.roles['development'][0]
+    raw = dict(kind='messages', chat_name=case['chat_name'], chat_type='private',
+               context=case['context'], source_chat_id=case['source_chat_id'])
+    seen_tool_results = []
+    wiki_result = dict(results=[dict(card=dict(facts=[dict(value='绿色星球证据')]))])
+
+    class FakeBackground:
+        tool_mode = True
+
+        def message(self, case, client):
+            return dict(role='system', content='wiki tools')
+
+        def cache_binding(self, case):
+            return {}
+
+        def check(self):
+            return None
+
+        def search(self, case, query, top_k=3):
+            return wiki_result
+
+        def generate(self, case, messages, client, forced_reply, check):
+            res = self.search(case, '星球', 3)
+            assert res == wiki_result
+            return dict(replies=['绿色星球在发光'])
+
+    class Transport:
+        def __init__(self, settings, model):
+            pass
+
+        def chat(self, messages, **options):
+            system = messages[0]['content']
+            if system == pipeline.INFORMATION_PROMPT.read_text(encoding='utf-8'):
+                data = json.loads(messages[1]['content'])
+                seen_tool_results.extend(data['tool_results'])
+                wi = next(i for i, item in enumerate(data['tool_results']) if item.get('name') == 'search_wiki')
+                return json.dumps(dict(checks=[dict(
+                    reply=data['replies'][0], decision='accept', analysis='ok', reason='',
+                    evidence=[dict(source=f'tool:{wi}', quote='绿色星球证据')])]))
+            return json.dumps(dict(replies=['绿色星球在发光']))
+
+    def worker(self, command, payload, *, timeout):
+        return [dict(standalone=[4.0, 4.0])]
+
+    monkeypatch.setattr(pointwise.JsonWorker, 'request', worker)
+    monkeypatch.setattr(pipeline, 'ChatClient', Transport)
+    monkeypatch.setattr(draft, 'build_clients', Transport)
+    # Strategy scores tie (both 4.0) so Base is kept and goes to review with its wiki evidence.
+    settings = load_settings()
+    orig_init = ReplyGenerator.__init__
+    def patched_init(self, *a, **kw):
+        orig_init(self, *a, **kw)
+        self._background = FakeBackground()
+        from src.generator.pipeline import ReplyPipeline
+        self.pipeline = ReplyPipeline(self, self._cfg)
+    monkeypatch.setattr(ReplyGenerator, '__init__', patched_init)
+    offline = ReplyGenerator(settings, config, Transport(settings, config['llm']),
+                             prompt_root=env.gdir, pool_path=source.directory / 'fewshot_pool.jsonl')
+    try:
+        out = offline.generate(source.roles['development'][0])
+        assert out['replies'] == ['绿色星球在发光'] and out['pipeline']['decision'] == 'allow'
+        assert any(t.get('name') == 'search_wiki' for t in seen_tool_results)
+    finally:
+        offline._retriever.close()
