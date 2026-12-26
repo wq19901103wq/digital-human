@@ -238,4 +238,20 @@ GENERATOR_RECIPES['conversation_rhythm_group_preserve_reported_uncertainty'] = {
     **GENERATOR_RECIPES['conversation_rhythm_group_inquiry_answer_first'],
     'scenarios/group_chat.md': '6a93b5ca7e7f4fe55ac118f31f747fa7c474bd89ef368bb7c618e72b14e23b96',
 }
+GENERATOR_RECIPES['conversation_rhythm_group_content_acknowledge'] = {
+    **GENERATOR_RECIPES['conversation_rhythm_group_inquiry_answer_first'],
+    'scenarios/group_chat.md': '82ec0bdc7404a5cd0a16efb7a617dadd5a9ac60ac982cfcb10ee0c5486b93d0d',
+}
+GENERATOR_RECIPES['conversation_rhythm_group_fact_boundary'] = {
+    **GENERATOR_RECIPES['conversation_rhythm_group_inquiry_answer_first'],
+    'scenarios/group_chat.md': '7f0b2f84c53008b870ccd88b2e710a885447f17df8ef9aed12ff420e054e7733',
+}
+GENERATOR_RECIPES['conversation_rhythm_group_humor_reuse'] = {
+    **GENERATOR_RECIPES['conversation_rhythm_group_inquiry_answer_first'],
+    'scenarios/group_chat.md': '320b9790c425a32c5da8a676eee095965ac7323d9c42ddd9157a050887d8dc7a',
+}
+GENERATOR_RECIPES['conversation_rhythm_group_reply_anchor'] = {
+    **GENERATOR_RECIPES['conversation_rhythm_group_inquiry_answer_first'],
+    'scenarios/group_chat.md': 'f319bf64a6461d4702e9873d4cb7cde1b616a9e3954f494b4a7a154cf1a00cad',
+}
 GENERIC_JUDGE_TEMPLATE = '487b491f3609781dbee516c9b944a3dd0117922e21bd6af3b6f1afd70a0f6ac2'

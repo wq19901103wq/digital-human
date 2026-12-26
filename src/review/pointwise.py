@@ -5,6 +5,7 @@ import hashlib
 import json
 import math
 from pathlib import Path
+import threading
 import time
 
 from src.infrastructure.config import sha256_file, valid_name
@@ -41,6 +42,30 @@ class PointwiseReview:
         if any(sha256_file(path) != expected for path, expected in files.items()):
             raise ValueError('Standalone Judge material changed')
         self.worker = JsonWorker(timeout=30)
+        self._warmup = None
+
+    def warm(self):
+        """预加载并常驻 MLX 进程，避免线上首个请求等冷启动.
+
+        后台用长超时发一次 dummy 预测，模型加载完成后进程驻留在
+        worker 内供后续 review 复用；失败不影响正常 review 兜底。
+        """
+        if self._warmup is not None and self._warmup.is_alive():
+            return
+        self._warmup = threading.Thread(target=self._warm_up, daemon=True)
+        self._warmup.start()
+
+    def _warm_up(self):
+        dummy = dict(states=[{}, {}], echo=[0.0, 0.0], vectors=[[0.0] * 392, [0.0] * 392])
+        try:
+            self.worker.timeout = 600
+            try:
+                # 只验证 worker 就绪，dummy 分数的值与审核无关。
+                response, = self.worker.request(self.command, dummy)
+            finally:
+                self.worker.timeout = 30
+        except Exception:
+            self.worker.close()
 
     def review(self, online_input, replies, *, trace=_trace):
         started = time.monotonic()
@@ -90,3 +115,11 @@ def select(*, trace=_trace):
         _load.cache_clear()
         trace.note('review.pointwise_fallback', dict(error=type(exc).__name__), status='failed')
         return None
+
+
+def preheat(*, trace=_trace):
+    """预载线上生产 Judge 的本地推理进程，使首条草稿免于冷启动."""
+    guard = select(trace=trace)
+    if guard is not None:
+        guard.warm()
+    return guard is not None

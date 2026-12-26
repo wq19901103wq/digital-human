@@ -95,7 +95,9 @@ class DraftRuntime:
                                                case['input_cutoff']['timestamp'])
                 hints = self.phrases.prompt(self.generator._builder, blocked)
             with hints:
-                result = self.generator.generate(case, forced_reply=False, review_prompt=review_prompt)
+                from .group_strategy import generate_group_draft
+                from .private_strategy import generate_private_draft
+                result = generate_private_draft(self, case, review_prompt=review_prompt) if case.get('chat_type') == 'private' else generate_group_draft(self, case, review_prompt=review_prompt)
         replies = result['replies']
         if blocked is not None:
             replies = self.phrases.trim(replies, blocked)
