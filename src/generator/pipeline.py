@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import copy
 import time
+from functools import cache
 from contextlib import nullcontext
 
 from src import tracing
@@ -43,13 +44,26 @@ class ReplyPipeline:
                 self.policy['memory']['account'], database=database, aliases=aliases,
                 sent_index=sent_index, backend=self.backend)
 
+    def base_tools(self, case):
+        @cache
+        def history():
+            return self.history.for_case(case)
+
+        tools = {}
+        if self.policy.get('private_history') and case['chat_type'] == 'private':
+            tools['history_lookup'] = history
+        if self.policy.get('sender_history'):
+            tools['sender_history'] = history().sender_history()
+        return tools, history
+
     def generate(self, case, *, constraints, review_prompt):
         start = time.monotonic()
         gen = self.generator
         if gen._background is not self.background:
             raise ConfigError('禁止替换冻结流水线的检索逻辑')
         kind = case['chat_type']
-        parts, evidence = {}, []
+        tools, history = self.base_tools(case)
+        parts, evidence = dict(tools=tools), []
         hints = nullcontext()
         if self.phrases and kind == 'group':
             blocked = self.phrases.blocked(self.sent.sends if self.sent else (),
@@ -98,13 +112,8 @@ class ReplyPipeline:
                 model = dict(cfg['model'], timeout_seconds=timeout)
                 return request(ChatClient(settings, model), turns)
 
-            history = None
-
             def lookup(tool, query, _):
-                nonlocal history
-                if history is None:
-                    history = self.history.for_case(case)
-                return history.lookup(tool, query)
+                return history().lookup(tool, query)
 
             def wiki(_, query):
                 if self.background is None:
@@ -119,7 +128,7 @@ class ReplyPipeline:
                 evidence = engine.evidence
             else:
                 def private_history(_):
-                    material = self.history.for_case(case).private_context()
+                    material = history().private_context()
                     evidence.append(dict(name='history', result=material))
                     return material
 

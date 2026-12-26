@@ -144,3 +144,20 @@ def test_excluded_source_chat_returns_no_history(tmp_path):
                               aliases={'raw-room': ['alias-room']}, backend=Backend()).for_case(case)
     assert history.lookup('self', '') == []
     assert history.lookup('history', '蓝色项目') == []
+
+
+def test_observed_sender_resolution_uses_only_unique_prior_identity(tmp_path):
+    chat = 'group:acct:room'
+    fields = dict(_case(chat), input_kind='observed', context_message_ids=[])
+    source = _source(chat)
+    db = tmp_path / 'messages.db'
+    _database(db)
+    case = OnlineCase(fields, SimpleNamespace(sources=source), chat, [], False)
+    history = StrategyHistory(source, 'acct', database=db, backend=Backend())
+    texts = [r['text'] for r in history.for_case(case).sender_history()['records']]
+    assert texts == ['蓝色项目进展', '蓝色项目已排除']
+    with sqlite3.connect(db) as conn:
+        conn.execute("insert into messages(chatroom_id,wxid,sender_display_name,content,create_time,"
+                     "is_self,is_revoked,message_type) values (1,'other','同伴','其他人',1699988000,0,0,'text')")
+    assert history.for_case(case).sender_history()['records'] == []
+    assert history.for_case(dict(fields, history_excluded_chat_ids=[chat])).sender_history()['records'] == []

@@ -516,7 +516,10 @@ class ReplyGenerator:
                                                     forced_reply, **rendering)
             if self._background is not None:
                 client = self._llm['group' if case.get('chat_type') == 'group' else 'private']
-                messages.insert(1, self._background.message(case, client))
+                tools = (draft_material or {}).get('tools', {})
+                if self.pipeline is not None and draft_material is None:
+                    tools, _ = self.pipeline.base_tools(case)
+                messages.insert(1, self._background.message(case, client, **tools))
             self._check_request_sources(constraints)
             return messages
         if 'input_cutoff' in case or 'source_span' in case:
@@ -555,8 +558,17 @@ class ReplyGenerator:
         if tool_background is not None:
             key['wiki'] = tool_background.cache_binding(case)
             if draft_material is not None:
+                tools = draft_material.pop('tools')
+                history = tools.get('history_lookup')
+                sender = tools.get('sender_history', {}).get('records')
+                if history:
+                    # Live history can change independently of Wiki and the initial prompt.
+                    identity = None
+
                 def produce():
                     base_evidence = []
+                    if sender:
+                        base_evidence.append(dict(name='sender_history', result=sender))
                     proxy = copy.copy(tool_background)
 
                     def record_search(case_arg, query, top_k=3):
@@ -565,6 +577,14 @@ class ReplyGenerator:
                             arguments=dict(query=query, top_k=top_k), result=res))
                         return res
 
+                    def record_history(query):
+                        result = dict(matches=history().lookup('history', query))
+                        base_evidence.append(dict(name='search_chat_history',
+                                                  arguments=dict(query=query), result=result))
+                        return result
+
+                    if history:
+                        proxy.search_chat_history = record_history
                     proxy.search = record_search
                     out = proxy.generate(case, messages, client, forced_reply,
                                          lambda: self._check_request_sources(constraints))

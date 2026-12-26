@@ -147,6 +147,37 @@ class _StrategyHistoryCase:
                  for m in window['messages'] if m['timestamp'] < self.cutoff]
                 for window in result if any(m['timestamp'] < self.cutoff for m in window['messages'])]
 
+    def sender_history(self):
+        case = self.case
+        last = case['context'][-1]
+        result = dict(records=[], sources=[])
+        if last['is_self'] or not self.messages:
+            return result
+        if isinstance(case, OnlineCase):
+            if case.get('input_kind') == 'observed':
+                ids = {(m.event or {}).get('sender_id') for m in self.messages
+                       if not m.is_self and (case['chat_type'] == 'private' or m.sender == last['sender'])}
+                sender = next(iter(ids)) if len(ids) == 1 else None
+            else:
+                sender = case._owner._latest_sender
+        else:
+            index = case['source_span']['reply_start'] - 1
+            row = self.owner.sources.chats[self.chat_id][index]
+            sender = (row.event or {}).get('sender_id') if not row.is_self else None
+        if not isinstance(sender, str) or not sender.strip() or sender == 'unknown':
+            return result
+        for m in reversed(self.messages):
+            if m.is_self or (m.event or {}).get('sender_id') != sender or len(m.text) > 400:
+                continue
+            result['records'].append(dict(name_in_chat=last['sender'], name_at_time=m.sender,
+                                          timestamp=m.timestamp, text=m.text))
+            result['sources'].append(dict(chat_id=self.chat_id, sender_id=sender, message_id=m.message_id))
+            if len(result['records']) == 3:
+                break
+        result['records'].reverse()
+        result['sources'].reverse()
+        return result
+
     def private_context(self):
         other = next((m.get('text', '') for m in reversed(self.case['context'])
                       if not m.get('is_self') and m.get('text')), '')

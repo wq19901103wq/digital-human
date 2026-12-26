@@ -88,13 +88,14 @@ def freeze(config, settings=None):
 
 def resolve(config, settings, *, initializing=False):
     """Verify once per generator construction or adoption, never per turn."""
-    from .context.wiki_tools import _WEB_POLICIES
+    from .context.wiki_tools import _WEB_POLICIES, SENDER_HISTORY_POLICY
     policy = config['reply_pipeline']
     runtime, environment = _implementation(), _environment(settings, config)
     if initializing:
         policy.update(runtime_sha256=runtime, environment_sha256=environment)
     if (policy.get('schema') != 1 or set(policy) - {'schema', 'judge', 'edit_chats', 'memory',
-            'group', 'private', 'phrases', 'runtime_sha256', 'environment_sha256'}
+            'group', 'private', 'phrases', 'private_history', 'sender_history',
+            'runtime_sha256', 'environment_sha256'}
             or policy.get('runtime_sha256') != runtime
             or policy.get('environment_sha256') != environment
             or not {'max_shots_per_case', 'shots_char_budget'} <= config.keys()):
@@ -106,8 +107,11 @@ def resolve(config, settings, *, initializing=False):
         raise ConfigError('流水线不支持仅单端可用的上下文、召回池或实时联网工具')
     if not set(policy['edit_chats']) <= {'group', 'private'}:
         raise ConfigError('未知编辑范围')
+    history = policy.get('private_history') or policy.get('sender_history')
+    if history and config.get('background', {}).get('policy') != SENDER_HISTORY_POLICY:
+        raise ConfigError('历史查询和发言者背景需要绑定 v11 Wiki 工具')
     backend = None
-    if 'group' in policy or 'private' in policy:
+    if history or 'group' in policy or 'private' in policy:
         memory = policy['memory']
         account = config.get('background', {}).get('self_account', memory['account'])
         if not account or account != memory['account'] or not config.get('self_name'):

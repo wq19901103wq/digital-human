@@ -259,3 +259,75 @@ def test_pipeline_review_receives_base_wiki_tool_evidence(env, monkeypatch):
         assert any(t.get('name') == 'search_wiki' for t in seen_tool_results)
     finally:
         offline._retriever.close()
+
+
+@pytest.mark.parametrize('query', ['问题', '毫无匹配'])
+def test_private_base_history_without_rewrite(env, monkeypatch, query):
+    from src.generator.context import wiki_tools
+    from src.iteration import shares
+    source, config = setup_version(env, monkeypatch, 'private')
+    config['reply_pipeline'].pop('private')
+    config['reply_pipeline'].update(private_history=True, sender_history=True)
+    config['background'] = dict(policy=wiki_tools.SENDER_HISTORY_POLICY, self_account='acct1')
+    config = reply_policy.freeze(config)
+    write_json(env.gdir / 'config.json', config)
+    case = source.roles['development'][0]
+    calls = []
+
+    class Background(wiki_tools.Background):
+        def __init__(self, *args):
+            self.policy = config['background']
+            self.library = self
+
+        def identity_addresses(self, *args, **kwargs):
+            return dict(self=dict(records=[]), participants=dict(records=[]))
+
+        def cache_binding(self, case):
+            return dict(sender_history=dict(records=[]))
+
+        def check(self):
+            pass
+
+    class Transport:
+        def __init__(self, *args):
+            pass
+
+        def chat(self, messages, **options):
+            if messages[0]['content'].startswith(pipeline.INFORMATION_PROMPT.read_text(encoding='utf-8')):
+                data = json.loads(messages[1]['content'])
+                sender, history = data['tool_results']
+                assert sender['name'] == 'sender_history' and len(sender['result']) == 3
+                assert history['name'] == 'search_chat_history'
+                if query == '问题':
+                    assert '问题0-2' in str(history['result']['matches'])
+                    evidence = dict(source=history['source_id'], quote='问题0-2')
+                else:
+                    assert history['status'] == 'no_matches' and 'source_id' not in history
+                    evidence = dict(source=sender['source_id'], quote=sender['result'][-1]['text'])
+                calls.append(data)
+                return json.dumps(dict(checks=[dict(reply='初稿', decision='accept', analysis='ok',
+                                                     reason='', evidence=[evidence])]))
+            assert 'search_chat_history' in messages[1]['content'] and '问题8-2' in messages[1]['content']
+            if messages[-2]['role'] != 'assistant':
+                return json.dumps(dict(tool_call=dict(name='search_chat_history', arguments=dict(query=query))))
+            return json.dumps(dict(replies=['初稿']))
+
+    monkeypatch.setattr(shares, 'require_runtime', lambda *a, **kw: {})
+    monkeypatch.setattr('src.generator.background.create_background', Background)
+    monkeypatch.setattr(pointwise.JsonWorker, 'request', lambda *a, **kw: [dict(standalone=[4., 4.])])
+    monkeypatch.setattr(draft, 'build_clients', Transport)
+    offline = ReplyGenerator(load_settings(), config, Transport(), prompt_root=env.gdir,
+                             pool_path=source.directory / 'fewshot_pool.jsonl')
+    live = draft.DraftRuntime('draft-test', generator_ref='g-0001')
+    try:
+        raw = dict(kind='observed', chat_type='private', chat_name=case['chat_name'],
+                   source_chat_id=case['source_chat_id'], context=[
+                       dict(sender=m['sender'], is_self=m['is_self'], text=m['text'],
+                            timestamp=m['timestamp'], time_basis='first_observed') for m in case['context']])
+        assert offline.generate(case)['replies'] == ['初稿']
+        assert live.draft(dict(request_id='test', input=raw))['replies'] == ['初稿']
+        assert len(calls) == 2 and calls[0]['tool_results'] == calls[1]['tool_results']
+        assert 'sender_id' not in str(calls) and 'message_id' not in str(calls)
+    finally:
+        offline._retriever.close()
+        live.close()

@@ -782,3 +782,16 @@ def test_decision_preserves_history_and_shared_tool_budget(lookup_decision, monk
     client = Client(public, final)
     assert obj.generate(historical, [], client, True, lambda: None) == FINAL
     assert calls == [] and len(client.calls) == 2
+
+
+def test_history_tool_requires_opt_in_valid_query_and_budget():
+    parse = wiki_tools.Background.parse
+    call = dict(tool_call=dict(name='search_chat_history', arguments=dict(query='出发')))
+    raw = json.dumps(call)
+    assert parse(raw, False, True, allow_history=True) == call
+    assert parse(raw, False, True) is None
+    assert parse(raw, False, False, allow_history=True) is None
+    for args in (None, {}, {'query': 1}, {'query': ' '}, {'query': 'a' * 101},
+                 {'query': '地点', 'chat': 'other'}):
+        call['tool_call']['arguments'] = args
+        assert parse(json.dumps(call), False, True, allow_history=True) is None
