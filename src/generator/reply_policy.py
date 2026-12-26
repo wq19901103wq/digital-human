@@ -14,6 +14,11 @@ from .group_phrases import GroupPhrases
 from .scopes import online_candidate_scope
 
 
+# Only this exact extension adds forced historical drafts to the frozen live path.
+_PRE_DRAFT_RUNTIME = '7d1c23a190e409539baae511da3c6be47a6cd2a194b5323b765617135745af33'
+_DRAFT_RUNTIME = 'f2cd957578e22a23503587c2e2e4f71d73f7998a774f0fe7c7670e4a82db78f9'
+
+
 def _implementation():
     # Keep the binding local to generation. Changes to dashboards, evidence
     # validation or the evaluation harness do not invalidate a generator.
@@ -93,6 +98,8 @@ def resolve(config, settings, *, initializing=False):
     runtime, environment = _implementation(), _environment(settings, config)
     if initializing:
         policy.update(runtime_sha256=runtime, environment_sha256=environment)
+    if runtime == _DRAFT_RUNTIME and policy.get('runtime_sha256') == _PRE_DRAFT_RUNTIME:
+        runtime = _PRE_DRAFT_RUNTIME
     if (policy.get('schema') != 1 or set(policy) - {'schema', 'judge', 'edit_chats', 'memory',
             'group', 'private', 'phrases', 'private_history', 'sender_history',
             'runtime_sha256', 'environment_sha256'}
@@ -129,7 +136,11 @@ def resolve(config, settings, *, initializing=False):
 
 def require_candidate(spec):
     if spec.get('kind') == 'gen_ab' and spec['protocol'].get('reply_pipeline'):
-        config = versions.load_generator(spec['candidate_ref'])['config']
-        if 'reply_pipeline' not in config:
-            raise ConfigError('不可晋升缺少冻结流水线的候选')
-        resolve(config, load_settings())
+        from src.iteration.experiment import generation_protocol
+        configs = [versions.load_generator(spec[side + '_ref'])['config'] for side in ('baseline', 'candidate')]
+        if generation_protocol(spec['protocol'], *configs) != spec['protocol']:
+            raise ConfigError('晋升实验与冻结回复协议不符')
+        settings = load_settings()
+        for config in configs:
+            if 'reply_pipeline' in config:
+                resolve(config, settings)

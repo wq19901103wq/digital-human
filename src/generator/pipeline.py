@@ -1,4 +1,4 @@
-"""The same operator sequence for an authenticated historical or online input."""
+"""Shared draft selection, followed by send review for live replies."""
 from __future__ import annotations
 
 import copy
@@ -8,6 +8,7 @@ from contextlib import nullcontext
 
 from src import tracing
 from src.data.history.sources import digest
+from src.data.online import OnlineCase
 from src.infrastructure.config import ConfigError
 from src.llm import ChatClient
 from src.review import INFORMATION_PROMPT, review_information
@@ -56,7 +57,9 @@ class ReplyPipeline:
             tools['sender_history'] = history().sender_history()
         return tools, history
 
-    def generate(self, case, *, constraints, review_prompt):
+    def generate(self, case, *, forced_reply, constraints, review_prompt):
+        if forced_reply and isinstance(case, OnlineCase):
+            raise ConfigError('线上请求不能使用强制评测模式')
         start = time.monotonic()
         gen = self.generator
         if gen._background is not self.background:
@@ -70,7 +73,7 @@ class ReplyPipeline:
                                            case['source_chat_id'], case['input_cutoff']['timestamp'])
             hints = self.phrases.prompt(gen._builder, blocked)
         with hints:
-            base = gen._generate_base(case, False, constraints, review_prompt, draft_material=parts)
+            base = gen._generate_base(case, forced_reply, constraints, review_prompt, draft_material=parts)
         row = _visible(case)
         replies = base['replies']
         info = dict(route='base')
@@ -80,7 +83,7 @@ class ReplyPipeline:
             outcome = dict(**info, decision=decision, **details)
             outcome['changed'] = replies != base['replies']
             tracing.note('reply_pipeline', outcome)
-            return dict(replies=replies if decision == 'allow' else [], pipeline=outcome,
+            return dict(replies=replies if decision in ('allow', 'draft') else [], pipeline=outcome,
                         latency_ms=round((time.monotonic() - start) * 1000, 3))
 
         if not replies:
@@ -138,17 +141,19 @@ class ReplyPipeline:
                 info.pop('seconds', None)
 
         if gen._draft_editor is not None and kind in self.policy['edit_chats'] and replies:
-            replies = gen._edit_draft(row, dict(replies=replies), False, constraints, review_prompt)['replies']
+            replies = gen._edit_draft(row, dict(replies=replies), forced_reply, constraints, review_prompt)['replies']
         if self.phrases and kind == 'group':
             replies = self.phrases.trim(replies, blocked)
-        evidence = [*base.get('evidence', []), *evidence]
-        valid = gen._validate(dict(replies=replies), False)
+        valid = gen._validate(dict(replies=replies), forced_reply)
         if valid is None:
             raise RuntimeError('策略返回的气泡格式无效')
         replies = valid['replies']
+        if forced_reply:
+            return finish('draft', stage='selection')
         if not replies:
             return finish('silence', stage='postprocess')
 
+        evidence = [*base.get('evidence', []), *evidence]
         client = gen._llm[kind]
         check = review_information(row, replies, client, remaining=0, web_enabled=False,
                                    tool_results=evidence, prompt=self.information_prompt,

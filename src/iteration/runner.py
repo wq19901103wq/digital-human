@@ -56,8 +56,7 @@ def _run_gen_experiment(exp_dir: Path, *, workers=None, _progress=None) -> Path:
 
     proto = spec.get("protocol") or experiment._protocol_snapshot(settings)  # 快照优先，不回读当前 settings
     reply_pipeline = proto.get('reply_pipeline') == 1
-    if (reply_pipeline != ('reply_pipeline' in candidate['config'])
-            or experiment.generation_protocol(proto, baseline['config'], candidate['config']) != proto):
+    if experiment.generation_protocol(proto, baseline['config'], candidate['config']) != proto:
         raise ConfigError('实验协议与两侧生成器的回复流程不符')
     from . import measurements
     measurements.apply_replay_safely(exp_dir)  # 同对复用：重放已完成题，只跑缺的
@@ -136,6 +135,8 @@ def _run_gen_experiment(exp_dir: Path, *, workers=None, _progress=None) -> Path:
                     seal.check()
                     progress.finish_case(record)
                     return record
+            elif proto['force_reply'] and (not base['replies'] or not cand['replies']):
+                raise RuntimeError('强制评测缺少有效稿件')
             if paired_judging:
                 identified = progress.judge_pair(judges, case, (base['replies'], cand['replies']))
             else:

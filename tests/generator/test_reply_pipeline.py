@@ -89,7 +89,8 @@ def test_same_requests_and_review_through_both_entry_points(env, monkeypatch, ki
                 return json.dumps(dict(checks=[dict(reply=output[0], decision='revise' if bad else 'accept',
                     analysis='checked', reason='missing evidence' if bad else '',
                     evidence=[dict(source='context:0', quote='问题')])]))
-            return json.dumps(dict(replies=[] if decision == 'silence' else ['初稿']))
+            silent = decision == 'silence' and '<force_reply>' not in str(messages)
+            return json.dumps(dict(replies=[] if silent else ['初稿']))
 
     def worker(self, command, payload, *, timeout):
         state = payload['states'][0]
@@ -124,6 +125,20 @@ def test_same_requests_and_review_through_both_entry_points(env, monkeypatch, ki
             assert first['pipeline']['decision'] == ('allow' if decision == 'allow' else 'block')
             assert first['pipeline']['stage'] == ('information' if decision == 'information' else 'pointwise')
             assert sum(name == 'judge' for name, *_ in calls) == (1 if kind == 'group' else 2)
+        calls.clear()
+        selected = offline.generate(case, forced_reply=True)
+        assert '<force_reply>' in str(calls[0]) and case['human_reply'][0] not in str(calls)
+        assert selected['replies'] == output
+        assert selected['pipeline']['decision'] == 'draft'
+        assert selected['pipeline']['stage'] == 'selection'
+        assert pipeline.INFORMATION_PROMPT.read_text(encoding='utf-8') not in [
+            messages[0]['content'] for name, messages, _ in calls if name != 'judge']
+        assert sum(name == 'judge' for name, *_ in calls) == (1 if kind == 'group' else 2)
+        if multi:
+            assert selected['pipeline']['selected_n'] == 1
+            assert selected['pipeline']['attempts_n'] == 2
+        with pytest.raises(ConfigError, match='线上'):
+            live.generator.generate(live.inputs.create(raw), forced_reply=True)
         live.generator._background = object()
         with pytest.raises(ConfigError, match='替换'):
             live.draft(dict(request_id='tamper', input=raw))
@@ -132,21 +147,29 @@ def test_same_requests_and_review_through_both_entry_points(env, monkeypatch, ki
         live.close()
 
 
-def test_pipeline_requires_bound_runtime_and_nonforced_protocol(env, monkeypatch):
+def test_pipeline_requires_bound_runtime_and_preserves_frozen_protocol(env, monkeypatch):
     _, config = setup_version(env, monkeypatch, 'group')
     settings = load_settings()
     proto = dict(force_reply=True, flip_extra_rounds=0)
     assert experiment.generation_protocol(proto, {}, {}) is proto
-    assert experiment.generation_protocol(proto, config, config) == dict(
-        force_reply=False, flip_extra_rounds=0, reply_pipeline=1)
+    for pair in ((config, config), (config, {}), ({}, config)):
+        assert experiment.generation_protocol(proto, *pair) == dict(proto, reply_pipeline=2)
+    old = dict(proto, reply_pipeline=1, force_reply=False)
+    assert experiment.generation_protocol(old, config, config) == old
     with pytest.raises(ConfigError):
-        experiment.generation_protocol(proto, config, {})
+        experiment.generation_protocol(old, {}, config)
     with pytest.raises(ConfigError):
-        experiment.generation_protocol(proto, {}, config)
+        experiment.generation_protocol(dict(proto, reply_pipeline=2), {}, {})
     with pytest.raises(ConfigError):
         experiment.generation_protocol(dict(proto, flip_extra_rounds=2), config, config)
     with pytest.raises(ConfigError, match='冻结'):
         reply_policy.resolve(config, {**settings, 'llm': dict(settings['llm'], max_retries=123)})
+    config['reply_pipeline']['runtime_sha256'] = reply_policy._PRE_DRAFT_RUNTIME
+    monkeypatch.setattr(reply_policy, '_implementation', lambda: reply_policy._DRAFT_RUNTIME)
+    reply_policy.resolve(config, settings)
+    monkeypatch.setattr(reply_policy, '_implementation', lambda: '1' * 64)
+    with pytest.raises(ConfigError, match='冻结'):
+        reply_policy.resolve(config, settings)
     config['reply_pipeline']['runtime_sha256'] = '0' * 64
     with pytest.raises(ConfigError, match='冻结'):
         reply_policy.resolve(config, settings)

@@ -144,13 +144,18 @@ def _protocol_snapshot(settings: dict[str, Any]) -> dict[str, Any]:
 
 
 def generation_protocol(proto, baseline, candidate):
-    if ('reply_pipeline' in baseline) != ('reply_pipeline' in candidate):
-        raise ConfigError('不能混用旧版和新版回复流程，请先冻结同协议的对照版本')
-    if 'reply_pipeline' not in candidate:
+    count = sum('reply_pipeline' in config for config in (baseline, candidate))
+    if not count:
+        if 'reply_pipeline' in proto:
+            raise ConfigError('冻结协议缺少对应的回复流水线')
         return proto
     if proto['flip_extra_rounds']:
         raise ConfigError('回复流水线需要单次判定协议')
-    return dict(proto, reply_pipeline=1, force_reply=False)
+    if proto.get('reply_pipeline') == 1:
+        if count != 2 or proto['force_reply']:
+            raise ConfigError('历史审核后协议要求两侧使用非强制回复流水线')
+        return proto
+    return dict(proto, reply_pipeline=2, force_reply=True)
 
 
 def _verify_composition(cases: list[dict[str, Any]], dataset: str) -> None:

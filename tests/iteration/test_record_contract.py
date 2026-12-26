@@ -32,7 +32,7 @@ def row(cid, b=True, c=True):
 
 
 @pytest.mark.parametrize('kind', ['gen_ab', 'judge_eval'])
-@pytest.mark.parametrize('failures,limit', [(0, .01), (1, .01), (9, .01), (10, .01), (11, .01), (1, .001)])
+@pytest.mark.parametrize('failures,limit', [(0, .01), (1, .01), (9, .01), (10, .01), (11, .01), (1, .001), (29, .03), (30, .03)])
 def test_development_gate_uses_frozen_failure_limit(tmp_path, kind, failures, limit):
     from src.iteration import gates, protocol
     records = []

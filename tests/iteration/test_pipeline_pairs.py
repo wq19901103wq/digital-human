@@ -85,6 +85,38 @@ def test_confirmed_pipeline_metrics_exclude_silence_from_pairs(tmp_path):
 
 
 @pytest.mark.usefixtures('isolated_legacy_provenance')
+@pytest.mark.parametrize('empty', [False, True])
+def test_runner_pairs_forced_drafts_with_legacy_baseline(priv, monkeypatch, empty):
+    from src.generator.reply_policy import require_candidate
+    _small_settings(monkeypatch, extra_rounds=0)
+    with monkeypatch.context() as setup:
+        production(priv, setup)
+    judge = dict(ref='j-local', **read_json(priv / 'send-review.json')['j-local'])
+    changes = dict(llm=dict(model='m2'), retriever=dict(enabled=True),
+                   reply_pipeline=dict(schema=1, edit_chats=[], judge=judge))
+    directory = experiment.create_gen_experiment('development', 'compare drafts', changes, exp_id='drafts')
+    spec = experiment.spec_of(directory)
+    assert spec['protocol']['reply_pipeline'] == 2 and spec['protocol']['force_reply'] is True
+    require_candidate(spec)
+    calls = _mock_gen_components(monkeypatch)
+
+    def generate(self, case, *, forced_reply):
+        assert forced_reply is True
+        calls['gen'] += 1
+        skip = empty and self.model == 'm2' and case['case_id'] == 'd1'
+        return dict(replies=[] if skip else [self.model], latency_ms=1)
+
+    monkeypatch.setattr(runner.ReplyGenerator, 'generate', generate)
+    runner.run_gen_experiment(directory)
+    state = experiment.state_of(directory)
+    assert calls == {'gen': 12, 'judge': 12 - 2 * empty}
+    assert state['metrics']['wins_confirmed'] == 6 - empty
+    assert state['metrics']['failures'] == int(empty)
+    assert 'silences' not in state['metrics']
+    assert state['verdict'] == ('experiment_incomplete' if empty else 'merge_to_iteration_baseline')
+
+
+@pytest.mark.usefixtures('isolated_legacy_provenance')
 def test_runner_skips_empty_pairs_and_counts_both_sides(priv, monkeypatch):
     from src.generator.reply_policy import freeze
     _small_settings(monkeypatch, extra_rounds=0)
@@ -95,6 +127,9 @@ def test_runner_skips_empty_pairs_and_counts_both_sides(priv, monkeypatch):
     config = dict(read_json(path), retriever=dict(enabled=True),
                   reply_pipeline=dict(schema=1, edit_chats=[], judge=judge))
     write_json(path, freeze(config))
+    snapshot = experiment._protocol_snapshot
+    monkeypatch.setattr(experiment, '_protocol_snapshot', lambda settings: dict(
+        snapshot(settings), reply_pipeline=1, force_reply=False))
     directory = experiment.create_gen_experiment('development', 'compare final replies',
         {'llm': {'model': 'm2'}}, exp_id='reply-pairs')
     calls = _mock_gen_components(monkeypatch)

@@ -482,12 +482,12 @@ class ReplyGenerator:
             _logger.warning("风格召回失败，降级为无示例: %s", exc)
             return "(无)"
 
-    def build_prompt(self, case: dict[str, Any], forced_reply: bool = True, *,
+    def build_prompt(self, case: dict[str, Any], forced_reply: bool | None = None, *,
                      constraints: GenerationConstraints | None = None,
                      draft_material=None) -> list[dict[str, str]]:
         """组装完整模型输入（触发预检和生成共用，保证比对的输入与真实一致）。"""
-        if self.pipeline is not None:
-            forced_reply = False
+        if forced_reply is None:
+            forced_reply = self.pipeline is None
         options = {} if constraints is None else {'constraints': constraints}
         if constraints is not None:
             self._check_request_sources(constraints)
@@ -530,7 +530,7 @@ class ReplyGenerator:
             self._check_request_sources(constraints)
         return messages
 
-    def generate(self, case: dict[str, Any], forced_reply: bool = True, *,
+    def generate(self, case: dict[str, Any], forced_reply: bool | None = None, *,
                  constraints: GenerationConstraints | None = None,
                  review_prompt: Callable | None = None) -> dict[str, Any]:
         """返回 {"replies": [...], "latency_ms": float}。无效结果重试一次后抛异常（计入失败）。
@@ -538,8 +538,11 @@ class ReplyGenerator:
         有效生成结果（SOP §3.6）：replies 为字符串数组、每项非空、≤3 条；
         强制回复模式下空数组无效。
         """
+        if forced_reply is None:
+            forced_reply = self.pipeline is None
         if self.pipeline is not None:
-            return self.pipeline.generate(case, constraints=constraints, review_prompt=review_prompt)
+            return self.pipeline.generate(case, forced_reply=forced_reply, constraints=constraints,
+                                          review_prompt=review_prompt)
         return self._generate_base(case, forced_reply, constraints, review_prompt)
 
     def _generate_base(self, case, forced_reply, constraints, review_prompt, *, draft_material=None):

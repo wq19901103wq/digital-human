@@ -63,7 +63,7 @@ def verify(baseline_gen, candidate_gen, diff, cases, *, observation=None):
         control.check()
         case = cases[index]
         pair = (baseline_gen, candidate_gen)
-        options = {'forced_reply': False} if any(getattr(g, 'pipeline', None) for g in pair) else {}
+        options = {'forced_reply': True} if any(getattr(g, 'pipeline', None) for g in pair) else {}
         baseline, candidate = [json.dumps(g.build_prompt(case, **options), sort_keys=True,
                                           ensure_ascii=False) for g in pair]
         result['checked'] += 1
