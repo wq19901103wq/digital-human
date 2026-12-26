@@ -81,6 +81,21 @@ def test_resume_only_checks_at_boundary_and_never_pauses_a_new_revision(trial, c
     assert not read_json(state)['paused']
 
 
+@pytest.mark.parametrize('enabled,expected', [('0', ['a', 'b', 'c']), ('1', ['b', 'c'])])
+def test_resume_can_keep_refusals_without_counting_them_as_success(trial, monkeypatch, enabled, expected):
+    directory, _ = trial
+    monkeypatch.setenv('DH_RETAIN_REFUSALS', enabled)
+    save(directory, [pair(i) for i in range(201)])
+    for cid, error in [('a', 'LLMRefusal'), ('b', 'LLMError')]:
+        save(directory, [dict(case_id=cid, status='failed', trace_ref=cid)])
+        write_json(directory / 'traces' / (cid + '.json'), dict(operations=[dict(error=dict(type=error))]))
+    items = list(enumerate([dict(case_id=cid) for cid in 'abc']))
+    with pack_transport.development_budget(directory), pack_transport.case_time_slice(600):
+        save(directory, runner.completed_map(lambda item: pair(item[1]['case_id']), items))
+    rows, _ = runner._final_records(directory / 'cases.jsonl')
+    assert [cid for cid in 'abc' if rows[cid]['status'] == 'ok'] == expected
+
+
 @pytest.mark.parametrize('other', [
     dict(dataset='fixed_test'), dict(kind='judge_eval'), dict(smoke=True), dict(branch_round=None),
     dict(branch_stage='entry'), dict(protocol={'flip_extra_rounds': 2}),

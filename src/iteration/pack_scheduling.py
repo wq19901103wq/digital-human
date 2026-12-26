@@ -4,6 +4,7 @@ import fcntl
 from functools import wraps
 from itertools import islice
 import math
+import os
 from pathlib import Path
 from tempfile import NamedTemporaryFile
 from threading import Lock
@@ -59,6 +60,17 @@ def development_budget(directory):
         records, _ = runner._final_records(directory / 'cases.jsonl')
         ok = [row for row in records.values() if row['status'] == 'ok']
         pending = iter(items)
+        if os.environ.get('DH_RETAIN_REFUSALS') == '1':
+            from src.config import valid_name
+            refused = set()
+            for cid, row in records.items():
+                if row['status'] != 'failed' or not row.get('trace_ref'):
+                    continue
+                trace = read_json(directory / 'traces' / (valid_name(row['trace_ref']) + '.json'))
+                if any((op.get('error') or {}).get('type') == 'LLMRefusal' for op in trace['operations']):
+                    refused.add(cid)
+            print(f'Development resume: retained {len(refused)} refusals as failures', flush=True)
+            pending = (item for item in items if str(item[1]['case_id']) not in refused)
         while len(ok) < DEVELOPMENT_CHECKPOINT:
             # Do not even submit case 201 until every in-flight pair is saved.
             batch = islice(pending, DEVELOPMENT_CHECKPOINT - len(ok))
