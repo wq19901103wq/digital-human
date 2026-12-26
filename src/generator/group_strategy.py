@@ -7,6 +7,7 @@ import time
 import unicodedata
 from urllib.parse import urlsplit
 
+from src import tracing
 from src.llm import LLMError
 from src.share.memory.wiki_library import valid_arguments
 
@@ -527,12 +528,14 @@ class GroupStrategyEngine:
         first = ask(0, [])
         attempts = attempts_out
         proposal = first
-        if check_proposal(first, v) != 'pair':
+        initial = check_proposal(first, v)
+        if initial != 'pair':
+            tracing.note('strategy_skipped', dict(kind=initial, proposal=first))
             return base, 'keep', None, len(attempts)
         for n in range(self.edits + 1):
             if n:
                 proposal = ask(n, attempts)
-            kind = check_proposal(proposal, v)
+            kind = check_proposal(proposal, v) if n else initial
             value = self.score_draft(row, proposal.get('replies'), deadline) if kind == 'pair' else None
             if kind == 'pair' and value is None and self._rem(deadline) < 3.0:
                 attempts.append(dict(n=n, proposal=proposal, kind='budget', score=None))
@@ -584,6 +587,7 @@ class GroupStrategyEngine:
             info.update(route='keep_invalid', failed_stage=exc.stage, attempts_n=len(attempts_box))
         scores = [t['score'] for t in attempts_box if type(t.get('score')) in (int, float)]
         info['best_score'] = max(scores) if scores else None
+        tracing.note('strategy_drafts', dict(base=base, attempts=attempts_box, selected=answer))
         return answer, info
 
 

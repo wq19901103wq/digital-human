@@ -120,7 +120,7 @@ class ReplyPipeline:
                     return []
                 return [item['card'] for item in self.background.search(case, query)['results']]
 
-            if kind == 'group':
+            if 'prompts' in cfg:
                 budget = cfg.get('wall_budget_seconds', 300)
                 engine = GroupStrategyEngine(cfg, chat_fn=chat, score_fn=score,
                                              mem_search=lookup, wiki_search=wiki)

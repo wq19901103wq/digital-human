@@ -21,7 +21,7 @@ class Memory(Backend):
         return dict(assets={'model': 'synthetic', 'index': 'synthetic'})
 
 
-def setup_version(env, monkeypatch, kind):
+def setup_version(env, monkeypatch, kind, *, multi=False):
     source = historical(env.root / 'data' / 'd-scope', self_account='acct1', chat_type=kind)
     production(env.root, monkeypatch, threshold=.5)
     monkeypatch.setattr(reply_policy, 'configured', lambda *_: Memory())
@@ -36,6 +36,9 @@ def setup_version(env, monkeypatch, kind):
     write_json(env.root / f'{disabled}_strategy.json', {'enabled': False})
     policy = reply_policy.from_instance(base)
     assert disabled not in policy and 'history_db' not in policy['memory']
+    if multi:
+        policy['private'] = {key: strategy[key] for key in ('prompts', 'model', 'threshold', 'edits')}
+        policy['edit_chats'] = []
     config['reply_pipeline'] = policy
     config = reply_policy.freeze(config)
     write_json(env.gdir / 'config.json', config)
@@ -45,15 +48,15 @@ def setup_version(env, monkeypatch, kind):
     return source, config
 
 
-@pytest.mark.parametrize('kind', ['private', 'group'])
+@pytest.mark.parametrize('kind,multi', [('private', False), ('group', False), ('private', True)])
 @pytest.mark.parametrize('decision', ['allow', 'silence', 'information', 'pointwise'])
-def test_same_requests_and_review_through_both_entry_points(env, monkeypatch, kind, decision):
-    source, config = setup_version(env, monkeypatch, kind)
+def test_same_requests_and_review_through_both_entry_points(env, monkeypatch, kind, multi, decision):
+    source, config = setup_version(env, monkeypatch, kind, multi=multi)
     case = source.roles['development'][0]
     raw = dict(kind='messages', **{key: case[key] for key in
                ('chat_name', 'chat_type', 'context', 'source_chat_id')})
     calls = []
-    output = ['新方案版本0'] if kind == 'group' else ['换一个回答']
+    output = ['新方案版本1'] if multi else ['新方案版本0'] if kind == 'group' else ['换一个回答']
 
     class Transport:
         def __init__(self, settings, model):
@@ -63,7 +66,7 @@ def test_same_requests_and_review_through_both_entry_points(env, monkeypatch, ki
             calls.append((self.model_name, messages, options))
             system = messages[0]['content']
             if self.model_name == 'synthetic-model':
-                if kind == 'private':
+                if kind == 'private' and not multi:
                     assert system == 'REWRITE'
                     return json.dumps(dict(replies=output))
                 answer = happy_chat(None, {})(messages, 60)
@@ -72,7 +75,11 @@ def test_same_requests_and_review_through_both_entry_points(env, monkeypatch, ki
                 if system.startswith('SYS_NEXT'):
                     assert '1.1' in json.loads(messages[1]['content'])['steps'][0]['results']
                 if 'SYS_WRITER' in system:
-                    answer = json.dumps(dict(json.loads(answer), evidence='问题'))
+                    proposal = dict(json.loads(answer), evidence='问题')
+                    if 'REVISION_HINT' in system:
+                        assert json.loads(messages[1]['content'])['previous'] == [['新方案版本0']]
+                        proposal['replies'] = output
+                    answer = json.dumps(proposal)
                 return answer
             if system == pipeline.INFORMATION_PROMPT.read_text(encoding='utf-8'):
                 data = json.loads(messages[1]['content'])
@@ -87,7 +94,7 @@ def test_same_requests_and_review_through_both_entry_points(env, monkeypatch, ki
     def worker(self, command, payload, *, timeout):
         state = payload['states'][0]
         calls.append(('judge', state, timeout))
-        score = -6. if state['draft'] == ['初稿'] else (-1. if decision == 'pointwise' else 2.)
+        score = -6. if state['draft'] != output else (-1. if decision == 'pointwise' else 2.)
         return [dict(standalone=[score, score])]
 
     monkeypatch.setattr(pointwise.JsonWorker, 'request', worker)
@@ -110,7 +117,10 @@ def test_same_requests_and_review_through_both_entry_points(env, monkeypatch, ki
         if decision == 'silence':
             assert len(calls) == 1 and first['pipeline']['decision'] == 'silence'
         else:
-            assert first['pipeline']['route'] == ('pass' if kind == 'group' else 'replace_score')
+            assert first['pipeline']['route'] == ('pass' if kind == 'group' or multi else 'replace_score')
+            if multi:
+                assert first['pipeline']['selected_n'] == 1
+                assert first['pipeline']['attempts_n'] == 2
             assert first['pipeline']['decision'] == ('allow' if decision == 'allow' else 'block')
             assert first['pipeline']['stage'] == ('information' if decision == 'information' else 'pointwise')
             assert sum(name == 'judge' for name, *_ in calls) == (1 if kind == 'group' else 2)
