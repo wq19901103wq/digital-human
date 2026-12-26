@@ -48,19 +48,22 @@ def _run_gen_experiment(exp_dir: Path, *, workers=None, _progress=None) -> Path:
     if state.get("status") == "finished":
         _logger.info("实验已完赛(%s)，复用冻结结果", state.get("verdict"))
         return exp_dir
-    from . import measurements
-    measurements.apply_replay_safely(exp_dir)  # 同对复用：重放已完成题，只跑缺的
-
-    from .acceptance import transition
-    transition(spec, 'opened')
     settings = load_settings()
     data_dir = versions.data_version_dir(spec["data_ref"])
     baseline = versions.load_generator(spec["baseline_ref"])
     candidate = versions.load_generator(spec["candidate_ref"])
     judge_info = versions.judge_dir(spec["judge_ref"])
 
-    cases = datasets.rows_for(spec)
     proto = spec.get("protocol") or experiment._protocol_snapshot(settings)  # 快照优先，不回读当前 settings
+    reply_pipeline = proto.get('reply_pipeline') == 1
+    if (reply_pipeline != ('reply_pipeline' in candidate['config'])
+            or experiment.generation_protocol(proto, baseline['config'], candidate['config']) != proto):
+        raise ConfigError('实验协议与两侧生成器的回复流程不符')
+    from . import measurements
+    measurements.apply_replay_safely(exp_dir)  # 同对复用：重放已完成题，只跑缺的
+    from .acceptance import transition
+    transition(spec, 'opened')
+    cases = datasets.rows_for(spec)
     if spec.get("smoke"):
         cases = cases[: int(spec.get("smoke_limit") or 5)]  # --limit N 按 N 执行（SOP §2.2）
     data_guard.verify(exp_dir, data_guard.generation_snapshot(cases, data_dir,
@@ -122,6 +125,17 @@ def _run_gen_experiment(exp_dir: Path, *, workers=None, _progress=None) -> Path:
             judge = judges[0]
             base = progress.generate(baseline_gen, case, 'baseline', proto['force_reply'])
             cand = progress.generate(cand_gen, case, 'candidate', proto['force_reply'])
+            if reply_pipeline:
+                for side, value in (('baseline', base), ('candidate', cand)):
+                    record[side + '_pipeline'] = value['pipeline']
+                    record[side + '_replies'] = value['replies']
+                    record[side + '_latency_ms'] = value['latency_ms']
+                record['generation_success'] = True
+                if not base['replies'] or not cand['replies']:
+                    record['status'] = 'silence'
+                    seal.check()
+                    progress.finish_case(record)
+                    return record
             if paired_judging:
                 identified = progress.judge_pair(judges, case, (base['replies'], cand['replies']))
             else:
@@ -173,7 +187,8 @@ def _run_gen_experiment(exp_dir: Path, *, workers=None, _progress=None) -> Path:
 
     # 恢复：只跳过成功题；失败题最终状态为 failed，必须可重试（SOP §2.4）
     final, _ = _final_records(cases_jsonl)
-    done = {cid: r for cid, r in final.items() if r.get('status') == 'ok'}
+    done = {cid: r for cid, r in final.items()
+            if r.get('status') == 'ok' or (reply_pipeline and r.get('status') == 'silence')}
     pending = [(i, case) for i, case in enumerate(cases, 1) if str(case['case_id']) not in done]
     _progress.stage('parallel' if workers > 1 else 'preparing')
     with record_contract.writer(exp_dir) as append:
@@ -181,15 +196,17 @@ def _run_gen_experiment(exp_dir: Path, *, workers=None, _progress=None) -> Path:
             seal.check()
             append(record)
             _progress.completed(record)
-            if record['status'] == 'ok':
+            if record['status'] == 'ok' or (reply_pipeline and record['status'] == 'silence'):
                 done[record['case_id']] = record
             _logger.info("[%s] 进度 %d/%d", spec["id"], len(done), len(cases))
 
     _progress.stage("summarizing", branch="", round=0)
     final_records, retries = _final_records(cases_jsonl)
-    ok_records = [r for r in final_records.values() if r.get("status") != "failed"]
-    failures = len(final_records) - len(ok_records)
+    ok_records = [r for r in final_records.values() if r.get("status") == "ok"]
+    failures = sum(r.get("status") == "failed" for r in final_records.values())
     metrics = _metrics(ok_records, attempted=len(cases), failures=failures, retries=retries)
+    if reply_pipeline:
+        metrics.update(protocol.reply_metrics(final_records.values()))
     if any('familiarity' in c for c in cases):
         metrics['cohorts'] = datasets.cohort_metrics(cases, final_records)
     verdict = protocol.decide(metrics, spec["dataset"], proto)
@@ -259,6 +276,8 @@ def _metrics(records: list[dict[str, Any]], attempted: int, failures: int, retri
         "sign_p": protocol.sign_test_two_sided(wins_c, losses_c),
         "latency": _latency_summary(records),
     }
+
+
 
 
 def _latency_summary(records: list[dict[str, Any]]) -> dict[str, Any]:

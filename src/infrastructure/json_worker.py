@@ -47,7 +47,8 @@ class JsonWorker:
         with self._lock:
             self._close()
 
-    def request(self, command, value, count=1):
+    def request(self, command, value, count=1, *, timeout=None):
+        timeout = self.timeout if timeout is None else timeout
         data = memoryview((json.dumps(value, allow_nan=False) + '\n').encode())
         with self._lock, DefaultSelector() as selector:
             proc = self._process
@@ -61,7 +62,7 @@ class JsonWorker:
             try:
                 os.set_blocking(proc.stdin.fileno(), False)
                 selector.register(proc.stdin, EVENT_WRITE)
-                deadline = time.monotonic() + self.timeout
+                deadline = time.monotonic() + timeout
                 while data:
                     _ready(selector, deadline)
                     try:
@@ -72,7 +73,7 @@ class JsonWorker:
                 selector.register(proc.stdout, EVENT_READ)
                 buffer = bytearray()
                 for _ in range(count):
-                    deadline = time.monotonic() + self.timeout
+                    deadline = time.monotonic() + timeout
                     while b'\n' not in buffer:
                         _ready(selector, deadline)
                         chunk = os.read(proc.stdout.fileno(), 65536)

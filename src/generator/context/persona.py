@@ -237,6 +237,7 @@ class PersonaPromptBuilder:
         *,
         source_context=None,
         online_time=False,
+        draft_material=None,
     ) -> list[dict[str, str]]:
         if self._context_bot_history is not None and source_context is not None:
             raise ConfigError('context_bot_history cannot override source_context')
@@ -285,10 +286,12 @@ class PersonaPromptBuilder:
         if self._group_system and case.get('chat_type') == 'group' and not forced_reply:
             system += force_rule
             force_rule = ''
+        hints = ''
         if self._group_draft_hints and case.get("chat_type") == "group":
             if source_context is not None:
                 raise ConfigError("group_draft_hints cannot read unprojected context")
-            force_rule = self._group_draft_hints(context) + force_rule
+            hints = self._group_draft_hints(context)
+            force_rule = hints + force_rule
         conversation = (
             f"<history>\n{history}\n</history>\n"
             f"<unread>\n{unread}\n</unread>\n"
@@ -297,6 +300,8 @@ class PersonaPromptBuilder:
             f"{self.scenario_layer(case)}"
             f"<style_examples>\n{style_block}\n</style_examples>\n"
         )
+        if draft_material is not None:
+            draft_material.update(system=system, references=references + hints)
         current_last = self._group_current_last and case.get('chat_type') == 'group' and not forced_reply
         user = (
             f"{identity_rule}" + source_instruction(case.get("context", [])) + (MESSAGE_TIME_RULE + '\n' if online_time else '') +

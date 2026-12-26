@@ -104,6 +104,9 @@ def _require_finished(exp_id: str) -> tuple[object, dict, dict]:
     if spec.get('record_contract'):
         from .record_contract import validate_completion
         validate_completion(exp_dir, state.get('metrics', {}))
+    if spec.get('protocol', {}).get('reply_pipeline'):
+        from src.generator.reply_policy import require_candidate
+        require_candidate(spec)
     return exp_dir, spec, state
 
 

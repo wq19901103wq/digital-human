@@ -371,6 +371,10 @@ class ReplyGenerator:
         if self._material_seal is not None:
             from ..iteration.materials.seals import runtime_inputs
             self._material_seal = runtime_inputs(self._material_seal)
+        self.pipeline = None
+        if 'reply_pipeline' in gen_cfg:
+            from .pipeline import ReplyPipeline
+            self.pipeline = ReplyPipeline(self, gen_cfg)
 
     def _check_sources(self):
         if self.source_check:
@@ -479,8 +483,11 @@ class ReplyGenerator:
             return "(无)"
 
     def build_prompt(self, case: dict[str, Any], forced_reply: bool = True, *,
-                     constraints: GenerationConstraints | None = None) -> list[dict[str, str]]:
+                     constraints: GenerationConstraints | None = None,
+                     draft_material=None) -> list[dict[str, str]]:
         """组装完整模型输入（触发预检和生成共用，保证比对的输入与真实一致）。"""
+        if self.pipeline is not None:
+            forced_reply = False
         options = {} if constraints is None else {'constraints': constraints}
         if constraints is not None:
             self._check_request_sources(constraints)
@@ -497,7 +504,9 @@ class ReplyGenerator:
             if permit is None and self._information_end >= case["input_cutoff"]["timestamp"]:
                 raise HistoryError("生成器静态学习材料晚于本题输入时间，禁止生成或复用")
             from src.data.online import OnlineCase
-            rendering = {'online_time': isinstance(case, OnlineCase)}
+            rendering = {'online_time': self.pipeline is not None or isinstance(case, OnlineCase)}
+            if draft_material is not None:
+                rendering['draft_material'] = draft_material
             if self._context_projection is not None:
                 from .source_projection import project_validated
                 projection = project_validated(case, self._history_sources)
@@ -512,7 +521,8 @@ class ReplyGenerator:
             return messages
         if 'input_cutoff' in case or 'source_span' in case:
             raise HistoryError('历史题缺少绑定的原始数据集，禁止降级为普通生成')
-        messages = self._builder.build_messages(case, self._style_block(case, **options), forced_reply)
+        rendering = {} if draft_material is None else dict(draft_material=draft_material, online_time=True)
+        messages = self._builder.build_messages(case, self._style_block(case, **options), forced_reply, **rendering)
         if constraints is not None:
             self._check_request_sources(constraints)
         return messages
@@ -525,8 +535,14 @@ class ReplyGenerator:
         有效生成结果（SOP §3.6）：replies 为字符串数组、每项非空、≤3 条；
         强制回复模式下空数组无效。
         """
+        if self.pipeline is not None:
+            return self.pipeline.generate(case, constraints=constraints, review_prompt=review_prompt)
+        return self._generate_base(case, forced_reply, constraints, review_prompt)
+
+    def _generate_base(self, case, forced_reply, constraints, review_prompt, *, draft_material=None):
         options = {} if constraints is None else {'constraints': constraints}
-        messages = self.build_prompt(case, forced_reply, **options)
+        render = {} if draft_material is None else {'draft_material': draft_material}
+        messages = self.build_prompt(case, forced_reply, **options, **render)
         if review_prompt is not None and review_prompt(copy.deepcopy(messages)) is not True:
             raise ConfigError('draft prompt review was not approved')
         self._check_request_sources(constraints)
@@ -546,7 +562,7 @@ class ReplyGenerator:
         if tool_background is not None:
             tool_background.check()
         self._check_request_sources(constraints)
-        if self._draft_editor is not None and result['replies']:
+        if self._draft_editor is not None and result['replies'] and draft_material is None:
             result = self._edit_draft(case, result, forced_reply, constraints, review_prompt)
             self._check_request_sources(constraints)
         return {**result, "latency_ms": round((time.perf_counter() - started) * 1000, 3)}

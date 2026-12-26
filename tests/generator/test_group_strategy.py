@@ -1,11 +1,8 @@
 """Synthetic unit tests for group_strategy (no model calls, no network, no private data)."""
 import json
-from types import SimpleNamespace
 
-import pytest
 
 from src.generator import group_strategy as gs
-from src.infrastructure import tracing
 
 
 SYNTH_PROMPTS = {
@@ -49,9 +46,7 @@ def make_row():
 
 
 def make_t_body():
-    second = ('<style_examples>示例</style_examples>\n<skill>技巧</skill>\n'
-              '<force_reply>按规则作答。</force_reply>')
-    return dict(system='SYS_BASE<output_schema>schema', messages=[dict(role='user', content=second)])
+    return dict(system='SYS_BASE<output_schema>schema', references='<style_examples>示例</style_examples>')
 
 
 def good_draft(text='我觉得这个方案可行'):
@@ -198,70 +193,3 @@ def test_stage_invalid_falls_back_to_base():
     assert replies == base and info['route'] == 'keep_invalid' and info['failed_stage'] == 'read'
 
 
-def _fake_runtime():
-    emitted = []
-
-    def generate(case, forced_reply=False, review_prompt=None):
-        with tracing.step('llm', {'protocol': 'anthropic', 'body': {
-                'messages': [
-                    dict(role='system', content='SYS_BASE'),
-                    dict(role='user', content='<style_examples>例</style_examples>\n'
-                                        '<skill>技</skill>\n<force_reply>回</force_reply>'),
-                ]}}) as ev:
-            ev['response'] = {'text': '{}'}
-        emitted.append(forced_reply)
-        return dict(replies=['Base线上草稿'], latency_ms=120.0, extra='keep')
-
-    runtime = SimpleNamespace(generator=SimpleNamespace(generate=generate), binding={'generator': 'g-base'})
-    return runtime, emitted
-
-
-def test_hook_disabled_and_private_unchanged(monkeypatch):
-    runtime, emitted = _fake_runtime()
-    called = []
-    monkeypatch.setattr(gs, '_engine_for', lambda cfg: called.append(1))
-
-    monkeypatch.setattr(gs, '_config_for', lambda p: {'enabled': False})
-    case = dict(make_row(), chat_type='group')
-    out = gs.generate_group_draft(runtime, case)
-    assert out['replies'] == ['Base线上草稿'] and called == []
-
-    monkeypatch.setattr(gs, '_config_for', lambda p: {'enabled': True, 'wall_budget_seconds': 90})
-    priv = dict(make_row(), chat_type='private')
-    out_priv = gs.generate_group_draft(runtime, priv)
-    assert out_priv['replies'] == ['Base线上草稿'] and called == []
-
-
-def test_hook_all_groups_and_fallback_on_engine_error(monkeypatch, tmp_path):
-    runtime, emitted = _fake_runtime()
-    log_file = tmp_path / 'metrics.jsonl'
-    cfg = make_cfg(enabled=True, wall_budget_seconds=90, log_path=str(log_file))
-    monkeypatch.setattr(gs, '_config_for', lambda p: cfg)
-
-    class FakeEngine:
-        def run(self, row, t_body, base, deadline, ds_index=0):
-            assert ds_index == 0 and base == ['Base线上草稿']
-            return ['群策略候选稿'], dict(route='pass', budget_hit=False, attempts_n=1)
-
-    monkeypatch.setattr(gs, '_engine_for', lambda c: FakeEngine())
-    for cid in ('group-A', 'group-B', 'group-C'):
-        case = dict(make_row(), case_id=cid, source_chat_id=cid, chat_type='group')
-        binding_before = dict(runtime.binding)
-        out = gs.generate_group_draft(runtime, case)
-        assert out['replies'] == ['群策略候选稿'] and out['extra'] == 'keep'
-        assert runtime.binding == binding_before
-
-    lines = log_file.read_text().splitlines()
-    assert len(lines) == 3
-    for line in lines:
-        assert '群策略候选稿' not in line and '我们今晚讨论方案' not in line
-        rec = json.loads(line)
-        assert rec['route'] == 'pass' and rec['changed'] is True
-
-    class BrokenEngine:
-        def run(self, *a, **kw):
-            raise RuntimeError('internal failure')
-
-    monkeypatch.setattr(gs, '_engine_for', lambda c: BrokenEngine())
-    out_err = gs.generate_group_draft(runtime, make_row())
-    assert out_err['replies'] == ['Base线上草稿']

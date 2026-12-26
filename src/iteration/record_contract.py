@@ -9,7 +9,7 @@ from pathlib import Path
 from src.infrastructure.config import ConfigError
 from src.infrastructure.config import valid_name
 from src.infrastructure.config import sha256_file
-from . import datasets, journal, versions
+from . import datasets, journal, protocol, versions
 from src.infrastructure.storage import read_json
 from src.infrastructure.storage import file_lock
 
@@ -73,12 +73,32 @@ def validate_case(row, spec, ids):
         raise ConfigError('An inherited score requires an explicit fixed reuse binding')
     if 'development_source' in row and 'development_reuse' not in spec:
         raise ConfigError('An inherited score requires an explicit development reuse binding')
-    if str(row.get('case_id', '')) not in ids or row.get('status') not in ('ok', 'failed'):
+    pipeline = spec.get('kind') == 'gen_ab' and spec.get('protocol', {}).get('reply_pipeline') == 1
+    allowed = ('ok', 'failed', 'silence') if pipeline else ('ok', 'failed')
+    if str(row.get('case_id', '')) not in ids or row.get('status') not in allowed:
         raise ConfigError('逐题记录必须属于冻结题单，并明确成功或失败')
     if row['status'] == 'failed':
         if not row.get('reason'):
             raise ConfigError('失败题记录必须保存原因')
         return
+    if pipeline:
+        if row.get('generation_success') is not True:
+            raise ConfigError('回复记录缺少双侧生成结果')
+        for side in ('baseline', 'candidate'):
+            result = row.get(side + '_pipeline')
+            replies = row.get(side + '_replies')
+            if (not isinstance(replies, list) or len(replies) > 3
+                    or not all(isinstance(v, str) and v.strip() for v in replies)
+                    or not isinstance(result, dict)
+                    or result.get('decision') not in (('allow',) if replies else ('silence', 'block'))):
+                raise ConfigError('最终回复与审核决定不符')
+        paired = bool(row['baseline_replies'] and row['candidate_replies'])
+        if paired != (row['status'] == 'ok'):
+            raise ConfigError('只有双侧非空回复可以配对')
+        if not paired:
+            if any(k in row for k in ('identified_baseline', 'identified_candidate', 'flip_verified')):
+                raise ConfigError('无稿题不得计票')
+            return
     keys = ('baseline_correct', 'candidate_correct') if spec['kind'] == 'judge_eval' else ('identified_baseline', 'identified_candidate')
     if any(type(row.get(key)) is not bool for key in keys):
         raise ConfigError('成功记录缺少两侧有效判定')
@@ -106,7 +126,8 @@ def _writer(target: Path):
         def append(row):
             validate_case(row, spec, ids)
             old = existing.get(str(row['case_id']))
-            if old and old.get('status') == 'ok':
+            if old and (old.get('status') == 'ok' or
+                        (spec.get('protocol', {}).get('reply_pipeline') == 1 and old.get('status') == 'silence')):
                 if old != row:
                     raise ConfigError('成功断点不得覆盖；新结果必须新建实验')
                 return
@@ -142,9 +163,12 @@ def validate_completion(target: Path, metrics: dict, *, complete=True):
         raise ConfigError('逐题记录不完整，未覆盖冻结题单，不能标记完成')
     ok = [r for r in final.values() if r['status'] == 'ok']
     bkey, ckey = ('baseline_correct', 'candidate_correct') if spec['kind'] == 'judge_eval' else ('identified_baseline', 'identified_candidate')
-    expected = {'attempted': len(ids), 'pairs': len(ok), 'failures': len(final)-len(ok),
+    failures = sum(r['status'] == 'failed' for r in final.values())
+    expected = {'attempted': len(ids), 'pairs': len(ok), 'failures': failures,
                 'identified_baseline': sum(r[bkey] for r in ok),
                 'identified_candidate': sum(r[ckey] for r in ok)}
+    if spec.get('kind') == 'gen_ab' and spec.get('protocol', {}).get('reply_pipeline') == 1:
+        expected.update(protocol.reply_metrics(final.values()))
     for key, value in expected.items():
         if metrics.get(key) != value:
             raise ConfigError(f'逐题结果与汇总不一致: {key}')

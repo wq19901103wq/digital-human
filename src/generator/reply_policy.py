@@ -1,0 +1,131 @@
+"""Freeze reply behavior once. Only data providers may differ at serving time."""
+from __future__ import annotations
+
+import os
+
+from src.data.history.sources import digest
+from src.infrastructure.config import ConfigError, ROOT, load_settings, sha256_file
+from src.infrastructure.storage import read_json
+from src.iteration import versions
+from src.review import pointwise
+from src.share.memory.memory_dense import configured
+
+from .group_phrases import GroupPhrases
+from .scopes import online_candidate_scope
+
+
+def _implementation():
+    # Keep the binding local to generation. Changes to dashboards, evidence
+    # validation or the evaluation harness do not invalidate a generator.
+    files = ('generator.py', 'pipeline.py', 'group_strategy.py', 'private_strategy.py',
+             'group_phrases.py', 'strategy_history.py', 'participation.py', 'context/persona.py',
+             'context/identity.py', 'context/timeline.py', 'context/reply_source.py',
+             'context/wiki_tools.py', 'fewshot/rank.py', 'fewshot/rendering.py',
+             'fewshot/learned_selection.py', 'fewshot/reranker.py')
+    paths = [ROOT / 'src/generator' / name for name in files]
+    paths += [ROOT / name for name in ('src/llm.py', 'src/review/pointwise.py',
+              'src/review/information.py', 'src/share/memory/memory_search.py',
+              'src/share/memory/memory_dense.py', 'src/share/memory/wiki_library.py',
+              'prompts/review/online_information_review.md')]
+    return digest({str(p.relative_to(ROOT)): sha256_file(p) for p in paths})
+
+
+def _environment(settings, config):
+    llm = settings['llm']
+    models = config['llm']
+    base = [models.get(k) for k in ('group', 'private')] if 'group' in models or 'private' in models else [models]
+    models = [*base, config.get('draft_edit', {}).get('model'),
+              config.get('retriever', {}).get('reranker'),
+              *(config['reply_pipeline'].get(k, {}).get('model') for k in ('private', 'group'))]
+    endpoints = {model.get('base_url_env', llm['base_url_env']) for model in models if model}
+    if 'DH_C280_URL' in endpoints:
+        raise ConfigError('不能用实验代理作为新流水线的基础模型')
+    return digest(dict(endpoints={k: os.environ.get(k, '').rstrip('/') for k in endpoints},
+                       defaults={k: llm.get(k) for k in ('base_url_env', 'api_key_env', 'max_retries')}))
+
+
+def from_instance(base):
+    """The sole migration boundary for unversioned strategy and review files."""
+    if 'reply_pipeline' in base['config']:
+        raise ConfigError('已有流水线的版本请直接基于冻结配置迭代')
+    root = versions.PRIVATE
+    ref = versions.load_pointers()['production_judge']
+    judge = read_json(root / 'send-review.json')[ref]
+    policy = dict(schema=1, judge=dict(ref=ref, **judge), edit_chats=['private'])
+    if (root / 'group-phrases.json').exists():
+        policy['phrases'] = read_json(root / 'group-phrases.json')
+    for kind in ('group', 'private'):
+        raw = read_json(root / f'{kind}_strategy.json', default={})
+        if not raw.get('enabled'):
+            continue
+        if (raw['base_gen_ref'] != base['id'] or raw['judge_ref'] != ref
+                or raw['judge_config_sha256'] != judge['config_sha256']
+                or raw['self_name'] != base['config']['self_name']):
+            raise ConfigError(f'{kind} 策略与基础生成器或审核版本不符')
+        memory = raw['memory']
+        data = {k: memory[k] for k in ('account', 'index_path', 'model_path')}
+        if policy.setdefault('memory', data) != data:
+            raise ConfigError('群私策略需要同一账号和记忆模型')
+        fields = ('model', 'score_timeout_seconds', 'prompts', 'threshold', 'edits',
+                  'wall_budget_seconds') if kind == 'group' else (
+                  'model', 'score_timeout_seconds', 'score_advantage_min', 'rewrite_prompt')
+        policy[kind] = {k: raw[k] for k in fields if k in raw}
+    return policy
+
+
+def freeze(config, settings=None):
+    if 'reply_pipeline' not in config:
+        return config
+    settings = settings or load_settings()
+    policy = dict(config['reply_pipeline'])
+    config = dict(config, reply_pipeline=policy)
+    ev = settings['evaluation']
+    config.setdefault('max_shots_per_case', ev['few_shots_per_case'])
+    config.setdefault('shots_char_budget', ev['few_shots_char_budget'])
+    resolve(config, settings, initializing='runtime_sha256' not in policy)
+    return config
+
+
+def resolve(config, settings, *, initializing=False):
+    """Verify once per generator construction or adoption, never per turn."""
+    from .context.wiki_tools import _WEB_POLICIES
+    policy = config['reply_pipeline']
+    runtime, environment = _implementation(), _environment(settings, config)
+    if initializing:
+        policy.update(runtime_sha256=runtime, environment_sha256=environment)
+    if (policy.get('schema') != 1 or set(policy) - {'schema', 'judge', 'edit_chats', 'memory',
+            'group', 'private', 'phrases', 'runtime_sha256', 'environment_sha256'}
+            or policy.get('runtime_sha256') != runtime
+            or policy.get('environment_sha256') != environment
+            or not {'max_shots_per_case', 'shots_char_budget'} <= config.keys()):
+        raise ConfigError('回复流水线版本、运行代码或模型设置与冻结配置不一致')
+    switches = config.get('retriever', {})
+    online_candidate_scope(switches)
+    if (config.get('context_projection') or not switches.get('enabled', True)
+            or config.get('background', {}).get('policy') in _WEB_POLICIES):
+        raise ConfigError('流水线不支持仅单端可用的上下文、召回池或实时联网工具')
+    if not set(policy['edit_chats']) <= {'group', 'private'}:
+        raise ConfigError('未知编辑范围')
+    backend = None
+    if 'group' in policy or 'private' in policy:
+        memory = policy['memory']
+        account = config.get('background', {}).get('self_account', memory['account'])
+        if not account or account != memory['account'] or not config.get('self_name'):
+            raise ConfigError('策略需要绑定本人身份及同一账号')
+        backend = configured(memory['index_path'], memory['model_path'])
+        if initializing:
+            policy['memory'] = memory = dict(memory, assets=backend.identity()['assets'])
+        if backend.identity()['assets'] != memory['assets']:
+            raise ConfigError('策略记忆模型或索引不符')
+    phrases = GroupPhrases(policy['phrases']) if 'phrases' in policy else None
+    guard = pointwise.bound(policy['judge'])
+    guard.seal.check()
+    return guard, backend, phrases
+
+
+def require_candidate(spec):
+    if spec.get('kind') == 'gen_ab' and spec['protocol'].get('reply_pipeline'):
+        config = versions.load_generator(spec['candidate_ref'])['config']
+        if 'reply_pipeline' not in config:
+            raise ConfigError('不可晋升缺少冻结流水线的候选')
+        resolve(config, load_settings())

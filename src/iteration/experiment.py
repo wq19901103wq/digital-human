@@ -143,6 +143,16 @@ def _protocol_snapshot(settings: dict[str, Any]) -> dict[str, Any]:
     }
 
 
+def generation_protocol(proto, baseline, candidate):
+    if ('reply_pipeline' in baseline) != ('reply_pipeline' in candidate):
+        raise ConfigError('不能混用旧版和新版回复流程，请先冻结同协议的对照版本')
+    if 'reply_pipeline' not in candidate:
+        return proto
+    if proto['flip_extra_rounds']:
+        raise ConfigError('回复流水线需要单次判定协议')
+    return dict(proto, reply_pipeline=1, force_reply=False)
+
+
 def _verify_composition(cases: list[dict[str, Any]], dataset: str) -> None:
     settings = load_settings()
     plan = dataset_plan(settings, dataset)
@@ -363,7 +373,7 @@ def create_gen_experiment(
         # 冒烟允许无改动：纯接线验证（SOP §2.2），diff 如实标注
         diff = ["(冒烟接线验证：无配置/内容改动)"]
 
-    frozen_protocol = _protocol_snapshot(load_settings())
+    frozen_protocol = generation_protocol(_protocol_snapshot(load_settings()), baseline['config'], cand_cfg)
     entry = None
     if against_production:
         reused = gates.reusable_comparison(KIND_GEN_AB, pointers['data'], baseline['id'],
@@ -399,6 +409,9 @@ def create_gen_experiment(
     if dataset == "development" and not against_production and not frozen_control:
         # 候选 = 普通生成器版本（创建即得版本号；晋升只切指针，无拷贝、无第二身份）
         cand_ref = versions.create_generator_version(cand_cfg, pointers["data"], source_dir=asset_dir)
+        if 'reply_pipeline' in cand_cfg:
+            cand_cfg = versions.load_generator(cand_ref)['config']
+            diff = protocol.config_diff(baseline['config'], cand_cfg)
         cand_fp = _candidate_fingerprint(cand_cfg, versions.generator_dir(cand_ref))
     else:
         cand_ref = candidate_source  # 固定轮候选 = 开发基线版本本身

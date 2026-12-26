@@ -37,6 +37,20 @@ def sign_test_two_sided(wins: int, losses: int) -> float:
     return min(1.0, 2 * p)
 
 
+def reply_metrics(records):
+    """Use the same completed generation attempts for both reply rates."""
+    generated = [r for r in records if r.get('generation_success') is True]
+    total = len(generated)
+    result = dict(reply_pipeline=1, generation_successes=total,
+                  silences=sum(r['status'] == 'silence' for r in generated))
+    for side in ('baseline', 'candidate'):
+        decisions = [r[side + '_pipeline']['decision'] for r in generated]
+        result['reply_rate_' + side] = round(decisions.count('allow') / total, 4) if total else 0.
+        result['blocked_' + side] = decisions.count('block')
+        result['silent_' + side] = decisions.count('silence')
+    return result
+
+
 def decide(metrics: dict[str, Any], dataset: str, protocol: dict[str, Any],
            higher_is_better: bool = False) -> dict[str, Any]:
     """按实验快照的协议超参（experiment.spec["protocol"]）给出决定。
@@ -55,6 +69,10 @@ def decide(metrics: dict[str, Any], dataset: str, protocol: dict[str, Any],
             f"（失败 {metrics['failures']}/{metrics['attempted']} 题）；"
             "按 SOP 整轮结果不可用，修复后从检查点重跑"
         )
+        return verdict
+
+    if protocol.get('reply_pipeline') == 1 and metrics.get('pairs', 0) == 0:
+        verdict.update(verdict='reject', reason='没有双侧均有回复的配对，不能晋升')
         return verdict
 
     if dataset == "development":

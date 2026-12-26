@@ -50,6 +50,8 @@ class RunProgress:
             "identified_baseline": sum(bool(r[b_key]) for r in valid),
             "identified_candidate": sum(bool(r[c_key]) for r in valid),
         }
+        if self.spec.get('kind') == 'gen_ab' and self.spec.get('protocol', {}).get('reply_pipeline') == 1:
+            self.value['counts'].update(protocol.reply_metrics(self.records.values()))
         self.value["updated_at"] = time.time()
         state = experiment.state_of(self.exp_dir)
         state["progress"] = self.value

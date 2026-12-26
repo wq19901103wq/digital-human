@@ -1,6 +1,5 @@
 """Synthetic unit tests for private_strategy (no model calls, no network, no private data)."""
 import json
-from types import SimpleNamespace
 
 from src.generator import private_strategy as ps
 
@@ -76,16 +75,3 @@ def test_invalid_format_keeps_base():
     assert out['route'] == 'keep_error' and out['replies'] == ['Base原稿']
 
 
-def test_hook_respects_enabled_flag_and_chat_type(monkeypatch):
-    runtime = SimpleNamespace(generator=SimpleNamespace(
-        generate=lambda case, forced_reply=False, review_prompt=None: dict(replies=['Base线上'], latency_ms=10)))
-    case_p = make_row()
-    case_g = dict(make_row(), chat_type='group')
-
-    monkeypatch.setattr(ps, '_runner_for', lambda p: ({'enabled': False}, None))
-    assert ps.generate_private_draft(runtime, case_p)['replies'] == ['Base线上']
-
-    fake_runner = SimpleNamespace(run_one=lambda row, base: dict(replies=['私聊新稿'], route='replace_score', seconds=1.2))
-    monkeypatch.setattr(ps, '_runner_for', lambda p: ({'enabled': True, 'log_path': ''}, fake_runner))
-    assert ps.generate_private_draft(runtime, case_p)['replies'] == ['私聊新稿']
-    assert ps.generate_private_draft(runtime, case_g)['replies'] == ['Base线上']

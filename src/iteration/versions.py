@@ -217,6 +217,9 @@ def create_generator_version(
         raise ConfigError('数据不再包含提示词；请通过 source_dir 指定生成器材料')
     behavior_cfg = {k: v for k, v in behavior_cfg.items() if k not in
                     {'data_version', 'persona_sha256', 'behavior_sha256'}}
+    if 'reply_pipeline' in behavior_cfg:
+        from src.generator.reply_policy import freeze
+        behavior_cfg = freeze(behavior_cfg)
     fingerprint = generator_behavior(behavior_cfg, src)
     if version_dir_name is None and root == GEN_ROOT:
         current = load_pointers() if POINTERS_PATH.exists() else {}

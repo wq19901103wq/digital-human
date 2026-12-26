@@ -69,7 +69,10 @@ class DraftRuntime:
                 self.binding['sent_replies'] = self.inputs.sent_replies_binding
             self.phrases = None
             settings_path = versions.PRIVATE / 'group-phrases.json'
-            if source_policy == SOURCE_POLICY and settings_path.is_file():
+            if self.generator.pipeline is not None:
+                self.binding['reply_pipeline'] = self.generator.pipeline.binding
+                self.generator.pipeline.bind_sources(sent_index=self.inputs._sent_reply_index)
+            elif source_policy == SOURCE_POLICY and settings_path.is_file():
                 policy = read_json(settings_path)
                 self.phrases = GroupPhrases(policy)
                 self.binding['group_phrases'] = digest(policy)
@@ -95,13 +98,12 @@ class DraftRuntime:
                                                case['input_cutoff']['timestamp'])
                 hints = self.phrases.prompt(self.generator._builder, blocked)
             with hints:
-                from .group_strategy import generate_group_draft
-                from .private_strategy import generate_private_draft
-                result = generate_private_draft(self, case, review_prompt=review_prompt) if case.get('chat_type') == 'private' else generate_group_draft(self, case, review_prompt=review_prompt)
+                result = self.generator.generate(case, forced_reply=False, review_prompt=review_prompt)
         replies = result['replies']
         if blocked is not None:
             replies = self.phrases.trim(replies, blocked)
         return {'request_id': request_id, 'binding': self.binding, 'draft_only': True, 'sent': False,
+                **({'pipeline': result['pipeline']} if 'pipeline' in result else {}),
                 'status': 'draft' if replies else 'silence', 'replies': replies,
                 'latency_ms': result['latency_ms'], 'input_sha256': case._fingerprint,
                 'input_payload_sha256': digest(request['input'])}

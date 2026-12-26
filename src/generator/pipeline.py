@@ -1,0 +1,149 @@
+"""The same operator sequence for an authenticated historical or online input."""
+from __future__ import annotations
+
+import copy
+import time
+from contextlib import nullcontext
+
+from src import tracing
+from src.data.history.sources import digest
+from src.infrastructure.config import ConfigError
+from src.llm import ChatClient
+from src.review import INFORMATION_PROMPT, review_information
+
+from .group_strategy import GroupStrategyEngine
+from .private_strategy import PrivateStrategyRunner
+from .reply_policy import resolve
+from .strategy_history import StrategyHistory
+
+
+def _visible(case):
+    # In particular, never serialize the answer, source span or evaluation labels.
+    fields = ('sender', 'text', 'is_self', 'timestamp', 'time_basis', 'reply_source')
+    return dict(chat_type=case['chat_type'], chat_name=case.get('chat_name', ''),
+                input_cutoff=dict(timestamp=case['input_cutoff']['timestamp']),
+                context=[{k: m[k] for k in fields if k in m} for m in case['context']])
+
+
+class ReplyPipeline:
+    def __init__(self, generator, config):
+        self.generator = generator
+        self.policy = copy.deepcopy(config['reply_pipeline'])
+        self.guard, self.backend, self.phrases = resolve(config, generator._settings)
+        self.binding = dict(schema=1, sha256=digest(self.policy), judge=self.guard.judge)
+        self.information_prompt = INFORMATION_PROMPT.read_text(encoding='utf-8')
+        self.background = generator._background
+        self.name = config.get('self_name')
+        self.bind_sources()
+
+    def bind_sources(self, *, database=None, aliases=None, sent_index=None):
+        self.sent = sent_index
+        if self.backend is not None:
+            self.history = StrategyHistory(self.generator._history_sources,
+                self.policy['memory']['account'], database=database, aliases=aliases,
+                sent_index=sent_index, backend=self.backend)
+
+    def generate(self, case, *, constraints, review_prompt):
+        start = time.monotonic()
+        gen = self.generator
+        if gen._background is not self.background:
+            raise ConfigError('禁止替换冻结流水线的检索逻辑')
+        kind = case['chat_type']
+        parts, evidence = {}, []
+        hints = nullcontext()
+        if self.phrases and kind == 'group':
+            blocked = self.phrases.blocked(self.sent.sends if self.sent else (),
+                                           case['source_chat_id'], case['input_cutoff']['timestamp'])
+            hints = self.phrases.prompt(gen._builder, blocked)
+        with hints:
+            base = gen._generate_base(case, False, constraints, review_prompt, draft_material=parts)
+        row = _visible(case)
+        replies = base['replies']
+        info = dict(route='base')
+
+        def finish(decision, **details):
+            gen._check_request_sources(constraints)
+            outcome = dict(**info, decision=decision, **details)
+            outcome['changed'] = replies != base['replies']
+            tracing.note('reply_pipeline', outcome)
+            return dict(replies=replies if decision == 'allow' else [], pipeline=outcome,
+                        latency_ms=round((time.monotonic() - start) * 1000, 3))
+
+        if not replies:
+            return finish('silence', stage='base')
+
+        def request(client, turns):
+            if review_prompt is not None and review_prompt(copy.deepcopy(turns)) is not True:
+                raise ConfigError('回复策略或审核提示未通过检查')
+            gen._check_request_sources(constraints)
+            return client.chat(turns, json_mode=True)
+
+        scores = {}
+
+        def score(_, draft, timeout):
+            key = tuple(draft)
+            if key not in scores:
+                gen._check_request_sources(constraints)
+                result = self.guard.review(row, draft, timeout=timeout)
+                if result is None:
+                    raise RuntimeError('冻结的单稿审核不可用')
+                scores[key] = result
+            return scores[key]['score']
+
+        if kind in self.policy:
+            cfg = dict(self.policy[kind], self_name=self.name)
+            settings = {**gen._settings, 'llm': {**gen._settings['llm'], 'max_retries': 0}}
+
+            def chat(turns, timeout):
+                model = dict(cfg['model'], timeout_seconds=timeout)
+                return request(ChatClient(settings, model), turns)
+
+            history = None
+
+            def lookup(tool, query, _):
+                nonlocal history
+                if history is None:
+                    history = self.history.for_case(case)
+                return history.lookup(tool, query)
+
+            def wiki(_, query):
+                if self.background is None:
+                    return []
+                return [item['card'] for item in self.background.search(case, query)['results']]
+
+            if kind == 'group':
+                budget = cfg.get('wall_budget_seconds', 300)
+                engine = GroupStrategyEngine(cfg, chat_fn=chat, score_fn=score,
+                                             mem_search=lookup, wiki_search=wiki)
+                replies, info = engine.run(row, parts, replies, start + budget if budget else None)
+                evidence = engine.evidence
+            else:
+                def private_history(_):
+                    material = self.history.for_case(case).private_context()
+                    evidence.append(dict(name='history', result=material))
+                    return material
+
+                engine = PrivateStrategyRunner(cfg, chat_fn=chat, score_fn=score, history_fn=private_history)
+                info = engine.run_one(row, replies)
+                replies = info.pop('replies')
+                info.pop('seconds', None)
+
+        if gen._draft_editor is not None and kind in self.policy['edit_chats'] and replies:
+            replies = gen._edit_draft(row, dict(replies=replies), False, constraints, review_prompt)['replies']
+        if self.phrases and kind == 'group':
+            replies = self.phrases.trim(replies, blocked)
+        valid = gen._validate(dict(replies=replies), False)
+        if valid is None:
+            raise RuntimeError('策略返回的气泡格式无效')
+        replies = valid['replies']
+        if not replies:
+            return finish('silence', stage='postprocess')
+
+        client = gen._llm[kind]
+        check = review_information(row, replies, client, remaining=0, web_enabled=False,
+                                   tool_results=evidence, prompt=self.information_prompt,
+                                   chat=lambda turns: request(client, turns))
+        if check['decision'] != 'accept':
+            return finish('block', stage='information')
+        value = score(row, replies, self.policy.get(kind, {}).get('score_timeout_seconds', 150))
+        return finish(scores[tuple(replies)]['decision'], stage='pointwise', score=value)

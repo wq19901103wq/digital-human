@@ -58,16 +58,11 @@ class PointwiseReview:
     def _warm_up(self):
         dummy = dict(states=[{}, {}], echo=[0.0, 0.0], vectors=[[0.0] * 392, [0.0] * 392])
         try:
-            self.worker.timeout = 600
-            try:
-                # 只验证 worker 就绪，dummy 分数的值与审核无关。
-                response, = self.worker.request(self.command, dummy)
-            finally:
-                self.worker.timeout = 30
+            response, = self.worker.request(self.command, dummy, timeout=600)
         except Exception:
             self.worker.close()
 
-    def review(self, online_input, replies, *, trace=_trace):
+    def review(self, online_input, replies, *, trace=_trace, timeout=None):
         started = time.monotonic()
         try:
             self.seal.check()
@@ -77,7 +72,7 @@ class PointwiseReview:
             # The frozen worker has two independent slots. Mirror the draft and ignore the paired head.
             echo = self.echo if adapter.echo(state) else 0.
             payload = dict(states=[state, state], echo=[echo, echo], vectors=[[0.] * 392] * 2)
-            response, = self.worker.request(self.command, payload)
+            response, = self.worker.request(self.command, payload, timeout=timeout)
             logit, duplicate = response['standalone']
             if type(logit) not in (int, float) or not math.isfinite(logit) or logit != duplicate:
                 raise ValueError('Invalid standalone score')
@@ -99,6 +94,12 @@ class PointwiseReview:
 @lru_cache(maxsize=1)
 def _load(directory, digest, threshold):
     return PointwiseReview(directory, digest, threshold)
+
+
+def bound(policy):
+    """Use the generator's calibration, independent of mutable production pointers."""
+    return _load(versions.JUDGE_ROOT / valid_name(policy['ref']),
+                 policy['config_sha256'], policy['threshold'])
 
 
 def select(*, trace=_trace):

@@ -28,6 +28,11 @@ def _proof(target, *, generator_role='production'):
     from . import gbdt_evidence, pack_transport, runtime
     dirs = [versions.generator_dir(target[generator_role + '_gen']),
             versions.judge_dir(target['production_judge'])['dir']]
+    config = read_json(dirs[0] / 'config.json')
+    if 'reply_pipeline' in config:
+        from src.generator.reply_policy import resolve
+        from src.infrastructure.config import load_settings
+        resolve(config, load_settings())
     seal = RunSeal([versions.data_version_dir(target['data']), *dirs])
     with pack_transport.archived_gbdt_paths(gbdt_evidence, runtime), \
             disk_source_reads.source_reads(disk_history, retrievers=fewshot), \

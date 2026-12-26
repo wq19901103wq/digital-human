@@ -185,6 +185,10 @@ def cohort_metrics(cases: list[dict], records: dict, *, judge=False) -> dict:
                                        'identified_baseline': 0, 'identified_candidate': 0})
         group['attempted'] += 1
         record = records.get(str(case['case_id']), {})
+        if record.get('status') == 'silence':
+            group.setdefault('silences', 0)
+            group['silences'] += 1
+            continue
         if record.get('status') != 'ok':
             group['failures'] += 1
             continue

@@ -122,6 +122,8 @@ def materials(spec: dict) -> dict:
                 'iteration/training_evidence.py')},
             'protocol': {key: spec['protocol'].get(key) for key in
                          ('flip_extra_rounds', 'force_reply', 'max_failure_rate')}}
+    if 'reply_pipeline' in spec['protocol']:
+        result['protocol']['reply_pipeline'] = spec['protocol']['reply_pipeline']
     for key in ('development_reuse', 'fixed_reuse'):
         if key in spec:
             result[key] = spec[key]
@@ -192,7 +194,9 @@ def confirmed_metrics(directory: Path, rows: list[dict], spec: dict) -> dict:
     ids = [str(row['case_id']) for row in rows]
     if not ids or len(set(ids)) != len(ids) or set(records) != set(ids):
         raise ConfigError('正式开发逐题记录不完整或样本不一致')
-    failures = sum(records[cid].get('status') != 'ok' for cid in ids)
+    pipeline = spec.get('kind') == 'gen_ab' and spec.get('protocol', {}).get('reply_pipeline') == 1
+    finished = ('ok', 'silence') if pipeline else ('ok',)
+    failures = sum(records[cid].get('status') not in finished for cid in ids)
     failure_rate = failures / len(ids)
     if failure_rate >= float(spec['protocol'].get('max_failure_rate', 0.01)):
         raise ConfigError('正式开发失败率达到冻结上限，不能晋级或进入固定轮')
@@ -236,10 +240,14 @@ def confirmed_metrics(directory: Path, rows: list[dict], spec: dict) -> dict:
             wins += 1
         else:
             losses += 1
-    return dict(pairs=len(ids) - failures, attempted=len(ids), failures=failures, failure_rate=failure_rate,
+    result = dict(pairs=sum(records[cid].get('status') == 'ok' for cid in ids),
+                attempted=len(ids), failures=failures, failure_rate=failure_rate,
                 identified_baseline=identified_b, identified_candidate=identified_c,
                 wins_confirmed=wins, losses_confirmed=losses, contested=contested,
                 net_win_confirmed=wins - losses)
+    if pipeline:
+        result.update(protocol.reply_metrics(records.values()))
+    return result
 
 
 def evidence(directory: Path) -> tuple[dict, dict]:
@@ -303,7 +311,7 @@ def fixed_entry(kind: str, data_ref: str, baseline_ref: str, candidate_ref: str,
         if kind == 'gen_ab' and spec.get('judge_ref') != judge_ref:
             continue
         if any(spec['protocol'].get(k) != proto.get(k) for k in
-               ('flip_extra_rounds', 'force_reply', 'max_failure_rate')):
+               ('flip_extra_rounds', 'force_reply', 'max_failure_rate', 'reply_pipeline')):
             continue
         try:
             _, metrics = evidence(directory)

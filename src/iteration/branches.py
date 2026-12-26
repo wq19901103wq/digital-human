@@ -229,6 +229,9 @@ def submit(name: str, kind: str, change: str, *, overrides: dict | None = None,
                 "development_ref": development_ref,
                 "packs": packs, "protocol": experiment._protocol_snapshot(load_settings()),
                 "created": time.strftime("%Y-%m-%d %H:%M:%S")}
+    if kind == 'gen':
+        proposal['protocol'] = experiment.generation_protocol(proposal['protocol'],
+            before['config'], after['config'])
     if reuse_development is not None:
         from . import development_reuse
         if (kind != 'gen' or smoke or revalidate or from_branch or development_ref != origin
@@ -389,6 +392,9 @@ def _ensure_trial(record: dict, dataset: str) -> Path:
     baseline_ref = record['basis'][f'production_{kind}'] if dataset in ('entry', 'fixed_test') else record['baseline_ref']
     baseline = _version(kind, baseline_ref)
     candidate = _version(kind, record["candidate_ref"])
+    if kind == 'gen' and experiment.generation_protocol(
+            record['protocol'], baseline['config'], candidate['config']) != record['protocol']:
+        raise ConfigError('重放后的生成器与冻结回复协议不符，请重新提交')
     data_dir = versions.data_version_dir(record["basis"]["data"])
     diff = protocol.config_diff(baseline["config"], candidate["config"])
     if kind == "gen":

@@ -24,7 +24,10 @@ def main():
     offline_judge.register(sub)
     freeze = sub.add_parser('freeze-gen', help='从指定版本冻结配置变更；不启动实验或修改指针')
     freeze.add_argument('--base', required=True)
-    freeze.add_argument('--overrides', required=True, help='生成器行为配置 JSON 对象')
+    changes = freeze.add_mutually_exclusive_group(required=True)
+    changes.add_argument('--overrides', help='生成器行为配置 JSON 对象')
+    changes.add_argument('--from-instance-pipeline', action='store_true',
+                         help='一次性导入当前策略、审核和提示配置到新 Gen，不改生产指针')
     submit = sub.add_parser("submit", help="新分支或已有分支的新提案；只冻结，不启动任务")
     submit.add_argument("--name", required=True)
     submit.add_argument("--kind", choices=["gen", "judge"], required=True)
@@ -158,7 +161,7 @@ def main():
     if args.command == 'offline-judge':
         return args.func(args)
     if args.command == 'freeze-gen':
-        overrides = json.loads(args.overrides)
+        overrides = json.loads(args.overrides or '{}')
         if not isinstance(overrides, dict):
             parser.error('--overrides 必须是 JSON 对象')
         if set(overrides) & {'data_version', 'persona_sha256', 'behavior_sha256', 'assets',
@@ -168,6 +171,9 @@ def main():
         config = {key: value for key, value in base['config'].items()
                   if key not in {'data_version', 'persona_sha256', 'behavior_sha256', 'assets',
                                  'baseline_id', 'adopted_from_run', 'adopted_via'}}
+        if args.from_instance_pipeline:
+            from src.generator.reply_policy import from_instance
+            overrides = {'reply_pipeline': from_instance(base)}
         ref = versions.create_generator_version(experiment._merge(config, overrides),
             base['config']['data_version'], source_dir=base['dir'])
         print(json.dumps(dict(base=args.base, generator=ref), ensure_ascii=False))

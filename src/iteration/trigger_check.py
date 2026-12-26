@@ -62,8 +62,10 @@ def verify(baseline_gen, candidate_gen, diff, cases, *, observation=None):
     for index in order:
         control.check()
         case = cases[index]
-        baseline = json.dumps(baseline_gen.build_prompt(case), sort_keys=True, ensure_ascii=False)
-        candidate = json.dumps(candidate_gen.build_prompt(case), sort_keys=True, ensure_ascii=False)
+        pair = (baseline_gen, candidate_gen)
+        options = {'forced_reply': False} if any(getattr(g, 'pipeline', None) for g in pair) else {}
+        baseline, candidate = [json.dumps(g.build_prompt(case, **options), sort_keys=True,
+                                          ensure_ascii=False) for g in pair]
         result['checked'] += 1
         if baseline != candidate:
             result.update(triggered=True, trigger_kind='prompt', case_id=str(case['case_id']),
@@ -72,6 +74,15 @@ def verify(baseline_gen, candidate_gen, diff, cases, *, observation=None):
             print(f"Trigger preflight: changed input found after {result['checked']}/{len(cases)} cases",
                   flush=True)
             return result
+        if options:
+            kind = case['chat_type']
+            policies = [getattr(g.pipeline, 'policy', {}) for g in pair]
+            applicable = [{k: v for k, v in p.items() if k in (kind, 'judge', 'edit_chats')
+                           or (k == 'phrases' and kind == 'group')} for p in policies]
+            if applicable[0] != applicable[1]:
+                result.update(triggered=True, trigger_kind='reply_policy', case_id=str(case['case_id']),
+                              model_tool_call_observed=False)
+                return result
         if _wiki_trigger(baseline_gen, candidate_gen, case, result):
             print(f"Trigger preflight: changed Wiki result after {result['checked']}/{len(cases)} cases "
                   '(offline query; model usage remains to be measured)', flush=True)
