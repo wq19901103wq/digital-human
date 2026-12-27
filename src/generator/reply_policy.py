@@ -18,6 +18,10 @@ from .scopes import online_candidate_scope
 # Only this exact extension adds forced historical drafts to the frozen live path.
 _PRE_DRAFT_RUNTIME = '7d1c23a190e409539baae511da3c6be47a6cd2a194b5323b765617135745af33'
 _DRAFT_RUNTIME = 'f2cd957578e22a23503587c2e2e4f71d73f7998a774f0fe7c7670e4a82db78f9'
+_RECOVERY_RUNTIME = '3ebf703e1fe48bba4a1c9a708b0255c9a879300d0441c7eae565e7b32d91b995'
+_PRE_ACCESS_RUNTIME = 'ecb23e7088ed50c490c2bbd31a349746184ca2b51b8f4f067b789532364c72a5'
+_DISTILLED_RUNTIME = '369547c0635d7dbfbbef1213b3ba14f56ae28da7a45e64c5094334c7565a62e9'
+_TURN_RUNTIME = '67fec561f2d0848155239c7e8aa0f7b829b88d2dacc3f28a681b411049537b84'
 _ADAPTIVE_RUNTIME = 'f80e90ec55f97449dac36df78ed36d1400fcc1808481f9c4786c50fd576b5931'
 _LOGIC_RUNTIME = '66e9c37531b5de178f9cc4d2fa50b2fe1caf576de550ecf87908023ae0dd9c55'
 _AGENT_RUNTIME = '88c8df11d234a0beacecfbdff8cc300449b528add89928ec4cff4ef296b91a29'
@@ -103,11 +107,25 @@ def resolve(config, settings, *, initializing=False):
     from .context.wiki_tools import _WEB_POLICIES, SENDER_HISTORY_POLICY
     policy = config['reply_pipeline']
     runtime, environment = _implementation(), _environment(settings, config)
-    logic = policy.get('material_agent') in ('focused-v2', 'adaptive-v1')
+    logic = policy.get('material_agent') in ('focused-v2', 'adaptive-v1', 'adaptive-v2', 'adaptive-v3', 'adaptive-v4')
     switches = config.get('retriever', {})
     if logic != ('context_logic' in switches) or (logic and (
             set(switches) - {'enabled', 'context_logic', 'example_instruction'} or policy['edit_chats'])):
         raise ConfigError('单话题资料获取与逻辑 JEV 需要独立的示例排序配置')
+    if runtime == _RECOVERY_RUNTIME and policy.get('runtime_sha256') == _PRE_ACCESS_RUNTIME:
+        runtime = _PRE_ACCESS_RUNTIME
+    if runtime == _RECOVERY_RUNTIME and policy.get('material_agent') != 'adaptive-v4' and policy.get('runtime_sha256') in (
+            _PRE_DRAFT_RUNTIME, _DRAFT_RUNTIME, _RETRIEVAL_RUNTIME, _QUERY_RUNTIME, _AGENT_RUNTIME,
+            _LOGIC_RUNTIME, _ADAPTIVE_RUNTIME, _TURN_RUNTIME, _DISTILLED_RUNTIME):
+        runtime = _DISTILLED_RUNTIME
+    if runtime == _DISTILLED_RUNTIME and policy.get('material_agent') != 'adaptive-v3' and policy.get('runtime_sha256') in (
+            _PRE_DRAFT_RUNTIME, _DRAFT_RUNTIME, _RETRIEVAL_RUNTIME, _QUERY_RUNTIME, _AGENT_RUNTIME,
+            _LOGIC_RUNTIME, _ADAPTIVE_RUNTIME, _TURN_RUNTIME):
+        runtime = _TURN_RUNTIME
+    if runtime == _TURN_RUNTIME and policy.get('material_agent') != 'adaptive-v2' and policy.get('runtime_sha256') in (
+            _PRE_DRAFT_RUNTIME, _DRAFT_RUNTIME, _RETRIEVAL_RUNTIME, _QUERY_RUNTIME, _AGENT_RUNTIME,
+            _LOGIC_RUNTIME, _ADAPTIVE_RUNTIME):
+        runtime = _ADAPTIVE_RUNTIME
     if runtime == _ADAPTIVE_RUNTIME and policy.get('material_agent') != 'adaptive-v1' and policy.get('runtime_sha256') in (
             _PRE_DRAFT_RUNTIME, _DRAFT_RUNTIME, _RETRIEVAL_RUNTIME, _QUERY_RUNTIME, _AGENT_RUNTIME, _LOGIC_RUNTIME):
         runtime = _LOGIC_RUNTIME
@@ -115,7 +133,7 @@ def resolve(config, settings, *, initializing=False):
             _PRE_DRAFT_RUNTIME, _DRAFT_RUNTIME, _RETRIEVAL_RUNTIME, _QUERY_RUNTIME, _AGENT_RUNTIME):
         runtime = _AGENT_RUNTIME
     if 'material_agent' in policy:
-        if (policy['material_agent'] not in ('focused-v1', 'focused-v2', 'adaptive-v1') or policy.get('retrieval_provider') != kimi_web.PROVIDER
+        if (policy['material_agent'] not in ('focused-v1', 'focused-v2', 'adaptive-v1', 'adaptive-v2', 'adaptive-v3', 'adaptive-v4') or policy.get('retrieval_provider') != kimi_web.PROVIDER
                 or not all('prompts' in policy.get(kind, {}) for kind in ('group', 'private'))):
             raise ConfigError('资料获取策略需要群私共用的检索配置')
         if not initializing and policy.get('runtime_sha256') != runtime:

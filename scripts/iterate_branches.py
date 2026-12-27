@@ -26,6 +26,12 @@ def main():
     freeze.add_argument('--base', required=True)
     changes = freeze.add_mutually_exclusive_group(required=True)
     changes.add_argument('--overrides', help='生成器行为配置 JSON 对象')
+    changes.add_argument('--with-reviewed-fallback', action='store_true',
+                         help='为分步交接版增加异常监控，辅助步骤失败后已有草稿仍须送审')
+    changes.add_argument('--with-distilled-materials', action='store_true',
+                         help='分离搜索结束、证据筛选和接话提示，低分改稿检查有用信息是否保留')
+    changes.add_argument('--with-aligned-materials', action='store_true',
+                         help='从单话题版冻结本地预查、资料交接、示例适配和改稿依据保留')
     changes.add_argument('--with-adaptive-materials', action='store_true',
                          help='沿用逻辑 JEV 示例排序，按单话题逐轮补证，首稿达标即停')
     changes.add_argument('--with-logic-examples', type=argparse.FileType('r', encoding='utf-8'),
@@ -182,7 +188,8 @@ def main():
         if args.from_instance_pipeline:
             from src.generator.reply_policy import from_instance
             overrides = {'reply_pipeline': from_instance(base)}
-        if args.with_material_agent or args.with_logic_examples or args.with_adaptive_materials:
+        if (args.with_material_agent or args.with_logic_examples or args.with_adaptive_materials
+                or args.with_aligned_materials or args.with_distilled_materials or args.with_reviewed_fallback):
             from src.generator.reply_policy import resolve
             from src.infrastructure.config import load_settings
             resolve(config, load_settings())
@@ -193,6 +200,18 @@ def main():
                 for kind in ('private', 'group'):
                     prompts = dict(policy[kind]['prompts'], writer=REVISE)
                     policy[kind] = dict(policy[kind], prompts=prompts)
+            if args.with_reviewed_fallback:
+                if config['reply_pipeline'].get('material_agent') != 'adaptive-v3':
+                    parser.error('需要已冻结的分步交接版')
+                policy['material_agent'] = 'adaptive-v4'
+            if args.with_distilled_materials:
+                if config['reply_pipeline'].get('material_agent') != 'adaptive-v2':
+                    parser.error('需要已冻结的本地预查和示例适配版')
+                policy['material_agent'] = 'adaptive-v3'
+            if args.with_aligned_materials:
+                if config['reply_pipeline'].get('material_agent') != 'adaptive-v1':
+                    parser.error('需要已冻结的单话题多轮资料版')
+                policy['material_agent'] = 'adaptive-v2'
             if args.with_logic_examples:
                 policy['material_agent'] = 'focused-v2'
                 config['retriever'] = dict(enabled=True, context_logic=json.load(args.with_logic_examples),

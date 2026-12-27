@@ -452,12 +452,15 @@ def test_live_review_is_bound_only_for_online_drafts(env, monkeypatch, kind):
 
 
 @pytest.mark.parametrize('kind', ['group', 'private'])
-def test_adaptive_materials_reach_first_draft_in_both_entry_points(env, monkeypatch, kind):
+@pytest.mark.parametrize('mode', ['adaptive-v1', 'adaptive-v2', 'adaptive-v3', 'adaptive-v4'])
+def test_adaptive_materials_reach_first_draft_in_both_entry_points(env, monkeypatch, kind, mode):
+    aligned = mode != 'adaptive-v1'
+    distilled = mode in ('adaptive-v3', 'adaptive-v4')
     from src.generator import material_agent
     from src.generator.fewshot import context_logic
     source, config = setup_version(env, monkeypatch, kind, multi=True, web=True)
     policy = config['reply_pipeline']
-    policy['material_agent'] = 'adaptive-v1'
+    policy['material_agent'] = mode
     policy['group'] = policy['private']
     policy.pop('runtime_sha256')
     config['retriever'] = dict(enabled=True, context_logic={})
@@ -485,21 +488,34 @@ def test_adaptive_materials_reach_first_draft_in_both_entry_points(env, monkeypa
 
         def chat(self, messages, **kwargs):
             prompt = messages[0]['content']
-            if prompt == material_agent.TARGET:
+            if prompt.startswith(material_agent.CURRENT_TURN if aligned else material_agent.TARGET):
                 events.append('focus')
                 return json.dumps(dict(target=1, related=[], topic='讨论问题', why='最新消息'))
-            if prompt == material_agent.INVESTIGATE:
+            if distilled and prompt == material_agent.PICK_SUPPORT:
+                events.append('filter')
+                return json.dumps(dict(primary='W1', extra='', why='找到公告'))
+            if distilled and prompt == material_agent.BRIEF:
+                events.append('brief')
+                assert '项目公告' not in messages[1]['content']
+                return json.dumps(dict(brief='可说明具体开放日期', why='公告有说明'))
+            if (prompt.startswith(material_agent.SEARCH_TURN) if distilled else prompt ==
+                    (material_agent.INVESTIGATE_TURN if aligned else material_agent.INVESTIGATE)):
                 steps = json.loads(messages[1]['content'])['steps']
                 events.append('assess')
+                if aligned:
+                    assert [s['tool'] for s in steps[:2]] == ['history', 'self']
+                    steps = steps[2:]
                 if not steps:
                     return json.dumps(dict(action='web', query='项目进度', why='查公告'))
-                return json.dumps(dict(action='enough', keep=['W1'], why='已知时间'))
+                return json.dumps(dict(action='enough', keep=['W1'], why='已知时间', brief='可说明具体开放日期'))
             if prompt == pipeline.INFORMATION_PROMPT.read_text(encoding='utf-8'):
                 events.append('review')
                 assert '周一开放' in str(json.loads(messages[1]['content'])['tool_results'])
                 return json.dumps(dict(checks=[dict(reply='可以啊', decision='accept', analysis='checked',
                                   reason='', evidence=[dict(source='context:0', quote='问题')])]))
             assert '周一开放' in str(messages) and 'previous' not in str(messages)
+            if aligned:
+                assert '可说明具体开放日期' in str(messages) and '本轮只接' in messages[-1]['content']
             events.append('draft')
             return json.dumps(dict(replies=['可以啊']))
 
@@ -507,6 +523,9 @@ def test_adaptive_materials_reach_first_draft_in_both_entry_points(env, monkeypa
         events.append('score')
         return [dict(standalone=[2., 2.])]
 
+    if aligned:
+        monkeypatch.setattr(Memory, 'score', lambda self, q, texts, complete:
+                            ([0.] * len(texts), dict(eligible_messages=len(texts))))
     monkeypatch.setattr(context_logic, 'ContextLogic', Logic)
     monkeypatch.setattr(pipeline.kimi_web, 'search', lambda *_: [dict(
         title='项目公告', url='https://example.org/a', snippet='周一开放')])
@@ -518,7 +537,10 @@ def test_adaptive_materials_reach_first_draft_in_both_entry_points(env, monkeypa
                              prompt_root=env.gdir, pool_path=source.directory / 'fewshot_pool.jsonl')
     live = draft.DraftRuntime('draft-test', generator_ref='g-0001')
     try:
-        expected = ['focus', 'assess', 'assess', 'recall', 'rank', 'draft', 'score']
+        expected = ['focus', 'assess', 'assess']
+        if distilled:
+            expected.extend(['filter', 'brief'])
+        expected.extend(['recall', 'rank', 'draft', 'score'])
         first = offline.generate(case, forced_reply=True)
         assert events == expected
         events.clear()
@@ -526,6 +548,116 @@ def test_adaptive_materials_reach_first_draft_in_both_entry_points(env, monkeypa
         assert events == expected + ['review']
         assert first['replies'] == second['replies'] == ['可以啊']
         assert first['pipeline']['selected_n'] == second['pipeline']['selected_n'] == 0
+        if aligned:
+            assert first['pipeline']['failed_stage'] == second['pipeline']['failed_stage'] == 'lookup'
+            assert second['pipeline']['retrieval']['sources']['wiki']['errors'] == 1
     finally:
         offline._retriever.close()
+        live.close()
+
+
+@pytest.mark.parametrize('kind', ['private', 'group'])
+@pytest.mark.parametrize('failure', ['web', 'revision', 'denied', 'score', 'filter', 'reject', 'final_score'])
+def test_reviewable_drafts_must_pass_both_reviews(env, monkeypatch, kind, failure):
+    from src.generator import material_agent
+    from src.generator.fewshot import context_logic
+    from src.llm import LLMError
+    source, config = setup_version(env, monkeypatch, kind, multi=True, web=True)
+    policy = config['reply_pipeline']
+    policy.update(material_agent='adaptive-v4', group=policy['private'])
+    policy.pop('runtime_sha256')
+    config['retriever'] = dict(enabled=True, context_logic={})
+    config = reply_policy.freeze(config)
+    write_json(env.gdir / 'config.json', config)
+    case = source.roles['development'][0]
+    raw = dict(kind='messages', **{k: case[k] for k in ('chat_name', 'chat_type', 'context', 'source_chat_id')})
+    events = []
+
+    class Logic:
+        def __init__(self, *args):
+            pass
+
+        def recall(self, rows, query):
+            return []
+
+        def rank(self, *args):
+            return [], []
+
+    class Transport:
+        def __init__(self, settings, model):
+            self.model_name = model['model']
+
+        def chat(self, messages, **kwargs):
+            prompt = messages[0]['content']
+            if prompt.startswith(material_agent.CURRENT_TURN):
+                return json.dumps(dict(target=1, related=[], topic='项目', why='新话题'))
+            if prompt.startswith(material_agent.SEARCH_TURN):
+                if len(json.loads(messages[1]['content'])['steps']) == 2:
+                    return json.dumps(dict(action='web', query='公开项目', why='看看进展'))
+                return json.dumps(dict(action='enough', why='结束'))
+            if prompt == material_agent.PICK_SUPPORT:
+                return json.dumps(dict(primary='W7' if failure == 'filter' else '', why='筛选'))
+            if prompt == material_agent.BRIEF:
+                return json.dumps(dict(brief='回应进展', why='已取得消息'))
+            if prompt == pipeline.INFORMATION_PROMPT.read_text(encoding='utf-8'):
+                events.append('review')
+                response = json.loads(messages[1]['content'])
+                assert response['replies'] == ['初稿']
+                return json.dumps(dict(checks=[dict(reply='初稿', analysis='ok',
+                    decision='revise' if failure == 'reject' else 'accept',
+                    reason='信息不符' if failure == 'reject' else '',
+                    evidence=[dict(source='context:0', quote='问题')])]))
+            if 'previous' in messages[1]['content']:
+                events.append('revision')
+                raise LLMError('调用失败 HTTP 403' if failure == 'denied' else '调用失败 HTTP 503')
+            events.append('draft')
+            return json.dumps(dict(replies=['初稿']))
+
+    def search(*_):
+        if failure in ('web', 'reject'):
+            raise pipeline.kimi_web.ServiceError(429)
+        return [dict(title='公告', url='https://example.org/news', snippet='项目周一开放')]
+
+    def worker(self, command, payload, *, timeout):
+        events.append('score')
+        if failure == 'final_score' or failure == 'score' and events.count('score') == 1:
+            raise TimeoutError()
+        z = -10. if failure in ('revision', 'denied') else 2.
+        return [dict(standalone=[z, z])]
+
+    monkeypatch.setattr(Memory, 'score', lambda self, q, texts, complete: ([0.] * len(texts), {}))
+    monkeypatch.setattr(context_logic, 'ContextLogic', Logic)
+    monkeypatch.setattr(pipeline.kimi_web, 'search', search)
+    monkeypatch.setattr(pointwise.JsonWorker, 'request', worker)
+    monkeypatch.setattr(pipeline, 'ChatClient', Transport)
+    monkeypatch.setattr(draft, 'build_clients', Transport)
+    live = draft.DraftRuntime('draft-test', generator_ref='g-0001')
+    try:
+        request = dict(request_id='recover', input=raw)
+        if failure == 'final_score':
+            with pytest.raises(RuntimeError, match='单稿审核不可用'):
+                live.draft(request)
+            assert events == ['draft', 'score', 'review', 'score']
+            return
+        result = live.draft(request)
+        p = result['pipeline']
+        issues = p['retrieval']['issues']
+        assert events.count('review') == 1 and p['failed_stage']
+        if failure in ('web', 'reject'):
+            assert dict(origin='external', stage='web_search', cause='http', http=429) in issues
+        if failure == 'filter':
+            assert p['failed_stage'] == 'filter' and p['retrieval']['completion'] == 'invalid'
+        if failure in ('revision', 'denied'):
+            if failure == 'denied':
+                assert dict(origin='external', stage='revision', cause='access_denied', http=403) in issues
+            assert p['failed_stage'] == 'revision' and events == ['draft', 'score', 'revision', 'review']
+            assert p['stage'] == 'pointwise' and p['decision'] == 'block'
+        elif failure == 'reject':
+            assert p['stage'] == 'information' and p['decision'] == 'block'
+        else:
+            if failure == 'score':
+                assert events == ['draft', 'score', 'review', 'score'] and p['route'] == 'keep_score'
+            assert p['stage'] == 'pointwise' and p['decision'] == 'allow'
+        assert result['replies'] == (['初稿'] if p['decision'] == 'allow' else [])
+    finally:
         live.close()

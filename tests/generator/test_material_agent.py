@@ -272,3 +272,208 @@ def test_follow_evidence_until_done_or_incomplete(stop):
     else:
         assert engine.retrieval['completion'] == status
         assert not pool and calls == (['wiki'] if stop == 'duplicate' else [])
+
+
+@pytest.mark.parametrize('kind', ['private', 'group'])
+def test_turn_local_handoff_and_revision_retains_evidence(kind):
+    from src.generator.group_strategy import chat_rows
+    calls = []
+    past = memory([('方案周一开放', .91), ('别的项目', .97), ('方案我参加过', .83)], calls)
+    past.messages[-1].is_self = True
+    decisions = []
+
+    def chat(turns, timeout):
+        data = json.loads(turns[1]['content'])
+        if turns[0]['content'] == agent.CURRENT_TURN:
+            assert data['latest'] == 3
+            return json.dumps(focus(wiki='测试项目'))
+        if turns[0]['content'] == agent.INVESTIGATE_TURN:
+            assert [s['tool'] for s in data['steps']] == ['history', 'self', 'wiki']
+            assert '别的项目' not in str(data)
+            assert '周一开放' in str(data) and '我参加过' in str(data)
+            return json.dumps(dict(action='enough', keep=['H1.1'], why='已有相关原话', brief='可补充开放时间'))
+        assert data['brief'] == '可补充开放时间'
+        assert set(data['chat']) == {'C1', 'C3'}
+        assert data['records']['R1']['text'] == '方案周一开放'
+        decisions.append(data)
+        if len(decisions) == 1:
+            return json.dumps(dict(keep=False, replies=['周一开放啊'], source='R1', evidence='周一开放', phrase='周一开放'))
+        if len(decisions) == 2:
+            return json.dumps(dict(keep=False, replies=['方案挺好'], source='C1', evidence='方案', phrase='方案'))
+        return json.dumps(dict(keep=True, why='第一改合适'))
+
+    scores = iter([.001, .014])
+    engine = agent.TurnMaterialAgent(make_cfg(single_passage=True), chat_fn=chat, score_fn=lambda *_: next(scores),
+             mem_search=lambda: past, wiki_search=lambda *_: [dict(facts=[])])
+    row = dict(make_row(), chat_type=kind)
+    lines = chat_rows(row)
+    plan, pool = engine.prepare(row, dict(make_t_body(), focus=engine.focus(row, lines, None)), lines, None, 0)
+    assert [q for q, _, _ in calls] == ['我们今晚讨论方案\n你有什么想法'] * 2
+    text, info = engine.revise(row, plan, pool, ['先看看'], None)
+    assert text == ['周一开放啊'] and info['selected_n'] == 1
+    assert decisions[-1]['previous'] == [['先看看'], ['周一开放啊']]
+
+
+def test_turn_examples_filter_keeps_logic_order_and_can_abstain():
+    rows = [dict(reply=[v]) for v in ('无关示例', '第二', '第三')]
+    ranked = [{}, {}, {}]
+    outputs = iter([[3, 2], []])
+    def chat(turns, timeout):
+        assert turns[0]['content'] == agent.EXAMPLE_FIT
+        assert 'secret' not in turns[1]['content']
+        return json.dumps(dict(keep=next(outputs), why='能接当前话题'))
+    engine = agent.TurnMaterialAgent(make_cfg(), chat_fn=chat)
+    context = [dict(make_row()['context'][-1], hidden='secret')]
+    assert engine.choose_examples(context, ranked, rows, 1, None) == [rows[1]]
+    assert [v['eligible'] for v in ranked] == [False, True, True]
+    assert engine.choose_examples(context, ranked, rows, 3, None) == []
+
+
+@pytest.mark.parametrize('choose', ['none', 'retry', 'reject'])
+def test_distillation_isolated_from_search_and_rejected_material(choose):
+    from src.generator.group_strategy import chat_rows
+    past = memory([('方案周一开放', .9), ('方案周日取消', .8)], [])
+    seen = []
+
+    def chat(turns, timeout):
+        prompt = turns[0]['content']
+        data = json.loads(turns[1]['content'])
+        seen.append(prompt)
+        if prompt == agent.SEARCH_TURN:
+            return json.dumps(dict(action='enough', why='已查过', keep=['bad/identifier']))
+        if prompt == agent.PICK_SUPPORT:
+            name = '' if choose == 'none' else 'H1.1'
+            if choose == 'reject' or choose == 'retry' and seen.count(prompt) == 1:
+                name = 'H1.1#H1.2'
+            return json.dumps(dict(primary=name, extra='', why='筛选结果'))
+        assert prompt == agent.BRIEF and '周日取消' not in str(data)
+        assert bool(data['evidence']) == (choose == 'retry')
+        return json.dumps(dict(brief='回应进展', why='只依据入选原话'))
+
+    engine = agent.DistilledMaterialAgent(make_cfg(), chat_fn=chat, mem_search=lambda: past,
+                                          wiki_search=lambda *_: [])
+    row = make_row()
+    _, pool = engine.prepare(row, dict(make_t_body(), focus=focus()), chat_rows(row), None, 0)
+    assert seen.count(agent.SEARCH_TURN) == 1
+    assert list(pool) == (['H1.1'] if choose == 'retry' else [])
+    if choose == 'reject':
+        assert engine.retrieval['interrupted_at'] == 'filter'
+        assert not engine.brief and engine.retrieval['completion'] == 'invalid'
+    else:
+        assert engine.retrieval['completion'] == 'enough' and engine.brief == '回应进展'
+
+
+def test_low_score_edit_cannot_erase_a_useful_detail_from_the_first_draft():
+    def chat(turns, timeout):
+        if turns[0]['content'] == agent.PRESERVE:
+            data = json.loads(turns[1]['content'])
+            assert data['previous'] == [['周一就能申请了']]
+            return json.dumps(dict(lost=True, why='删去了开放时间'))
+        return json.dumps(dict(keep=False, replies=['方案挺好'], source='C1', evidence='方案', phrase='方案'))
+
+    engine = agent.DistilledMaterialAgent(make_cfg(), chat_fn=chat, score_fn=lambda *_: .001,
+                                         search_fn=lambda *_: [])
+    engine.brief = '开放时间'
+    plan = dict(prompt=dict(make_t_body(), focus=focus()), binding=dict(D=dict(
+                target=dict(line=3, topic='方案'), keep=['W1'])))
+    pool = dict(W1=dict(source='web', data=dict(excerpt='周一开放申请')))
+    answer, info = engine.revise(make_row(), plan, pool, ['周一就能申请了'], None)
+    assert answer == ['周一就能申请了'] and info['selected_n'] == 0 and info['attempts_n'] == 4
+
+
+def test_reviewable_missing_reason_does_not_restart_search_or_discard_a_valid_selection():
+    from src.generator.group_strategy import chat_rows
+    outputs = iter([dict(action='enough'), dict(primary='H1.1'), {}, {}])
+    engine = agent.ReviewableMaterialAgent(make_cfg(), chat_fn=lambda *_: json.dumps(next(outputs)),
+                mem_search=lambda: memory([('方案周五提交', .81)], []), wiki_search=lambda *_: [])
+    row = make_row()
+    _, pool = engine.prepare(row, dict(make_t_body(), focus=focus()), chat_rows(row), None, 0)
+    assert list(pool) == ['H1.1'] and not engine.brief
+    assert engine.retrieval['interrupted_at'] == 'brief'
+    assert [x['cause'] for x in engine.retrieval['issues']] == ['missing_reason'] * 2 + ['invalid_action'] * 2
+
+
+@pytest.mark.parametrize('error,cause,origin', [(TimeoutError(), 'timeout', 'external'),
+    (ConnectionError(), 'connection', 'external'), (ValueError(), 'invalid_response', 'unknown'),
+    (agent.ServiceError(503), 'http', 'external'), (agent.ServiceError(404), 'http', 'unknown')])
+def test_failed_web_reads_record_cause_without_leaking_query(error, cause, origin):
+    def broken(*args):
+        raise error
+
+    engine = agent.ReviewableMaterialAgent(make_cfg(), chat_fn=None, browse_fn=broken)
+    result, _ = engine._browse('https://example.org/topic?key=secret', None)
+    assert result != 'returned'
+    item, = engine.retrieval['issues']
+    assert item['stage'] == 'browse_url' and item['cause'] == cause and item['origin'] == origin
+    assert 'secret' not in str(item)
+
+
+def test_reviewable_skip_echo_and_quoted_examples_keep_order():
+    examples = [dict(reply=[t], context=['同意']) for t in ('同意', '好[引用 别人：其他项目]', '可以啊')]
+    ranked = [{}, {}, {}]
+    engine = agent.ReviewableMaterialAgent(make_cfg(), chat_fn=lambda *_: json.dumps(
+        dict(keep=[3, 2, 1], why='准备接话')))
+    assert engine.choose_examples(make_row()['context'], ranked, examples, 3, None) == [examples[2]]
+    assert [r.get('excluded') for r in ranked] == ['repeat', 'quoted_context', None]
+    past = memory([('计划很远', .43), ('计划周五执行', .8)], [])
+    found, _ = agent.focused_memory(past, 'history', '新计划', ['计划'], strict=True)
+    assert [r['text'] for r in found] == ['计划周五执行']
+
+
+def test_missing_explanation_cannot_cancel_a_valid_query():
+    from src.generator.group_strategy import chat_rows
+    calls = []
+    replies = iter([dict(action='web', query='公开活动 申请'),
+                    dict(action='enough', why='已找到活动通知'),
+                    dict(primary='W1', extra='', why='仅留通知'),
+                    dict(brief='说明具体申请时间', why='公告有日期')])
+
+    def search(query, timeout):
+        calls.append(query)
+        return [dict(title='活动通知', url='https://example.org/event', snippet='周一开始申请')]
+
+    engine = agent.ReviewableMaterialAgent(make_cfg(), chat_fn=lambda *_: json.dumps(next(replies)),
+        mem_search=lambda: memory([], []), wiki_search=lambda *_: [], search_fn=search)
+    row = make_row()
+    _, pool = engine.prepare(row, dict(make_t_body(), focus=focus()), chat_rows(row), None, 0)
+    assert calls == ['公开活动 申请'] and pool['W1']['data']['excerpt'] == '周一开始申请'
+    assert engine.retrieval['issues'] == [dict(stage='investigate', cause='missing_reason', origin='unknown')]
+
+
+@pytest.mark.parametrize('http', [401, 403])
+@pytest.mark.parametrize('stage', ['web_search', 'browse_url', 'investigate'])
+def test_denial_ends_auxiliary_access_without_retry_or_use_of_partial_results(http, stage):
+    from src.generator.group_strategy import chat_rows
+    called = []
+
+    def search(*_):
+        called.append('web_search')
+        if stage == 'web_search':
+            raise agent.ServiceError(http)
+        return [dict(title='公告', url='https://example.org/news', snippet='未核实的摘要')]
+
+    def browse(*_):
+        called.append('browse_url')
+        raise agent.ServiceError(http)
+
+    def model(*_):
+        if stage == 'investigate':
+            called.append(stage)
+            raise agent.LLMError(f'调用失败 HTTP {http}', retryable=True)
+        assert stage not in called
+        return json.dumps(dict(action='browse' if called else 'web', query='W1' if called else '通知', why='查询'))
+
+    engine = agent.ReviewableMaterialAgent(make_cfg(), chat_fn=model, mem_search=lambda: memory([], []),
+                                          wiki_search=lambda *_: [], search_fn=search, browse_fn=browse)
+    row = make_row()
+    args = (row, dict(make_t_body(), focus=focus()), chat_rows(row), None, 0)
+    if stage == 'investigate':
+        with pytest.raises(agent.MaterialAccessDenied):
+            engine.prepare(*args)
+    else:
+        plan, pool = engine.prepare(*args)
+        assert not pool and not plan['binding']['D']['keep']
+        assert engine.retrieval['completion'] == 'denied'
+        assert engine.retrieval['sources']['web' if stage == 'web_search' else 'browse']['errors'] == 1
+    assert called.count(stage) == 1
+    assert engine.retrieval['issues'] == [dict(origin='external', cause='access_denied', stage=stage, http=http)]

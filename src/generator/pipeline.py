@@ -41,7 +41,10 @@ class ReplyPipeline:
         self.background = generator._background
         self.name = config.get('self_name')
         self.logic = None
-        self.adaptive = self.policy.get('material_agent') == 'adaptive-v1'
+        self.recover = self.policy.get('material_agent') == 'adaptive-v4'
+        self.distilled = self.recover or self.policy.get('material_agent') == 'adaptive-v3'
+        self.aligned = self.distilled or self.policy.get('material_agent') == 'adaptive-v2'
+        self.adaptive = self.aligned or self.policy.get('material_agent') == 'adaptive-v1'
         if self.adaptive or self.policy.get('material_agent') == 'focused-v2':
             from .fewshot.context_logic import ContextLogic
             self.logic = ContextLogic(generator._retriever.pool, config['retriever']['context_logic'], self.backend)
@@ -71,7 +74,7 @@ class ReplyPipeline:
 
     def prepare_materials(self, case, constraints, review_prompt, parts, history, start):
         from .group_strategy import chat_rows
-        from .material_agent import AdaptiveMaterialAgent, MaterialAgent
+        from .material_agent import AdaptiveMaterialAgent, DistilledMaterialAgent, MaterialAgent, TurnMaterialAgent
         gen = self.generator
         cfg = dict(self.policy[case['chat_type']], self_name=self.name, single_passage=True)
         settings = {**gen._settings, 'llm': {**gen._settings['llm'], 'max_retries': 0}}
@@ -91,7 +94,14 @@ class ReplyPipeline:
         row = _visible(case)
         budget = cfg.get('wall_budget_seconds', 300)
         deadline = start + budget if budget else None
-        engine = AdaptiveMaterialAgent if self.adaptive else MaterialAgent
+        engine = TurnMaterialAgent if self.aligned else AdaptiveMaterialAgent if self.adaptive else MaterialAgent
+        if self.recover:
+            from .material_agent import ReviewableMaterialAgent
+            from .reply_policy import _PRE_ACCESS_RUNTIME
+            cfg['legacy_access'] = self.policy['runtime_sha256'] == _PRE_ACCESS_RUNTIME
+            engine = ReviewableMaterialAgent
+        elif self.distilled:
+            engine = DistilledMaterialAgent
         agent = engine(cfg, chat_fn=chat, mem_search=history,
                        wiki_search=wiki if self.background is not None else None,
                        search_fn=kimi_web.search, browse_fn=kimi_web.browse)
@@ -102,6 +112,9 @@ class ReplyPipeline:
                                   records=[dict(source=m['source'], data=m['data']) for m in pool.values()])
         if self.adaptive:
             parts['materials']['completion'] = agent.retrieval['completion']
+        if self.aligned:
+            parts['materials']['brief'] = agent.brief
+            parts['example_filter'] = lambda *args: agent.choose_examples(*args, deadline=deadline)
         return agent, plan, pool, deadline
 
     def generate(self, case, *, forced_reply, constraints, review_prompt):
@@ -139,8 +152,12 @@ class ReplyPipeline:
         if self.logic is not None:
             agent.delivered(pool)
             info['retrieval'] = agent.retrieval
-            if agent.retrieval.get('completion') in ('budget', 'invalid'):
-                info['failed_stage'] = 'investigate'
+            if agent.retrieval.get('source_error'):
+                info['failed_stage'] = 'lookup'
+            if agent.retrieval.get('examples_error'):
+                info['failed_stage'] = 'examples'
+            if agent.retrieval.get('interrupted_at') or agent.retrieval.get('completion') in ('budget', 'invalid'):
+                info['failed_stage'] = agent.retrieval.get('interrupted_at', 'investigate')
         if not replies:
             return finish('silence', stage='base')
 
@@ -166,6 +183,8 @@ class ReplyPipeline:
             agent.score_fn = score
             replies, selection = agent.revise(row, plan, pool, replies, deadline)
             info.update(selection)
+            if agent.retrieval.get('interrupted_at'):
+                info['failed_stage'] = agent.retrieval['interrupted_at']
             evidence = agent.evidence
         elif kind in self.policy:
             cfg = dict(self.policy[kind], self_name=self.name)

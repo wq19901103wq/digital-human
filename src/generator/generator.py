@@ -393,7 +393,7 @@ class ReplyGenerator:
     def baseline_id(self) -> str:
         return self._cfg["baseline_id"]
 
-    def _style_block(self, case: dict[str, Any], *, focus=None,
+    def _style_block(self, case: dict[str, Any], *, focus=None, example_filter=None,
                      constraints: GenerationConstraints | None = None) -> str:
         if self._retriever is None:
             tracing.note("retrieval", {"enabled": False, "rendered": "(无)"})
@@ -428,10 +428,18 @@ class ReplyGenerator:
                 from .fewshot.context_logic import context_text
                 target = focus['target']
                 lines = sorted(set(focus['related']) | {target})
-                query_text = context_text([messages[n-1] for n in lines])
+                focused = [messages[n-1] for n in lines]
+                query_text = context_text(focused)
+                if example_filter:
+                    from .material_agent import turn_text
+                    query_text = turn_text(query_text)
                 retrieval['limit'] = 20
                 candidates = retriever.retrieve(query=query_text, context_logic=logic, **retrieval)
-                rows, ranked = logic.rank(messages[:target], candidates, self._max_shots)
+                if example_filter:
+                    rows, ranked = logic.rank(focused, candidates, len(candidates))
+                    rows = example_filter(focused, ranked, rows, self._max_shots)
+                else:
+                    rows, ranked = logic.rank(messages[:target], candidates, self._max_shots)
                 selection_trace = dict(method='context_logic', target=target, ranked=ranked)
             elif self._learned is not None:
                 from .learned_selection import recall
@@ -528,6 +536,7 @@ class ReplyGenerator:
                     draft_material = dict(tools=tools)
                     self.pipeline.prepare_materials(case, constraints, None, draft_material, history, time.monotonic())
                 options['focus'] = draft_material['focus']
+                options['example_filter'] = draft_material.get('example_filter')
             messages = self._builder.build_messages(prompt_case(case), self._style_block(case, **options),
                                                     forced_reply, **rendering)
             if self._background is not None:
@@ -546,6 +555,16 @@ class ReplyGenerator:
                     '核对时间和主体，有用再自然带入。语气示例只供参考措辞。保留原参与规则。\n'
                     + ('资料里的缺口不当成已证实，别把闲聊改成科普。\n' if getattr(self.pipeline, 'adaptive', False) else '')
                     + json.dumps(draft_material['materials'], ensure_ascii=False))))
+                if getattr(self.pipeline, 'aligned', False):
+                    from .material_agent import DRAFT_FOCUS, NATURAL_TURN
+                    if getattr(self.pipeline, 'recover', False):
+                        from .material_agent import TURN_CHECK
+                        messages[-2]['content'] = TURN_CHECK + '\n' + messages[-2]['content']
+                    if getattr(self.pipeline, "distilled", False):
+                        messages[-2]["content"] = NATURAL_TURN + "\n" + messages[-2]["content"]
+                    messages[-2]['content'] = DRAFT_FOCUS + '\n' + messages[-2]['content']
+                    messages[-1]['content'] += ('\n本轮只接以下对象的这句话，允许不回复时也可收住。数据：'
+                                               + json.dumps(draft_material['materials']['target'], ensure_ascii=False))
             self._check_request_sources(constraints)
             return messages
         if 'input_cutoff' in case or 'source_span' in case:
