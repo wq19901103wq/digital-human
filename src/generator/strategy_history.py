@@ -7,6 +7,7 @@ import sqlite3
 from pathlib import Path
 from types import SimpleNamespace
 
+from src import tracing
 from src.data.online import OnlineCase
 from src.infrastructure import cache
 from src.share.memory.memory_search import SearchMemory
@@ -143,6 +144,9 @@ class _StrategyHistoryCase:
         if not re.search(r'\w', q):
             return []
         result = self._mem().search(q, top_k=5)['history']
+        tracing.note('history_routes', dict(query=q, hits=[
+            {key: window.get(key) for key in ('score', 'dense_score', 'keyword_score', 'routes')}
+            for window in result if any(m['timestamp'] < self.cutoff for m in window['messages'])]))
         return [[dict(speaker=m['sender'], role=m['role'], time=m['timestamp'], text=m['text'])
                  for m in window['messages'] if m['timestamp'] < self.cutoff]
                 for window in result if any(m['timestamp'] < self.cutoff for m in window['messages'])]

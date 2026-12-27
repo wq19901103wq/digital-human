@@ -18,6 +18,7 @@ from .scopes import online_candidate_scope
 # Only this exact extension adds forced historical drafts to the frozen live path.
 _PRE_DRAFT_RUNTIME = '7d1c23a190e409539baae511da3c6be47a6cd2a194b5323b765617135745af33'
 _DRAFT_RUNTIME = 'f2cd957578e22a23503587c2e2e4f71d73f7998a774f0fe7c7670e4a82db78f9'
+_TRACE_RUNTIME = '5ef90ab2dde39172b2b8bbca94f7323c1c2727df09ab150e083292a96ae9de56'
 _RETRIEVAL_RUNTIME = '212ff5ce4c7e731828401eee404c525529231432f74d5cf81bbecc8459a31280'
 
 
@@ -98,6 +99,9 @@ def resolve(config, settings, *, initializing=False):
     from .context.wiki_tools import _WEB_POLICIES, SENDER_HISTORY_POLICY
     policy = config['reply_pipeline']
     runtime, environment = _implementation(), _environment(settings, config)
+    if runtime == _TRACE_RUNTIME:
+        # Only trace additional lookup metadata. No change to inputs, outputs or selection.
+        runtime = _RETRIEVAL_RUNTIME
     if initializing:
         policy.update(runtime_sha256=runtime, environment_sha256=environment)
     if 'retrieval_provider' in policy:

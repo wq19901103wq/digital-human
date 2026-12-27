@@ -92,7 +92,9 @@ def test_valid_stage_and_privacy():
     assert not gs.GroupStrategyRunner.approved_terms('张三 住址', ['住址'], {'张三'})
 
 
-def test_lookup_errors_are_not_empty_hits_and_do_not_leak_requests():
+def test_lookup_errors_are_not_empty_hits_and_do_not_leak_requests(monkeypatch):
+    events = []
+    monkeypatch.setattr(gs.tracing, 'note', lambda kind, data: events.append((kind, data)))
     def fail(value, timeout):
         raise OSError('synthetic secret')
 
@@ -107,6 +109,8 @@ def test_lookup_errors_are_not_empty_hits_and_do_not_leak_requests():
     engine.search_fn = lambda q, timeout: []
     engine.lookup(dict(tool='web', query='empty'), 2, make_row(), None)
     assert engine.retrieval['sources']['web'] == dict(calls=2, errors=1, hits=0, skipped=0, to_writer=0)
+    assert [row['status'] for kind, row in events if kind == 'material_lookup'] == [
+        'transport_error', 'unavailable', 'empty']
 
 
 def test_frozen_legacy_plan_exposes_missing_backend_without_network():

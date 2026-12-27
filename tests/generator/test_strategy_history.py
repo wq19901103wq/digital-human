@@ -100,7 +100,10 @@ def _database(path):
 
 
 @pytest.mark.parametrize('basis', ['recorded', 'first_observed'])
-def test_offline_and_online_have_identical_scoped_history(tmp_path, basis):
+def test_offline_and_online_have_identical_scoped_history(tmp_path, basis, monkeypatch):
+    from src import tracing
+    events = []
+    monkeypatch.setattr(tracing, 'note', lambda kind, data: events.append((kind, data)))
     chat = 'group:acct:room'
     case = _case(chat)
     sent = SentReplyIndex([{'source_chat_id': 'raw-room', 'timestamp': 1_699_992_000,
@@ -122,6 +125,9 @@ def test_offline_and_online_have_identical_scoped_history(tmp_path, basis):
     assert offline.cutoff == online.cutoff == 1_700_000_700
     assert offline.lookup('self', '蓝色项目') == online.lookup('self', '蓝色项目')
     assert offline.lookup('history', '蓝色项目') == online.lookup('history', '蓝色项目')
+    rows = [row for kind, row in events if kind == 'history_routes']
+    assert rows[0] == rows[1] and rows[0]['hits'][0]['routes']
+    assert 'messages' not in rows[0]['hits'][0]
     assert offline.private_context() == online.private_context()
     rendered = str(online.lookup('history', '蓝色项目'))
     assert '未来内容' not in rendered

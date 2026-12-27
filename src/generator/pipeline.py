@@ -123,7 +123,10 @@ class ReplyPipeline:
                 return history().lookup(tool, query)
 
             def wiki(_, query):
-                return [item['card'] for item in self.background.search(case, query)['results']]
+                matches = self.background.search(case, query)
+                tracing.note('wiki_matches', dict(query=query, matched=matches.get('matched_facts'),
+                             omitted=matches.get('omitted'), returned=len(matches['results'])))
+                return [item['card'] for item in matches['results']]
 
             if 'prompts' in cfg:
                 budget = cfg.get('wall_budget_seconds', 300)

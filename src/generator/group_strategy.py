@@ -308,8 +308,10 @@ class GroupStrategyEngine:
         raw_items = []
         counts = self.retrieval['sources'][tool]
         counts['calls'] += 1
+        status = None
         if tool == 'web':
             proof = self.web_search(q, i, row, deadline)
+            status = proof['status']
             data = proof['hits']
             raw_items = proof['raw_items']
             counts['skipped'] += int(proof['status'] == 'privacy_skip')
@@ -317,16 +319,20 @@ class GroupStrategyEngine:
         elif (tool == 'history' and not re.search(r'\w', q)) or (
                 tool == 'wiki' and not valid_arguments(dict(query=q, top_k=3))):
             counts['skipped'] += 1
+            status = 'invalid_query'
             data = []
         elif tool == 'wiki':
             if self.wiki_search is None:
                 counts['errors'] += 1
+                status = 'unavailable'
                 data = []
             else:
                 data = self.wiki_search(row, q)
         else:
             data = self.mem_search(tool, q, row)
         counts['hits'] += len(data)
+        tracing.note('material_lookup', dict(index=i, tool=tool, query=q, hits=len(data),
+                     status=status or ('hit' if data else 'empty')))
         results = {f'{i}.{j}': v for j, v in enumerate(data, 1)}
         return dict(tool=tool, query=q, results=results), raw_items
 
@@ -476,6 +482,7 @@ class GroupStrategyEngine:
             chunks = {}
             if w['read'] or gap.get(tag, {}).get('read'):
                 status, body = self._browse(d['url'], deadline)
+                tracing.note('material_browse', dict(title=docs[i]['title'], status=status, chars=len(body)))
                 page_status[tag] = status
                 if status == 'returned':
                     chunks['B'] = body
