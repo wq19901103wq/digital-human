@@ -40,6 +40,11 @@ class ReplyPipeline:
         self.information_prompt = INFORMATION_PROMPT.read_text(encoding='utf-8')
         self.background = generator._background
         self.name = config.get('self_name')
+        self.logic = None
+        self.adaptive = self.policy.get('material_agent') == 'adaptive-v1'
+        if self.adaptive or self.policy.get('material_agent') == 'focused-v2':
+            from .fewshot.context_logic import ContextLogic
+            self.logic = ContextLogic(generator._retriever.pool, config['retriever']['context_logic'], self.backend)
         self.bind_sources()
 
     def bind_sources(self, *, database=None, aliases=None, sent_index=None):
@@ -55,11 +60,49 @@ class ReplyPipeline:
             return self.history.for_case(case)
 
         tools = {}
+        if self.policy.get('material_agent'):
+            tools['sender_history'] = dict(records=[], sources=[], reason='focused_retrieval')
+            return tools, history
         if self.policy.get('private_history') and case['chat_type'] == 'private':
             tools['history_lookup'] = history
         if self.policy.get('sender_history'):
             tools['sender_history'] = history().sender_history()
         return tools, history
+
+    def prepare_materials(self, case, constraints, review_prompt, parts, history, start):
+        from .group_strategy import chat_rows
+        from .material_agent import AdaptiveMaterialAgent, MaterialAgent
+        gen = self.generator
+        cfg = dict(self.policy[case['chat_type']], self_name=self.name, single_passage=True)
+        settings = {**gen._settings, 'llm': {**gen._settings['llm'], 'max_retries': 0}}
+
+        def chat(turns, timeout):
+            if review_prompt is not None and review_prompt(copy.deepcopy(turns)) is not True:
+                raise ConfigError('资料获取提示未通过检查')
+            gen._check_request_sources(constraints)
+            return ChatClient(settings, dict(cfg['model'], timeout_seconds=timeout)).chat(turns, json_mode=True)
+
+        def wiki(_, query):
+            matches = self.background.search(case, query)
+            tracing.note('wiki_matches', dict(query=query, matched=matches.get('matched_facts'),
+                         omitted=matches.get('omitted'), returned=len(matches['results'])))
+            return [item['card'] for item in matches['results']]
+
+        row = _visible(case)
+        budget = cfg.get('wall_budget_seconds', 300)
+        deadline = start + budget if budget else None
+        engine = AdaptiveMaterialAgent if self.adaptive else MaterialAgent
+        agent = engine(cfg, chat_fn=chat, mem_search=history,
+                       wiki_search=wiki if self.background is not None else None,
+                       search_fn=kimi_web.search, browse_fn=kimi_web.browse)
+        lines = chat_rows(row)
+        parts['focus'] = agent.focus(row, lines, deadline)
+        plan, pool = agent.prepare(row, parts, lines, deadline, 0)
+        parts['materials'] = dict(target=plan['binding']['D']['target'],
+                                  records=[dict(source=m['source'], data=m['data']) for m in pool.values()])
+        if self.adaptive:
+            parts['materials']['completion'] = agent.retrieval['completion']
+        return agent, plan, pool, deadline
 
     def generate(self, case, *, forced_reply, constraints, review_prompt):
         if forced_reply and isinstance(case, OnlineCase):
@@ -71,6 +114,9 @@ class ReplyPipeline:
         kind = case['chat_type']
         tools, history = self.base_tools(case)
         parts, evidence = dict(tools=tools), []
+        if self.logic is not None:
+            agent, plan, pool, deadline = self.prepare_materials(
+                case, constraints, review_prompt, parts, history, start)
         hints = nullcontext()
         if self.phrases and kind == 'group':
             blocked = self.phrases.blocked(self.sent.sends if self.sent else (),
@@ -90,6 +136,11 @@ class ReplyPipeline:
             return dict(replies=replies if decision in ('allow', 'draft') else [], pipeline=outcome,
                         latency_ms=round((time.monotonic() - start) * 1000, 3))
 
+        if self.logic is not None:
+            agent.delivered(pool)
+            info['retrieval'] = agent.retrieval
+            if agent.retrieval.get('completion') in ('budget', 'invalid'):
+                info['failed_stage'] = 'investigate'
         if not replies:
             return finish('silence', stage='base')
 
@@ -111,7 +162,12 @@ class ReplyPipeline:
                 scores[key] = result
             return scores[key]['score']
 
-        if kind in self.policy:
+        if self.logic is not None:
+            agent.score_fn = score
+            replies, selection = agent.revise(row, plan, pool, replies, deadline)
+            info.update(selection)
+            evidence = agent.evidence
+        elif kind in self.policy:
             cfg = dict(self.policy[kind], self_name=self.name)
             settings = {**gen._settings, 'llm': {**gen._settings['llm'], 'max_retries': 0}}
 
@@ -131,10 +187,15 @@ class ReplyPipeline:
             if 'prompts' in cfg:
                 budget = cfg.get('wall_budget_seconds', 300)
                 cfg['legacy_browse'] = self.policy['runtime_sha256'] == _RETRIEVAL_RUNTIME
-                engine = GroupStrategyEngine(cfg, chat_fn=chat, score_fn=score,
-                                             search_fn=kimi_web.search if self.web else None,
-                                             browse_fn=kimi_web.browse if self.web else None,
-                                             mem_search=lookup, wiki_search=wiki if self.background is not None else None)
+                engine_type = GroupStrategyEngine
+                if self.policy.get('material_agent'):
+                    from .material_agent import MaterialAgent
+                    engine_type = MaterialAgent
+                    lookup = history
+                engine = engine_type(cfg, chat_fn=chat, score_fn=score,
+                                     search_fn=kimi_web.search if self.web else None,
+                                     browse_fn=kimi_web.browse if self.web else None,
+                                     mem_search=lookup, wiki_search=wiki if self.background is not None else None)
                 replies, info = engine.run(row, parts, replies, start + budget if budget else None)
                 evidence = engine.evidence
             else:

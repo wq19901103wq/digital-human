@@ -449,3 +449,83 @@ def test_live_review_is_bound_only_for_online_drafts(env, monkeypatch, kind):
             assert result['replies'] == (['draft'] if decision == 'allow' else [])
     finally:
         live.close()
+
+
+@pytest.mark.parametrize('kind', ['group', 'private'])
+def test_adaptive_materials_reach_first_draft_in_both_entry_points(env, monkeypatch, kind):
+    from src.generator import material_agent
+    from src.generator.fewshot import context_logic
+    source, config = setup_version(env, monkeypatch, kind, multi=True, web=True)
+    policy = config['reply_pipeline']
+    policy['material_agent'] = 'adaptive-v1'
+    policy['group'] = policy['private']
+    policy.pop('runtime_sha256')
+    config['retriever'] = dict(enabled=True, context_logic={})
+    config = reply_policy.freeze(config)
+    write_json(env.gdir / 'config.json', config)
+    case = source.roles['development'][0]
+    raw = dict(kind='messages', **{key: case[key] for key in ('chat_name', 'chat_type', 'context', 'source_chat_id')})
+    events = []
+
+    class Logic:
+        def __init__(self, *args):
+            pass
+
+        def recall(self, rows, query):
+            events.append('recall')
+            return []
+
+        def rank(self, *args):
+            events.append('rank')
+            return [], []
+
+    class Transport:
+        def __init__(self, settings, model):
+            self.model_name = model['model']
+
+        def chat(self, messages, **kwargs):
+            prompt = messages[0]['content']
+            if prompt == material_agent.TARGET:
+                events.append('focus')
+                return json.dumps(dict(target=1, related=[], topic='讨论问题', why='最新消息'))
+            if prompt == material_agent.INVESTIGATE:
+                steps = json.loads(messages[1]['content'])['steps']
+                events.append('assess')
+                if not steps:
+                    return json.dumps(dict(action='web', query='项目进度', why='查公告'))
+                return json.dumps(dict(action='enough', keep=['W1'], why='已知时间'))
+            if prompt == pipeline.INFORMATION_PROMPT.read_text(encoding='utf-8'):
+                events.append('review')
+                assert '周一开放' in str(json.loads(messages[1]['content'])['tool_results'])
+                return json.dumps(dict(checks=[dict(reply='可以啊', decision='accept', analysis='checked',
+                                  reason='', evidence=[dict(source='context:0', quote='问题')])]))
+            assert '周一开放' in str(messages) and 'previous' not in str(messages)
+            events.append('draft')
+            return json.dumps(dict(replies=['可以啊']))
+
+    def worker(self, command, payload, *, timeout):
+        events.append('score')
+        return [dict(standalone=[2., 2.])]
+
+    monkeypatch.setattr(context_logic, 'ContextLogic', Logic)
+    monkeypatch.setattr(pipeline.kimi_web, 'search', lambda *_: [dict(
+        title='项目公告', url='https://example.org/a', snippet='周一开放')])
+    monkeypatch.setattr(pointwise.JsonWorker, 'request', worker)
+    monkeypatch.setattr(pipeline, 'ChatClient', Transport)
+    monkeypatch.setattr(draft, 'build_clients', Transport)
+    settings = load_settings()
+    offline = ReplyGenerator(settings, config, Transport(settings, config['llm']),
+                             prompt_root=env.gdir, pool_path=source.directory / 'fewshot_pool.jsonl')
+    live = draft.DraftRuntime('draft-test', generator_ref='g-0001')
+    try:
+        expected = ['focus', 'assess', 'assess', 'recall', 'rank', 'draft', 'score']
+        first = offline.generate(case, forced_reply=True)
+        assert events == expected
+        events.clear()
+        second = live.draft(dict(request_id='compare', input=raw))
+        assert events == expected + ['review']
+        assert first['replies'] == second['replies'] == ['可以啊']
+        assert first['pipeline']['selected_n'] == second['pipeline']['selected_n'] == 0
+    finally:
+        offline._retriever.close()
+        live.close()

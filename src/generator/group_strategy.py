@@ -535,7 +535,7 @@ class GroupStrategyEngine:
 
     def document(self, row, u, pool, base):
         t = u['prompt']
-        keys = list(dict.fromkeys(j for tag in 'DK' for j in u['binding'][tag]['keep']))
+        keys = list(dict.fromkeys(j for item in u['binding'].values() for j in item['keep']))
         records = {'R' + str(n): pool[j]['data'] for n, j in enumerate(keys, 1) if j in pool}
         types = {'R' + str(n): pool[j]['source'] for n, j in enumerate(keys, 1) if j in pool}
         self.record_types = types
@@ -611,34 +611,38 @@ class GroupStrategyEngine:
             return best['proposal']['replies'], 'best', best['n'], len(attempts)
         return base, 'keep', None, len(attempts)
 
+    def prepare(self, row, t_body, chat_list, deadline, ds_index):
+        data_base = dict(self_name=self.self_name, chat=chat_list)
+        review = self.call('read', self.prompts['read'], dict(data_base), deadline, chat=chat_list)
+        web_raw_items = []
+        pool_all = self.gather(row, chat_list, deadline, web_raw_items=web_raw_items)
+        pool = {i: m for i, m in pool_all.items() if m['source'] != 'web'}
+        plan = dict(data_base, understanding=review, background=pool)
+        if self.linked:
+            plan['suggested_records'] = [key for key in self.shortlist if key in pool]
+        topics = self.call('topics', self.prompts['plan_prompt'], plan,
+                           deadline, chat=chat_list, pool_keys=set(pool))['topics']
+        u = self.plan_inputs(topics, t_body, chat_list, pool, ds_index=ds_index)
+        ctx = dict(**data_base, targets={a: b['target'] for a, b in u['binding'].items()},
+                   time_limit=wall(row['input_cutoff']['timestamp']))
+        try:
+            extra = self._enrich(ctx, web_raw_items, deadline)
+        except StageInvalid:
+            self.retrieval['filter_error'] = True
+            extra = {}
+        for tag, record in extra.items():
+            key = 'web' + tag
+            pool[key] = record
+            u['binding'][tag]['keep'].append(key)
+        return u, pool
+
     def run(self, row, t_body, base, deadline, *, ds_index=0):
         self.evidence, self.shortlist, self.retrieval = [], [], self._new_stats()
         chat_list = chat_rows(row)
-        data_base = dict(self_name=self.self_name, chat=chat_list)
         info = dict(route='keep', budget_hit=False, attempts_n=0, best_score=None, selected_n=None)
         attempts_box = []
         try:
-            review = self.call('read', self.prompts['read'], dict(data_base), deadline, chat=chat_list)
-            web_raw_items = []
-            pool_all = self.gather(row, chat_list, deadline, web_raw_items=web_raw_items)
-            pool = {i: m for i, m in pool_all.items() if m['source'] != 'web'}
-            plan = dict(data_base, understanding=review, background=pool)
-            if self.linked:
-                plan['suggested_records'] = [key for key in self.shortlist if key in pool]
-            topics = self.call('topics', self.prompts['plan_prompt'], plan,
-                               deadline, chat=chat_list, pool_keys=set(pool))['topics']
-            u = self.plan_inputs(topics, t_body, chat_list, pool, ds_index=ds_index)
-            ctx = dict(**data_base, targets={a: b['target'] for a, b in u['binding'].items()},
-                       time_limit=wall(row['input_cutoff']['timestamp']))
-            try:
-                extra = self._enrich(ctx, web_raw_items, deadline)
-            except StageInvalid:
-                self.retrieval['filter_error'] = True
-                extra = {}
-            for tag, record in extra.items():
-                key = 'web' + tag
-                pool[key] = record
-                u['binding'][tag]['keep'].append(key)
+            u, pool = self.prepare(row, t_body, chat_list, deadline, ds_index)
             answer, route, n_sel, n_att = self.write_draft(row, u, pool, base, deadline, attempts_box)
             info.update(route=route, selected_n=n_sel, attempts_n=len(attempts_box))
         except BudgetExceeded as exc:

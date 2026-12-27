@@ -85,6 +85,7 @@ class RecallSession:
         response_query: str | None = None,
         diagnostic_ids: tuple[str, ...] = (),
         sender_scope: tuple[str, str] | None = None,
+        context_logic=None,
     ) -> list[dict[str, Any]]:
         """Return source-qualified examples ranked by lexical overlap.
 
@@ -146,7 +147,9 @@ class RecallSession:
                 'excluded': key in resolved_exclude_ids,
                 'candidate': key in candidate_ids,
             } for key in diagnostic_ids})
-        if self._dense is not None:
+        if context_logic is not None:
+            selected = context_logic.recall(candidates, q)
+        elif self._dense is not None:
             selected = self._dense.select(candidates, q, diagnostic_ids=diagnostic_ids)
         else:
             indexed_features = self._engine.term_features(pool, q.query_terms)

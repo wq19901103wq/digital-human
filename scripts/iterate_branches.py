@@ -26,6 +26,12 @@ def main():
     freeze.add_argument('--base', required=True)
     changes = freeze.add_mutually_exclusive_group(required=True)
     changes.add_argument('--overrides', help='生成器行为配置 JSON 对象')
+    changes.add_argument('--with-adaptive-materials', action='store_true',
+                         help='沿用逻辑 JEV 示例排序，按单话题逐轮补证，首稿达标即停')
+    changes.add_argument('--with-logic-examples', type=argparse.FileType('r', encoding='utf-8'),
+                         help='从联网生成器冻结单话题资料获取、上文向量与逻辑 JEV 示例排序')
+    changes.add_argument('--with-material-agent', action='store_true',
+                         help='从已有联网版本冻结群私共用的资料获取策略，不改指针')
     changes.add_argument('--with-kimi-search', metavar='PROMPTS', type=argparse.FileType('r', encoding='utf-8'),
                          help='从 JSON 文件或标准输入 - 读取群私资料提示，冻结 Kimi 检索版，不改指针')
     changes.add_argument('--from-instance-pipeline', action='store_true',
@@ -176,6 +182,23 @@ def main():
         if args.from_instance_pipeline:
             from src.generator.reply_policy import from_instance
             overrides = {'reply_pipeline': from_instance(base)}
+        if args.with_material_agent or args.with_logic_examples or args.with_adaptive_materials:
+            from src.generator.reply_policy import resolve
+            from src.infrastructure.config import load_settings
+            resolve(config, load_settings())
+            policy = dict(config['reply_pipeline'], material_agent='focused-v1')
+            if args.with_adaptive_materials:
+                from src.generator.material_agent import REVISE
+                policy['material_agent'] = 'adaptive-v1'
+                for kind in ('private', 'group'):
+                    prompts = dict(policy[kind]['prompts'], writer=REVISE)
+                    policy[kind] = dict(policy[kind], prompts=prompts)
+            if args.with_logic_examples:
+                policy['material_agent'] = 'focused-v2'
+                config['retriever'] = dict(enabled=True, context_logic=json.load(args.with_logic_examples),
+                                           example_instruction='group_reply_wording_v1')
+            policy.pop('runtime_sha256')
+            config['reply_pipeline'] = policy
         if args.with_kimi_search:
             from src.generator.context.kimi_web import PROVIDER
             from src.generator.reply_policy import resolve

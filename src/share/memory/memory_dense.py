@@ -55,6 +55,7 @@ class DenseMemory:
         self.vectors = None
         self.text_to_row = {}
         self.metadata = {}
+        self._supplement = {}
         self._lock = RLock()
         self.check()
 
@@ -102,7 +103,7 @@ class DenseMemory:
                          'encoder_probe_min_cosine': float(np.min(similarity))}
         self.encoder, self.vectors = encoder, vectors
 
-    def score(self, query, eligible_texts):
+    def score(self, query, eligible_texts, *, complete=False):
         self.check()
         self._load()
         indices = np.array([self.text_to_row.get(text.strip(), -1) for text in eligible_texts])
@@ -115,6 +116,31 @@ class DenseMemory:
             batch = positions[start:start + 4096]
             scores[batch] = self.vectors[indices[batch]] @ query_vector
         self.check()
+        if complete and len(positions) < len(indices):
+            missing = np.flatnonzero(indices < 0)
+            groups = {}
+            for i in missing:
+                groups.setdefault(eligible_texts[i].strip(), []).append(i)
+            # Use the frozen encoder on eligible texts only. Cache no identities or scores.
+            with self._lock:
+                fresh = sorted((t for t in groups if t not in self._supplement), key=len)
+                for start in range(0, len(fresh), 48):
+                    batch = fresh[start:start + 48]
+                    vectors = self.encoder.encode(batch)
+                    self._supplement.update((t, v.copy()) for t, v in zip(batch, vectors))
+                texts = list(groups)
+                for start in range(0, len(texts), 2048):
+                    batch = texts[start:start + 2048]
+                    values = np.stack([self._supplement[t] for t in batch]) @ query_vector
+                    for text, value in zip(batch, values):
+                        scores[groups[text]] = value
+                if len(self._supplement) > 32768:
+                    self._supplement = dict(list(self._supplement.items())[-32768:])
+            self.check()
+            return scores, {**self.metadata, 'eligible_messages': len(indices),
+                            'dense_covered': len(indices), 'keyword_only': 0,
+                            'original': len(positions), 'supplemented': len(missing),
+                            'new_texts': len(fresh)}
         return scores, {**self.metadata, 'eligible_messages': len(indices),
                         'dense_covered': len(positions), 'keyword_only': len(indices) - len(positions)}
 

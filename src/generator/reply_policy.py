@@ -18,6 +18,9 @@ from .scopes import online_candidate_scope
 # Only this exact extension adds forced historical drafts to the frozen live path.
 _PRE_DRAFT_RUNTIME = '7d1c23a190e409539baae511da3c6be47a6cd2a194b5323b765617135745af33'
 _DRAFT_RUNTIME = 'f2cd957578e22a23503587c2e2e4f71d73f7998a774f0fe7c7670e4a82db78f9'
+_ADAPTIVE_RUNTIME = 'f80e90ec55f97449dac36df78ed36d1400fcc1808481f9c4786c50fd576b5931'
+_LOGIC_RUNTIME = '66e9c37531b5de178f9cc4d2fa50b2fe1caf576de550ecf87908023ae0dd9c55'
+_AGENT_RUNTIME = '88c8df11d234a0beacecfbdff8cc300449b528add89928ec4cff4ef296b91a29'
 _QUERY_RUNTIME = '76cea609325a10f5163b2c3bed2168fd7c782f0b752467236dbad031de9d746a'
 _TRACE_RUNTIME = '5ef90ab2dde39172b2b8bbca94f7323c1c2727df09ab150e083292a96ae9de56'
 _RETRIEVAL_RUNTIME = '212ff5ce4c7e731828401eee404c525529231432f74d5cf81bbecc8459a31280'
@@ -26,11 +29,11 @@ _RETRIEVAL_RUNTIME = '212ff5ce4c7e731828401eee404c525529231432f74d5cf81bbecc8459
 def _implementation():
     # Keep the binding local to generation. Changes to dashboards, evidence
     # validation or the evaluation harness do not invalidate a generator.
-    files = ('generator.py', 'pipeline.py', 'group_strategy.py', 'private_strategy.py',
+    files = ('generator.py', 'pipeline.py', 'group_strategy.py', 'material_agent.py', 'private_strategy.py',
              'group_phrases.py', 'strategy_history.py', 'participation.py', 'context/persona.py',
              'context/identity.py', 'context/timeline.py', 'context/reply_source.py',
              'context/wiki_tools.py', 'context/kimi_web.py', 'fewshot/rank.py', 'fewshot/rendering.py',
-             'fewshot/learned_selection.py', 'fewshot/reranker.py')
+             'fewshot/learned_selection.py', 'fewshot/reranker.py', 'fewshot/context_logic.py', 'fewshot/session.py')
     paths = [ROOT / 'src/generator' / name for name in files]
     paths += [ROOT / name for name in ('src/llm.py', 'src/review/pointwise.py',
               'src/review/information.py', 'src/share/memory/memory_search.py',
@@ -100,6 +103,26 @@ def resolve(config, settings, *, initializing=False):
     from .context.wiki_tools import _WEB_POLICIES, SENDER_HISTORY_POLICY
     policy = config['reply_pipeline']
     runtime, environment = _implementation(), _environment(settings, config)
+    logic = policy.get('material_agent') in ('focused-v2', 'adaptive-v1')
+    switches = config.get('retriever', {})
+    if logic != ('context_logic' in switches) or (logic and (
+            set(switches) - {'enabled', 'context_logic', 'example_instruction'} or policy['edit_chats'])):
+        raise ConfigError('单话题资料获取与逻辑 JEV 需要独立的示例排序配置')
+    if runtime == _ADAPTIVE_RUNTIME and policy.get('material_agent') != 'adaptive-v1' and policy.get('runtime_sha256') in (
+            _PRE_DRAFT_RUNTIME, _DRAFT_RUNTIME, _RETRIEVAL_RUNTIME, _QUERY_RUNTIME, _AGENT_RUNTIME, _LOGIC_RUNTIME):
+        runtime = _LOGIC_RUNTIME
+    if runtime == _LOGIC_RUNTIME and not logic and policy.get('runtime_sha256') in (
+            _PRE_DRAFT_RUNTIME, _DRAFT_RUNTIME, _RETRIEVAL_RUNTIME, _QUERY_RUNTIME, _AGENT_RUNTIME):
+        runtime = _AGENT_RUNTIME
+    if 'material_agent' in policy:
+        if (policy['material_agent'] not in ('focused-v1', 'focused-v2', 'adaptive-v1') or policy.get('retrieval_provider') != kimi_web.PROVIDER
+                or not all('prompts' in policy.get(kind, {}) for kind in ('group', 'private'))):
+            raise ConfigError('资料获取策略需要群私共用的检索配置')
+        if not initializing and policy.get('runtime_sha256') != runtime:
+            raise ConfigError('资料获取策略与冻结版本不一致')
+    elif runtime == _AGENT_RUNTIME and policy.get('runtime_sha256') in (
+            _PRE_DRAFT_RUNTIME, _DRAFT_RUNTIME, _RETRIEVAL_RUNTIME, _QUERY_RUNTIME):
+        runtime = _QUERY_RUNTIME
     if runtime == _QUERY_RUNTIME and policy.get('runtime_sha256') in (
             _PRE_DRAFT_RUNTIME, _DRAFT_RUNTIME, _RETRIEVAL_RUNTIME):
         # The first Kimi pipeline keeps its legacy URL handling at replay time.
@@ -120,7 +143,7 @@ def resolve(config, settings, *, initializing=False):
         runtime = _PRE_DRAFT_RUNTIME
     if (policy.get('schema') != 1 or set(policy) - {'schema', 'judge', 'edit_chats', 'memory',
             'group', 'private', 'phrases', 'private_history', 'sender_history',
-            'runtime_sha256', 'environment_sha256', 'retrieval_provider'}
+            'runtime_sha256', 'environment_sha256', 'retrieval_provider', 'material_agent'}
             or policy.get('runtime_sha256') != runtime
             or policy.get('environment_sha256') != environment
             or not {'max_shots_per_case', 'shots_char_budget'} <= config.keys()):

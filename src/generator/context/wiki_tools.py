@@ -201,7 +201,7 @@ class Background:
                                      else dict(records=[], sources=[]))
         return binding
 
-    def message(self, case, client, *, history_lookup=None, sender_history=None):
+    def message(self, case, client, *, history_lookup=None, sender_history=None, identity_only=False):
         binding = self.cache_binding(case)
         # Keep the historical v1 prompt reproducible. New candidates rely on
         # PersonaPromptBuilder for identity and only add the tool protocol.
@@ -243,6 +243,8 @@ class Background:
             tracing.note('group_usage', usage)
             if usage['records']:
                 prefix += _GROUP_USAGE + json.dumps(usage['records'], ensure_ascii=False) + '\n'
+        if identity_only:
+            return dict(role='system', content=prefix)
         if self.policy['policy'] == NATIVE_POLICY:
             from src.data.online import OnlineCase
             return dict(role='system', content=prefix + _GROUNDED_TOOLS + _NATIVE_TOOLS + (

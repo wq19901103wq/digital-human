@@ -81,3 +81,16 @@ def test_context_attribution_schema_only_accepts_input_context_refs():
     alternative, = schema['properties']['context_attribution']['items']['anyOf']
     refs = alternative['properties']['evidence_refs']
     assert refs['items']['enum'] == ['context:1']
+
+
+def test_complete_only_fills_requested_text_and_leaves_legacy_scores_unchanged(assets):
+    backend = dense.DenseMemory(*assets, encoder_factory=Encoder)
+    texts = ['历史甲', '新增文本', ' 新增文本 ']
+    scores, coverage = backend.score('新增文本', texts, complete=True)
+    assert scores.tolist() == [0, 1, 1]
+    assert coverage['dense_covered'] == 3 and coverage['supplemented'] == 2
+    assert coverage['new_texts'] == 1
+    assert backend.score('新增文本', texts, complete=True)[1]['new_texts'] == 0
+    prior, original = backend.score('新增文本', texts)
+    assert np.isnan(prior[1:]).all() and original['dense_covered'] == 1
+    assert '新增文本' not in backend.text_to_row
