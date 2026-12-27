@@ -375,6 +375,8 @@ class ReplyGenerator:
         if 'reply_pipeline' in gen_cfg:
             from .pipeline import ReplyPipeline
             self.pipeline = ReplyPipeline(self, gen_cfg)
+            if self.pipeline.short_group_examples:
+                self._example_context = GROUP_EXAMPLE_CONTEXT
 
     def _check_sources(self):
         if self.source_check:

@@ -668,27 +668,32 @@ def test_reviewable_drafts_must_pass_both_reviews(env, monkeypatch, kind, failur
         live.close()
 
 
-@pytest.mark.parametrize('kind,legacy,hits', [
-    ('group', False, 20), ('group', False, 2), ('group', False, 0),
-    ('private', False, 20), ('group', True, 20)])
-def test_direct_group_examples_only_for_new_group(env, monkeypatch, kind, legacy, hits):
+@pytest.mark.parametrize('kind,frozen,hits', [
+    ('group', None, 20), ('group', None, 2), ('group', None, 0), ('private', None, 20),
+    ('group', reply_policy._PRE_TOP3_RUNTIME, 20), ('group', reply_policy._FULL_TOP3_RUNTIME, 20)])
+def test_direct_group_examples_only_for_new_group(env, monkeypatch, kind, frozen, hits):
     from types import SimpleNamespace
+    from xml.etree import ElementTree as ET
     from src.generator.fewshot import context_logic
     from src.generator.fewshot.session import RecallSession
 
     source, config = setup_version(env, monkeypatch, kind, multi=True, web=True)
     policy = config['reply_pipeline']
     policy.update(material_agent='adaptive-v4', group=policy['private'])
-    if legacy:
-        policy['runtime_sha256'] = reply_policy._PRE_TOP3_RUNTIME
+    if frozen:
+        policy['runtime_sha256'] = frozen
+    use_filter = kind == 'private' or frozen == reply_policy._PRE_TOP3_RUNTIME
     config['retriever'] = dict(enabled=True, context_logic={})
     case = source.roles['development'][0]
-    rows = [dict(id=str(i), context=['很长的上文' * 1100], reply=[f'回复{i}']) for i in range(hits)]
+    history = [dict(sender=name, is_self=False, text=t) for name, t in [
+        ('甲', '旧话题'), ('乙', '前文一'), ('丙', '前文二'), ('甲', '很长的上文' * 1100), ('甲', '连发')]]
+    rows = [dict(id=str(i), context_messages=history if i % 2 else history[-2:],
+                 reply=[f'回复{i}', '第二句']) for i in range(hits)]
     filtered = []
 
     def rank(context, recalled, count):
         assert context == case['context'][:1] and recalled == rows
-        assert count == (hits if legacy or kind == 'private' else 3)
+        assert count == (hits if use_filter else 3)
         return list(reversed(recalled))[:count], []
 
     def select(context, ranked, candidates, count):
@@ -702,11 +707,17 @@ def test_direct_group_examples_only_for_new_group(env, monkeypatch, kind, legacy
         monkeypatch.setattr(gen._retriever, 'retrieve', lambda **kw: rows[:kw['limit']])
         monkeypatch.setattr(gen._retriever, 'render_selected', RecallSession.render)
         block = gen._style_block(case, focus=dict(target=1, related=[]), example_filter=select)
-        if legacy or kind == 'private':
+        if use_filter:
             assert filtered == [hits] and not block
         else:
             assert not filtered
-            assert [item.split('"')[0] for item in block.split('<example id="')[1:]] == [
-                row['id'] for row in rows[::-1][:3]]
+            examples = ET.fromstring(block).findall('example') if block else []
+            selected = rows[::-1][:3]
+            assert [ex.get('id') for ex in examples] == [row['id'] for row in selected]
+            for ex, row in zip(examples, selected):
+                context = row['context_messages'] if frozen else row['context_messages'][-4:]
+                assert [m.text for m in ex.findall('context/message')] == [m['text'] for m in context]
+                assert [m.text for m in ex.findall('response/message')] == row['reply']
+            assert len(history) == 5
     finally:
         gen._retriever.close()
