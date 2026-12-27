@@ -399,16 +399,26 @@ class AdaptiveMaterialAgent(MaterialAgent):
         pool, pages, steps, seen = {}, {}, [], set()
         kept, status = [], 'no_target'
         pending, anchors = [], []
+        quality_fixes = bool(self.cfg.get('quality_fixes'))
         if self.aligned:
-            query = turn_text(query)
+            query = (clean_turn_text(query) or focus['topic']) if quality_fixes else turn_text(query)
             anchors = [a for a in focus.get('anchors', []) if isinstance(a, str)
                        and 1 < len(a) <= 40 and a in query]
             self.brief = ''
-            wiki = focus.get('wiki', '').strip() or focus['topic']
-            pending = [('history', ''), ('self', '')]
-            if self.wiki_search is not None:
-                pending.append(('wiki', wiki[:120]))
+            wiki = focus.get('wiki', '').strip()
+            if not quality_fixes:
+                wiki = wiki or focus['topic']
             else:
+                first_term = wiki.split()[0].strip('"“”\'') if wiki else ''
+                scope_text = target['text'] + '\n' + '\n'.join(anchors)
+                if first_term and first_term not in scope_text:
+                    tracing.note('material_lookup', dict(index=0, tool='wiki', query=wiki, hits=0,
+                                 status='ungrounded_wiki'))
+                    wiki = ''
+            pending = [('history', ''), ('self', '')]
+            if wiki and self.wiki_search is not None:
+                pending.append(('wiki', wiki[:120]))
+            elif wiki or not quality_fixes:
                 if self.recover:
                     self.issue('lookup', 'unavailable', 'internal')
                 self.retrieval['sources']['wiki']['errors'] += 1
@@ -456,7 +466,9 @@ class AdaptiveMaterialAgent(MaterialAgent):
                 else:
                     prompt = INVESTIGATE_TURN if self.aligned else INVESTIGATE
                     if self.distilled:
-                        prompt = SEARCH_TURN if self.wiki_search else SEARCH_TURN + '本地 Wiki 不可用，不要调用。'
+                        prompt = self.prompts.get('search_turn', SEARCH_TURN)
+                        if not self.wiki_search:
+                            prompt += '本地 Wiki 不可用，不要调用。'
                         if self.recover:
                             prompt += ('\n截图字幕有误或人物不明，且查清会改变接法时，'
                                        '可用可靠的连续原句搜索出处。不要把相同台词当作人物身份的证明。')
@@ -588,6 +600,19 @@ def turn_text(text):
     return '\n'.join(s for s in text.splitlines() if not s.startswith('图片描述和识别文字为机器推测'))
 
 
+def clean_turn_text(text):
+    lines = []
+    for line in text.splitlines():
+        s = line.strip()
+        if not s or s in ('[图片]', '[表情包]', '[视频]', '[图文]') or s.startswith(('描述：', '图片描述')):
+            continue
+        if s.startswith('识别文字：'):
+            s = s[len('识别文字：'):].strip()
+        if s:
+            lines.append(s)
+    return '\n'.join(lines)
+
+
 class TurnMaterialAgent(AdaptiveMaterialAgent):
     """Share one conversation target and the supporting evidence across all drafts."""
     aligned = True
@@ -717,7 +742,8 @@ class DistilledMaterialAgent(TurnMaterialAgent):
                 return all(isinstance(v.get(k, ''), str) and (not v.get(k) or v[k] in choices)
                            for k in ('primary', 'extra')) and 'primary' in v
 
-            pick = self.ask('filter', PICK_SUPPORT, dict(**ctx, candidates=choices), valid, deadline)
+            pick = self.ask('filter', self.prompts.get('filter_prompt', PICK_SUPPORT),
+                            dict(**ctx, candidates=choices), valid, deadline)
             selected = (pick['primary'], pick.get('extra'))
             for key in selected:
                 if key and not any(choices[key].get('excerpt') and
@@ -726,7 +752,7 @@ class DistilledMaterialAgent(TurnMaterialAgent):
                         kept.append(key)
         evidence = {k: choices[k] for k in kept}
         try:
-            prompt = BRIEF
+            prompt = self.prompts.get('brief_prompt', BRIEF)
             if 'last_sent' in ctx:
                 prompt += ('\nlast_sent 是上一轮已发送的原话，只判断是否刚问过问题，不作为新话题。'
                            '若刚刚问过，在 brief 里提示不要连续发问，提供一种陈述或收住的接法。')

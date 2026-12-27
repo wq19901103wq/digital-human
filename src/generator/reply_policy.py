@@ -18,7 +18,9 @@ from .scopes import online_candidate_scope
 # Only this exact extension adds forced historical drafts to the frozen live path.
 _PRE_DRAFT_RUNTIME = '7d1c23a190e409539baae511da3c6be47a6cd2a194b5323b765617135745af33'
 _DRAFT_RUNTIME = 'f2cd957578e22a23503587c2e2e4f71d73f7998a774f0fe7c7670e4a82db78f9'
-_RECOVERY_RUNTIME = '2698e4607afd05aa2758f9a5fea6b976d416ae498ea399c81e5b8902deb2ebb6'
+_RECOVERY_RUNTIME = '4844270fee20d630f6e9cf806be2d6c60524d5cd41193dc0a9ef5f86a7d03e73'
+_PRE_QUALITY_RUNTIME = '2698e4607afd05aa2758f9a5fea6b976d416ae498ea399c81e5b8902deb2ebb6'
+_THREE_TURN_RUNTIMES = (_RECOVERY_RUNTIME, _PRE_QUALITY_RUNTIME)
 _FULL_TOP3_RUNTIME = '1322dea6fd0cdb73c9b0953efdc24d7e87bc6e490a7f13273c17f38a0bf34eff'
 _PRE_TOP3_RUNTIME = 'd8c5812646578c9477b239a193c40adb61545051172261bddd9388ad2dcdafd8'
 _PRE_TITLE_RUNTIME = 'ff7fab1817be3be1d5cd8f61e24b8d92ffe588cae7e26d432d2e44122058a24d'
@@ -57,7 +59,8 @@ def _environment(settings, config):
     base = [models.get(k) for k in ('group', 'private')] if 'group' in models or 'private' in models else [models]
     models = [*base, config.get('draft_edit', {}).get('model'),
               config.get('retriever', {}).get('reranker'),
-              *(config['reply_pipeline'].get(k, {}).get('model') for k in ('private', 'group'))]
+              *(config['reply_pipeline'].get(k, {}).get(field)
+                for k in ('private', 'group') for field in ('model', 'material_model'))]
     endpoints = {model.get('base_url_env', llm['base_url_env']) for model in models if model}
     if 'DH_C280_URL' in endpoints:
         raise ConfigError('不能用实验代理作为新流水线的基础模型')
@@ -120,7 +123,7 @@ def resolve(config, settings, *, initializing=False):
     frozen = policy.get('runtime_sha256')
     if runtime == _RECOVERY_RUNTIME and frozen in (
             _PRE_ACCESS_RUNTIME, _EDIT_REVIEW_RUNTIME, _PRE_RETRY_RUNTIME, _PRE_TITLE_RUNTIME, _PRE_TOP3_RUNTIME,
-            _FULL_TOP3_RUNTIME):
+            _FULL_TOP3_RUNTIME, _PRE_QUALITY_RUNTIME):
         runtime = frozen
     for current, mode, previous in (
             (_RECOVERY_RUNTIME, 'adaptive-v4', _DISTILLED_RUNTIME),

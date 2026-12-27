@@ -56,6 +56,8 @@ def setup_version(env, monkeypatch, kind, *, multi=False, web=False):
 @pytest.mark.parametrize('decision', ['allow', 'silence', 'information', 'pointwise'])
 def test_same_requests_and_review_through_both_entry_points(env, monkeypatch, kind, multi, web, decision):
     source, config = setup_version(env, monkeypatch, kind, multi=multi, web=web)
+    config['reply_pipeline']['runtime_sha256'] = reply_policy._PRE_QUALITY_RUNTIME
+    write_json(env.gdir / 'config.json', config)
     case = source.roles['development'][0]
     raw = dict(kind='messages', **{key: case[key] for key in
                ('chat_name', 'chat_type', 'context', 'source_chat_id')})
@@ -554,8 +556,12 @@ def test_adaptive_materials_reach_first_draft_in_both_entry_points(env, monkeypa
         assert first['replies'] == second['replies'] == ['可以啊']
         assert first['pipeline']['selected_n'] == second['pipeline']['selected_n'] == 0
         if aligned:
-            assert first['pipeline']['failed_stage'] == second['pipeline']['failed_stage'] == 'lookup'
-            assert second['pipeline']['retrieval']['sources']['wiki']['errors'] == 1
+            if mode == 'adaptive-v4':
+                assert 'failed_stage' not in first['pipeline'] and 'failed_stage' not in second['pipeline']
+                assert second['pipeline']['retrieval']['sources']['wiki']['errors'] == 0
+            else:
+                assert first['pipeline']['failed_stage'] == second['pipeline']['failed_stage'] == 'lookup'
+                assert second['pipeline']['retrieval']['sources']['wiki']['errors'] == 1
     finally:
         offline._retriever.close()
         live.close()

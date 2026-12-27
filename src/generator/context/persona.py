@@ -25,6 +25,10 @@ _SCENARIO_BY_CHAT_TYPE = {
 }
 CONTEXT_IDENTITY_POLICY = "explicit-self-v1"
 UNREAD_IDENTITY_POLICY = "group-speaker-v1"
+NO_AI_CLAIM = (
+    "<identity_boundary>参考示例只学措辞节奏，不照搬事实。对方拿 AI、机器人或傻 AI 调侃时，"
+    "不要顺着认领或默认自己是 AI，可否认、回怼或直接接话内容。</identity_boundary>\n"
+)
 _FEEDBACK_CUE = re.compile(
     r'怼人|怼我|说教|训我|(?:说话|语气|口气).{0,6}(?:冲|凶|呛)'
     r'|(?:别|不要|少).{0,4}(?:怼|训|教育)'
@@ -280,6 +284,7 @@ class PersonaPromptBuilder:
             else (self._group_participation if case.get("chat_type") == "group"
                   else ONLINE_PARTICIPATION_RULE)
         )
+        quality_prompts = bool(draft_material and draft_material.get('quality_prompts'))
         system = self._persona + ('\n' + identity_rule if self.identity else '')
         system += self._confirmed_aliases_layer(case, context)
         system += self._wiki_corrections_layer(case, context)
@@ -296,9 +301,17 @@ class PersonaPromptBuilder:
             f"<history>\n{history}\n</history>\n"
             f"<unread>\n{unread}\n</unread>\n"
         )
+        if quality_prompts:
+            marker = '<output_schema>'
+            system = (system.replace(marker, NO_AI_CLAIM + marker, 1)
+                      if marker in system else system + '\n' + NO_AI_CLAIM)
+        if quality_prompts and style_block.lstrip().startswith('<style_examples'):
+            examples_xml = style_block.rstrip() + '\n'
+        else:
+            examples_xml = f"<style_examples>\n{style_block}\n</style_examples>\n"
         references = (
             f"{self.scenario_layer(case)}"
-            f"<style_examples>\n{style_block}\n</style_examples>\n"
+            f"{examples_xml}"
         )
         if draft_material is not None:
             draft_material.update(system=system, references=references + hints)

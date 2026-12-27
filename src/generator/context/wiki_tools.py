@@ -264,10 +264,11 @@ class Background:
                       '历史评测禁止实时联网，不能把现在的网页当成当时已知资料。\n')
         return dict(role='system', content=prefix + tools)
 
-    def search(self, case, query, top_k=3):
+    def search(self, case, query, top_k=3, *, project_result=None):
         return self.library.search(case, query, top_k,
             recover_prior_people=self.policy['policy'] in {
-                PRIOR_PEOPLE_POLICY, SELF_ADDRESSES_POLICY, *_PARTICIPANT_NAMES})
+                PRIOR_PEOPLE_POLICY, SELF_ADDRESSES_POLICY, *_PARTICIPANT_NAMES},
+            project_result=project_result)
 
     @staticmethod
     def parse(raw, forced_reply, allow_tool, *, allow_web=False, require_decision=False, allow_history=False):

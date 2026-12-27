@@ -432,10 +432,16 @@ class ReplyGenerator:
                 target = focus['target']
                 lines = sorted(set(focus['related']) | {target})
                 focused = [messages[n-1] for n in lines]
-                query_text = context_text(focused)
-                if example_filter:
-                    from .material_agent import turn_text
-                    query_text = turn_text(query_text)
+                if getattr(self.pipeline, 'review_repair', False):
+                    from .material_agent import clean_turn_text
+                    cleaned_focused = [dict(m, text=clean_turn_text(str(m.get('text', '')))) for m in focused]
+                    cleaned_focused = [m for m in cleaned_focused if m['text']] or focused[:1]
+                    query_text = context_text(cleaned_focused)
+                else:
+                    query_text = context_text(focused)
+                    if example_filter:
+                        from .material_agent import turn_text
+                        query_text = turn_text(query_text)
                 retrieval['limit'] = 20
                 candidates = retriever.retrieve(query=query_text, context_logic=logic, **retrieval)
                 if is_group and self.pipeline.direct_group_examples:
@@ -708,18 +714,24 @@ class ReplyGenerator:
     def _generate(self, messages, client, forced_reply, *,
                   constraints: GenerationConstraints | None = None):
         started = time.perf_counter()
-        def request():
+        def request(turns):
             self._check_request_sources(constraints)
             with cache.validation(lambda raw: self._validate(self._parse(raw), forced_reply) is not None):
-                raw = client.chat(messages, json_mode=True)
+                raw = client.chat(turns, json_mode=True)
             self._check_request_sources(constraints)
             return raw
-        raw = request()
+        raw = request(messages)
         parsed = self._validate(self._parse(raw), forced_reply)
         tracing.note("validation", {"attempt": 1, "valid": parsed is not None, "parsed": parsed, "raw": raw})
         if parsed is None:
             _logger.warning("生成结果无效，重试一次: %s…", raw[:80])
-            raw = request()
+            retry_turns = messages
+            if getattr(self.pipeline, 'review_repair', False):
+                retry_turns = [*messages, dict(role='assistant', content=raw), dict(
+                    role='user',
+                    content='上次输出不是合法的回复 JSON。按 system 中 output_schema 只输出一个合法 JSON 对象，'
+                            'replies 为非空字符串数组，不要直接输出回复正文裸文本。')]
+            raw = request(retry_turns)
             parsed = self._validate(self._parse(raw), forced_reply)
             tracing.note("validation", {"attempt": 2, "valid": parsed is not None, "parsed": parsed, "raw": raw})
         if parsed is None:

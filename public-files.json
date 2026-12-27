@@ -900,6 +900,7 @@
     "tests/generator/test_online_history.py",
     "tests/generator/test_personal_hints.py",
     "tests/generator/test_private_strategy.py",
+    "tests/generator/test_quality_review.py",
     "tests/generator/test_ranker_expansion.py",
     "tests/generator/test_ranker_labels.py",
     "tests/generator/test_ranker_preparation.py",
