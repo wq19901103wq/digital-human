@@ -26,6 +26,8 @@ def main():
     freeze.add_argument('--base', required=True)
     changes = freeze.add_mutually_exclusive_group(required=True)
     changes.add_argument('--overrides', help='生成器行为配置 JSON 对象')
+    changes.add_argument('--with-kimi-search', metavar='PROMPTS', type=argparse.FileType('r', encoding='utf-8'),
+                         help='从 JSON 文件或标准输入 - 读取群私资料提示，冻结 Kimi 检索版，不改指针')
     changes.add_argument('--from-instance-pipeline', action='store_true',
                          help='一次性导入当前策略、审核和提示配置到新 Gen，不改生产指针')
     submit = sub.add_parser("submit", help="新分支或已有分支的新提案；只冻结，不启动任务")
@@ -174,6 +176,24 @@ def main():
         if args.from_instance_pipeline:
             from src.generator.reply_policy import from_instance
             overrides = {'reply_pipeline': from_instance(base)}
+        if args.with_kimi_search:
+            from src.generator.context.kimi_web import PROVIDER
+            from src.generator.reply_policy import resolve
+            from src.infrastructure.config import load_settings
+            if 'reply_pipeline' not in config:
+                parser.error('必须指定已有回复流水线的版本')
+            resolve(config, load_settings())
+            policy = dict(config['reply_pipeline'], retrieval_provider=PROVIDER)
+            policy.pop('runtime_sha256')
+            prompts = json.load(args.with_kimi_search)
+            for kind in ('group', 'private'):
+                if 'prompts' in policy.get(kind, {}):
+                    updated = dict(policy[kind]['prompts'])
+                    updated.pop('review', None)
+                    for key in ('first', 'wide', 'next', 'query_suffix'):
+                        updated[key] = prompts[kind][key]
+                    policy[kind] = dict(policy[kind], prompts=updated)
+            config['reply_pipeline'] = policy
         ref = versions.create_generator_version(experiment._merge(config, overrides),
             base['config']['data_version'], source_dir=base['dir'])
         print(json.dumps(dict(base=args.base, generator=ref), ensure_ascii=False))

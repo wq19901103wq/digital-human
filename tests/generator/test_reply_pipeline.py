@@ -21,7 +21,7 @@ class Memory(Backend):
         return dict(assets={'model': 'synthetic', 'index': 'synthetic'})
 
 
-def setup_version(env, monkeypatch, kind, *, multi=False):
+def setup_version(env, monkeypatch, kind, *, multi=False, web=False):
     source = historical(env.root / 'data' / 'd-scope', self_account='acct1', chat_type=kind)
     production(env.root, monkeypatch, threshold=.5)
     monkeypatch.setattr(reply_policy, 'configured', lambda *_: Memory())
@@ -39,6 +39,9 @@ def setup_version(env, monkeypatch, kind, *, multi=False):
     if multi:
         policy['private'] = {key: strategy[key] for key in ('prompts', 'model', 'threshold', 'edits')}
         policy['edit_chats'] = []
+    if web:
+        policy['retrieval_provider'] = 'kimi-code-v1'
+        del policy[kind]['prompts']['review']
     config['reply_pipeline'] = policy
     config = reply_policy.freeze(config)
     write_json(env.gdir / 'config.json', config)
@@ -48,15 +51,30 @@ def setup_version(env, monkeypatch, kind, *, multi=False):
     return source, config
 
 
-@pytest.mark.parametrize('kind,multi', [('private', False), ('group', False), ('private', True)])
+@pytest.mark.parametrize('kind,multi,web', [('private', False, False), ('group', False, False),
+                                           ('private', True, False), ('group', False, True), ('private', True, True)])
 @pytest.mark.parametrize('decision', ['allow', 'silence', 'information', 'pointwise'])
-def test_same_requests_and_review_through_both_entry_points(env, monkeypatch, kind, multi, decision):
-    source, config = setup_version(env, monkeypatch, kind, multi=multi)
+def test_same_requests_and_review_through_both_entry_points(env, monkeypatch, kind, multi, web, decision):
+    source, config = setup_version(env, monkeypatch, kind, multi=multi, web=web)
     case = source.roles['development'][0]
     raw = dict(kind='messages', **{key: case[key] for key in
                ('chat_name', 'chat_type', 'context', 'source_chat_id')})
     calls = []
     output = ['新方案版本1'] if multi else ['新方案版本0'] if kind == 'group' else ['换一个回答']
+    query = 'Python 3.12 pathlib.Path / API'
+    url = 'https://example.org/docs'
+    page = '新方案提供了全新的路径查询方式。'
+
+    def search(q, timeout):
+        assert web and q == query and timeout > 0
+        return [dict(title='路径文档', url=url, snippet='这里有个可用的示例。')]
+
+    def browse(target, timeout):
+        assert web and target == url and timeout > 0
+        return page
+
+    monkeypatch.setattr(pipeline.kimi_web, 'search', search)
+    monkeypatch.setattr(pipeline.kimi_web, 'browse', browse)
 
     class Transport:
         def __init__(self, settings, model):
@@ -69,13 +87,32 @@ def test_same_requests_and_review_through_both_entry_points(env, monkeypatch, ki
                 if kind == 'private' and not multi:
                     assert system == 'REWRITE'
                     return json.dumps(dict(replies=output))
+                if web and system == 'SYS_SELECT':
+                    return json.dumps(dict(D=dict(id='r1', read=True, why='正文'),
+                                           K=dict(id='', read=False, why='')))
+                if web and system == 'SYS_NARROW':
+                    return json.dumps(dict(D=['B1'], K=[]))
+                if web and system == 'SYS_PLAN':
+                    assert json.loads(messages[1]['content'])['suggested_records'] == ['1.1']
                 answer = happy_chat(None, {})(messages, 60)
                 if system.startswith('SYS_WIDE'):
-                    return json.dumps(dict(searches=[dict(tool='history', query='问题')]))
+                    rows = [dict(tool='history', query='问题')]
+                    if web:
+                        rows.append(dict(tool='web', query=query))
+                    return json.dumps(dict(searches=rows))
                 if system.startswith('SYS_NEXT'):
                     assert '1.1' in json.loads(messages[1]['content'])['steps'][0]['results']
                 if 'SYS_WRITER' in system:
                     proposal = dict(json.loads(answer), evidence='问题')
+                    body = json.loads(messages[1]['content'])
+                    if web:
+                        assert body['record_sources'] == {'R1': 'history', 'R2': 'web'}
+                        assert body['topics'][0]['target'] == 'C1'
+                        assert body['topics'][0]['records'] == ['R1', 'R2']
+                        assert body['records']['R2']['excerpt'] == page
+                        proposal.update(source='R2', evidence='新方案')
+                    else:
+                        assert 'record_sources' not in body and 'topics' not in body
                     if 'REVISION_HINT' in system:
                         assert json.loads(messages[1]['content'])['previous'] == [['新方案版本0']]
                         proposal['replies'] = output
@@ -84,6 +121,8 @@ def test_same_requests_and_review_through_both_entry_points(env, monkeypatch, ki
             if system == pipeline.INFORMATION_PROMPT.read_text(encoding='utf-8'):
                 data = json.loads(messages[1]['content'])
                 assert data['replies'] == output
+                if web:
+                    assert any(t['name'] == 'web' and t['result']['excerpt'] == page for t in data['tool_results'])
                 assert 'human_reply' not in str(data)
                 bad = decision == 'information'
                 return json.dumps(dict(checks=[dict(reply=output[0], decision='revise' if bad else 'accept',
@@ -107,6 +146,7 @@ def test_same_requests_and_review_through_both_entry_points(env, monkeypatch, ki
     live = draft.DraftRuntime('draft-test', generator_ref='g-0001')
     try:
         assert live.binding['reply_pipeline'] == offline.pipeline.binding
+        assert (live.binding['reply_pipeline'].get('retrieval_provider') == 'kimi-code-v1') == web
         first = offline.generate(case)
         requests = calls[:]
         calls.clear()
@@ -118,6 +158,11 @@ def test_same_requests_and_review_through_both_entry_points(env, monkeypatch, ki
         if decision == 'silence':
             assert len(calls) == 1 and first['pipeline']['decision'] == 'silence'
         else:
+            if web:
+                stats = second['pipeline']['retrieval']
+                assert stats['cited'] == 'web' and stats['writer_called']
+                for name in ('web', 'browse'):
+                    assert stats['sources'][name] == dict(calls=1, hits=1, errors=0, skipped=0, to_writer=1)
             assert first['pipeline']['route'] == ('pass' if kind == 'group' or multi else 'replace_score')
             if multi:
                 assert first['pipeline']['selected_n'] == 1
@@ -165,6 +210,10 @@ def test_pipeline_requires_bound_runtime_and_preserves_frozen_protocol(env, monk
     with pytest.raises(ConfigError, match='冻结'):
         reply_policy.resolve(config, {**settings, 'llm': dict(settings['llm'], max_retries=123)})
     config['reply_pipeline']['runtime_sha256'] = reply_policy._PRE_DRAFT_RUNTIME
+    reply_policy.resolve(config, settings)
+    with pytest.raises(ConfigError, match='冻结'):
+        reply_policy.resolve(dict(config, reply_pipeline=dict(config['reply_pipeline'],
+                             retrieval_provider='kimi-code-v1')), settings)
     monkeypatch.setattr(reply_policy, '_implementation', lambda: reply_policy._DRAFT_RUNTIME)
     reply_policy.resolve(config, settings)
     monkeypatch.setattr(reply_policy, '_implementation', lambda: '1' * 64)

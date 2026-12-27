@@ -13,6 +13,7 @@ from src.infrastructure.config import ConfigError
 from src.llm import ChatClient
 from src.review import INFORMATION_PROMPT, review_information
 
+from .context import kimi_web
 from .group_strategy import GroupStrategyEngine
 from .private_strategy import PrivateStrategyRunner
 from .reply_policy import resolve
@@ -33,6 +34,9 @@ class ReplyPipeline:
         self.policy = copy.deepcopy(config['reply_pipeline'])
         self.guard, self.backend, self.phrases = resolve(config, generator._settings)
         self.binding = dict(schema=1, sha256=digest(self.policy), judge=self.guard.judge)
+        self.web = self.policy.get('retrieval_provider') == kimi_web.PROVIDER
+        if self.web:
+            self.binding['retrieval_provider'] = kimi_web.PROVIDER
         self.information_prompt = INFORMATION_PROMPT.read_text(encoding='utf-8')
         self.background = generator._background
         self.name = config.get('self_name')
@@ -119,14 +123,14 @@ class ReplyPipeline:
                 return history().lookup(tool, query)
 
             def wiki(_, query):
-                if self.background is None:
-                    return []
                 return [item['card'] for item in self.background.search(case, query)['results']]
 
             if 'prompts' in cfg:
                 budget = cfg.get('wall_budget_seconds', 300)
                 engine = GroupStrategyEngine(cfg, chat_fn=chat, score_fn=score,
-                                             mem_search=lookup, wiki_search=wiki)
+                                             search_fn=kimi_web.search if self.web else None,
+                                             browse_fn=kimi_web.browse if self.web else None,
+                                             mem_search=lookup, wiki_search=wiki if self.background is not None else None)
                 replies, info = engine.run(row, parts, replies, start + budget if budget else None)
                 evidence = engine.evidence
             else:

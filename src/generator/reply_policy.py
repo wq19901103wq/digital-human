@@ -10,6 +10,7 @@ from src.iteration import versions
 from src.review import pointwise
 from src.share.memory.memory_dense import configured
 
+from .context import kimi_web
 from .group_phrases import GroupPhrases
 from .scopes import online_candidate_scope
 
@@ -17,6 +18,7 @@ from .scopes import online_candidate_scope
 # Only this exact extension adds forced historical drafts to the frozen live path.
 _PRE_DRAFT_RUNTIME = '7d1c23a190e409539baae511da3c6be47a6cd2a194b5323b765617135745af33'
 _DRAFT_RUNTIME = 'f2cd957578e22a23503587c2e2e4f71d73f7998a774f0fe7c7670e4a82db78f9'
+_RETRIEVAL_RUNTIME = '212ff5ce4c7e731828401eee404c525529231432f74d5cf81bbecc8459a31280'
 
 
 def _implementation():
@@ -25,7 +27,7 @@ def _implementation():
     files = ('generator.py', 'pipeline.py', 'group_strategy.py', 'private_strategy.py',
              'group_phrases.py', 'strategy_history.py', 'participation.py', 'context/persona.py',
              'context/identity.py', 'context/timeline.py', 'context/reply_source.py',
-             'context/wiki_tools.py', 'fewshot/rank.py', 'fewshot/rendering.py',
+             'context/wiki_tools.py', 'context/kimi_web.py', 'fewshot/rank.py', 'fewshot/rendering.py',
              'fewshot/learned_selection.py', 'fewshot/reranker.py')
     paths = [ROOT / 'src/generator' / name for name in files]
     paths += [ROOT / name for name in ('src/llm.py', 'src/review/pointwise.py',
@@ -98,11 +100,18 @@ def resolve(config, settings, *, initializing=False):
     runtime, environment = _implementation(), _environment(settings, config)
     if initializing:
         policy.update(runtime_sha256=runtime, environment_sha256=environment)
+    if 'retrieval_provider' in policy:
+        if policy['retrieval_provider'] != kimi_web.PROVIDER or not any(
+                'prompts' in policy.get(kind, {}) for kind in ('group', 'private')):
+            raise ConfigError('联网检索需要支持的后端及资料策略')
+    elif runtime == _RETRIEVAL_RUNTIME and policy.get('runtime_sha256') in (_PRE_DRAFT_RUNTIME, _DRAFT_RUNTIME):
+        # Old versions keep the same prompts and never call the new web provider.
+        runtime = _DRAFT_RUNTIME
     if runtime == _DRAFT_RUNTIME and policy.get('runtime_sha256') == _PRE_DRAFT_RUNTIME:
         runtime = _PRE_DRAFT_RUNTIME
     if (policy.get('schema') != 1 or set(policy) - {'schema', 'judge', 'edit_chats', 'memory',
             'group', 'private', 'phrases', 'private_history', 'sender_history',
-            'runtime_sha256', 'environment_sha256'}
+            'runtime_sha256', 'environment_sha256', 'retrieval_provider'}
             or policy.get('runtime_sha256') != runtime
             or policy.get('environment_sha256') != environment
             or not {'max_shots_per_case', 'shots_char_budget'} <= config.keys()):

@@ -92,6 +92,30 @@ def test_valid_stage_and_privacy():
     assert not gs.GroupStrategyRunner.approved_terms('张三 住址', ['住址'], {'张三'})
 
 
+def test_lookup_errors_are_not_empty_hits_and_do_not_leak_requests():
+    def fail(value, timeout):
+        raise OSError('synthetic secret')
+
+    engine = gs.GroupStrategyEngine(make_cfg(), chat_fn=None, search_fn=fail, browse_fn=fail)
+    for tool in ('web', 'wiki'):
+        shown, raw = engine.lookup(dict(tool=tool, query='测试问题'), 1, make_row(), None)
+        assert shown['results'] == {} and not raw
+    assert engine._browse('https://example.org/doc', None) == ('transport_error', '')
+    for name in ('web', 'wiki', 'browse'):
+        assert engine.retrieval['sources'][name] == dict(calls=1, errors=1, hits=0, skipped=0, to_writer=0)
+    assert 'secret' not in str(engine.retrieval)
+    engine.search_fn = lambda q, timeout: []
+    engine.lookup(dict(tool='web', query='empty'), 2, make_row(), None)
+    assert engine.retrieval['sources']['web'] == dict(calls=2, errors=1, hits=0, skipped=0, to_writer=0)
+
+
+def test_frozen_legacy_plan_exposes_missing_backend_without_network():
+    engine = gs.GroupStrategyEngine(make_cfg(), chat_fn=lambda *_: json.dumps(dict(terms=['公开'])))
+    shown, _ = engine.lookup(dict(tool='web', query='公开'), 1, make_row(), None)
+    assert shown['results'] == {}
+    assert engine.retrieval['sources']['web']['errors'] == 1
+
+
 def test_happy_path_pass_first_draft():
     state = {}
     eng = gs.GroupStrategyEngine(
