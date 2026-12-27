@@ -25,7 +25,7 @@ from .strategy_history import StrategyHistory
 _logger = logging.getLogger(__name__)
 
 QUESTION_REVIEW_APPENDIX = (
-    '追问口径补充（与上文「连续提问」规则合并执行，不放宽原规则）：最近一条我方发言为已确认代发'
+    '追问口径补充（与线上连续提问规则合并执行，不放宽原规则）：最近一条我方发言为已确认代发'
     '（is_self=true 且 reply_source=confirmed_bot）且索取答案时，沿用原连续提问规则。'
     '最近一条我方发言为手发或来源不明时，仅判断该条本身是否索取答案且尚未得到后文明确回答；'
     '若是，本轮草稿又向对方索要任何答案或确认（含要名字、要出处、“是A还是B”确认），判 revise，不向前借用更早的提问。'
