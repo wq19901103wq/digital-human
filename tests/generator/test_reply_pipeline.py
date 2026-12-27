@@ -364,3 +364,39 @@ def test_private_base_history_without_rewrite(env, monkeypatch, query):
     finally:
         offline._retriever.close()
         live.close()
+
+
+@pytest.mark.parametrize('kind', ['private', 'group'])
+def test_live_review_is_bound_only_for_online_drafts(env, monkeypatch, kind):
+    source, config = setup_version(env, monkeypatch, kind, multi=kind == 'private')
+    case = source.roles['development'][0]
+    raw = dict(kind='messages', **{k: case[k] for k in ('chat_name', 'chat_type', 'context', 'source_chat_id')})
+    profile = dict(threshold=.1, instructions='SYNTHETIC REVIEW')
+    write_json(env.root / 'live-review/g-0001.json', profile)
+    system = pipeline.INFORMATION_PROMPT.read_text(encoding='utf-8').rstrip() + '\n\n' + profile['instructions']
+    verdicts = iter(['accept', 'accept', 'revise'])
+    scores = iter([-1., -4.])
+
+    def chat(messages, **kwargs):
+        if messages[0]['content'] != system:
+            return json.dumps(dict(replies=['draft']))
+        decision = next(verdicts)
+        return json.dumps(dict(checks=[dict(reply='draft', analysis='test', decision=decision,
+            reason='test' if decision == 'revise' else '', evidence=[dict(source='context:0', quote='问题')])]))
+
+    monkeypatch.setattr(pipeline.GroupStrategyEngine, 'run', lambda self, row, parts, replies, deadline:
+                        (replies, dict(route='keep')))
+    monkeypatch.setattr(env.client, 'chat', chat, raising=False)
+    monkeypatch.setattr(draft, 'build_clients', lambda *args: env.client)
+    monkeypatch.setattr(pointwise.JsonWorker, 'request',
+                        lambda *args, **kwargs: [dict(standalone=[next(scores)] * 2)])
+    live = draft.DraftRuntime('draft-test', generator_ref='g-0001')
+    try:
+        assert live.binding['live_review'] == dict(sha256=draft.digest(profile), threshold=.1)
+        assert live.generator.pipeline.policy['judge']['threshold'] == config['reply_pipeline']['judge']['threshold'] == .5
+        for stage, decision in [('pointwise', 'allow'), ('pointwise', 'block'), ('information', 'block')]:
+            result = live.draft(dict(request_id='review', input=raw))
+            assert result['pipeline']['stage'] == stage and result['pipeline']['decision'] == decision
+            assert result['replies'] == (['draft'] if decision == 'allow' else [])
+    finally:
+        live.close()

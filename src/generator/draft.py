@@ -16,6 +16,7 @@ from src.iteration import runtime, versions
 from src.iteration.materials import seals, validation
 from src.iteration.pack_transport import evidence_watch_transport, online_history_transport
 from src.llm import build_clients
+from src.review import pointwise
 
 
 class DraftRuntime:
@@ -70,8 +71,14 @@ class DraftRuntime:
             self.phrases = None
             settings_path = versions.PRIVATE / 'group-phrases.json'
             if self.generator.pipeline is not None:
-                self.binding['reply_pipeline'] = self.generator.pipeline.binding
-                self.generator.pipeline.bind_sources(sent_index=self.inputs._sent_reply_index)
+                pipeline = self.generator.pipeline
+                self.binding['reply_pipeline'] = pipeline.binding
+                pipeline.bind_sources(sent_index=self.inputs._sent_reply_index)
+                profile = read_json(versions.PRIVATE / 'live-review' / (info['id'] + '.json'), default=None)
+                if profile is not None:
+                    pipeline.guard = pointwise.bound(dict(pipeline.policy['judge'], threshold=profile['threshold']))
+                    pipeline.information_prompt = pipeline.information_prompt.rstrip() + '\n\n' + profile['instructions']
+                    self.binding['live_review'] = dict(sha256=digest(profile), threshold=pipeline.guard.threshold)
             elif source_policy == SOURCE_POLICY and settings_path.is_file():
                 policy = read_json(settings_path)
                 self.phrases = GroupPhrases(policy)
