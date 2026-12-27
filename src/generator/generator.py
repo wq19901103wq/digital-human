@@ -405,7 +405,6 @@ class ReplyGenerator:
         query_text = "\n".join(str(m.get("text", "")) for m in messages[-3:])
         check = lambda: self._check_request_sources(constraints)
         retriever = self._retriever
-        logic = getattr(getattr(self, 'pipeline', None), 'logic', None)
         if constraints is not None:
             retriever = _ConstrainedRetriever(retriever,
                 constraints.excluded_ids | {str(case.get('case_id', ''))}, check)
@@ -421,6 +420,7 @@ class ReplyGenerator:
                 ],
                 **({'history_case': case} if getattr(retriever, 'history_policy', None) else {}),
             )
+            logic = getattr(self.pipeline, 'logic', None)
             rows = (retriever.retrieve(query=query_text, **retrieval)
                     if logic is None and self._learned is None and not self._reranker_recall else [])
             selection_trace = {}
@@ -484,7 +484,7 @@ class ReplyGenerator:
         except Exception as exc:
             if constraints is not None:
                 raise ConfigError(f'受约束召回失败，禁止降级继续：{exc}') from exc
-            if self._learned is not None or self._reranker is not None or self._selection or logic is not None:
+            if self._learned is not None or self._reranker is not None or self._selection or getattr(self.pipeline, 'logic', None):
                 raise
             if isinstance(exc, HistoryError) or getattr(self._retriever, 'history_policy', None):
                 raise HistoryError(f'历史召回校验失败，禁止绕过时间限制: {exc}') from exc

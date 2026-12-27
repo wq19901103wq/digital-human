@@ -560,6 +560,7 @@ def test_generator_passes_source_overlap_policy_to_shared_recall(monkeypatch, po
     from src.generator.generator import ReplyGenerator
     target, rows = dict(record(10), case_id='target'), [example('a')]
     generator = ReplyGenerator.__new__(ReplyGenerator)
+    generator.pipeline = None
     generator._builder = SimpleNamespace(identity=None)
     generator._cfg = {'retriever': {} if policy is None else {'source_overlap_policy': policy}}
     generator._cfg['retriever']['same_sender_recall'] = sender_policy
