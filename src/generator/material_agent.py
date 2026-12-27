@@ -705,7 +705,10 @@ class DistilledMaterialAgent(TurnMaterialAgent):
         for key, record in pool.items():
             data = record['data']
             if record['source'] == 'web':
-                data = dict(excerpt=data['excerpt'], date=data['date'], origin=data['origin'])
+                source = data
+                data = dict(excerpt=source['excerpt'], date=source['date'], origin=source['origin'])
+                if self.cfg.get('source_context'):
+                    data.update(title=source['title'], site=urlsplit(source['url']).hostname)
                 record['data'] = data
             choices[key] = data
         kept = []

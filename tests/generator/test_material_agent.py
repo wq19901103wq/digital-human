@@ -484,3 +484,43 @@ def test_denial_ends_auxiliary_access_without_retry_or_use_of_partial_results(ht
         assert engine.retrieval['sources']['web' if stage == 'web_search' else 'browse']['errors'] == 1
     assert called.count(stage) == 1
     assert engine.retrieval['issues'] == [dict(origin='external', cause='access_denied', stage=stage, http=http)]
+
+
+@pytest.mark.parametrize('kind', ['group', 'private'])
+@pytest.mark.parametrize('source_context', [False, True])
+@pytest.mark.parametrize('origin', ['snippet', 'body'])
+def test_source_attribution_survives_selection_and_revision(kind, source_context, origin):
+    from src.generator.group_strategy import chat_rows
+    url = 'https://example.org/news/1?source=search'
+    title = '项目甲负责人谈开放时间'
+    excerpt = '我们计划周一开放申请。'
+    item = dict(url=url, title=title, date='2023-11-01', snippet=excerpt)
+    expected = dict(excerpt=excerpt, date=item['date'], origin=origin)
+    if source_context:
+        expected.update(title=title, site='example.org')
+
+    def chat(turns, timeout):
+        prompt = turns[0]['content']
+        data = json.loads(turns[1]['content'])
+        if prompt.startswith(agent.SEARCH_TURN):
+            if len(data['steps']) == 3:
+                return json.dumps(dict(action='web', query='项目甲', why='查发布日期'))
+            if len(data['steps']) == 4 and origin == 'body':
+                return json.dumps(dict(action='browse', query='W1', why='查原文'))
+            return json.dumps(dict(action='enough', why='已有出处'))
+        key = 'W1' if origin == 'snippet' else 'P5.1'
+        if prompt == agent.PICK_SUPPORT:
+            assert data['candidates'][key] == expected
+            return json.dumps(dict(primary=key, why='有依据'))
+        assert data['evidence'] == {key: expected}
+        return json.dumps(dict(brief='开放时间', why='公告'))
+
+    engine = agent.ReviewableMaterialAgent(make_cfg(source_context=source_context), chat_fn=chat,
+             mem_search=lambda: memory([], []), wiki_search=lambda *_: [],
+             search_fn=lambda *_: [item], browse_fn=lambda *_: excerpt)
+    row = dict(make_row(), chat_type=kind)
+    plan, pool = engine.prepare(row, dict(make_t_body(), focus=focus()), chat_rows(row), None, 0)
+    assert [m['data'] for m in pool.values()] == [expected]
+    doc = engine.document(row, plan, pool, ['收到'])['doc']
+    assert doc['records'] == {'R1': expected}
+    assert engine.check_edit(doc, [], dict(source='R1', evidence=title), None) == 'unverified'

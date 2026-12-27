@@ -16,7 +16,7 @@ from src.review import INFORMATION_PROMPT, review_information
 from .context import kimi_web
 from .group_strategy import GroupStrategyEngine
 from .private_strategy import PrivateStrategyRunner
-from .reply_policy import _RECOVERY_RUNTIME, _RETRIEVAL_RUNTIME, resolve
+from .reply_policy import _PRE_TITLE_RUNTIME, _RECOVERY_RUNTIME, _RETRIEVAL_RUNTIME, resolve
 from .strategy_history import StrategyHistory
 
 
@@ -99,6 +99,7 @@ class ReplyPipeline:
             from .material_agent import ReviewableMaterialAgent
             from .reply_policy import _EDIT_REVIEW_RUNTIME, _PRE_ACCESS_RUNTIME
             runtime = self.policy['runtime_sha256']
+            cfg['source_context'] = runtime == _RECOVERY_RUNTIME
             cfg['legacy_access'] = runtime == _PRE_ACCESS_RUNTIME
             cfg['legacy_edit_review'] = runtime in (_PRE_ACCESS_RUNTIME, _EDIT_REVIEW_RUNTIME)
             engine = ReviewableMaterialAgent
@@ -247,7 +248,8 @@ class ReplyPipeline:
         client = gen._llm[kind]
         check = review_information(row, replies, client, remaining=0, web_enabled=False,
                                    tool_results=evidence, prompt=self.information_prompt,
-                                   clean_retry=self.recover and self.policy['runtime_sha256'] == _RECOVERY_RUNTIME,
+                                   clean_retry=self.recover and self.policy['runtime_sha256'] in (
+                                       _PRE_TITLE_RUNTIME, _RECOVERY_RUNTIME),
                                    chat=lambda turns: request(client, turns))
         if check['decision'] != 'accept':
             return finish('block', stage='information')

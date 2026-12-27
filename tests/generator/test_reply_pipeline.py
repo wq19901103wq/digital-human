@@ -496,7 +496,10 @@ def test_adaptive_materials_reach_first_draft_in_both_entry_points(env, monkeypa
                 return json.dumps(dict(primary='W1', extra='', why='找到公告'))
             if distilled and prompt == material_agent.BRIEF:
                 events.append('brief')
-                assert '项目公告' not in messages[1]['content']
+                record = json.loads(messages[1]['content'])['evidence']['W1']
+                assert ('title' in record) == (mode == 'adaptive-v4')
+                if mode == 'adaptive-v4':
+                    assert record['title'] == '项目公告' and record['site'] == 'example.org'
                 return json.dumps(dict(brief='可说明具体开放日期', why='公告有说明'))
             if (prompt.startswith(material_agent.SEARCH_TURN) if distilled else prompt ==
                     (material_agent.INVESTIGATE_TURN if aligned else material_agent.INVESTIGATE)):
@@ -514,6 +517,8 @@ def test_adaptive_materials_reach_first_draft_in_both_entry_points(env, monkeypa
                 return json.dumps(dict(checks=[dict(reply='可以啊', decision='accept', analysis='checked',
                                   reason='', evidence=[dict(source='context:0', quote='问题')])]))
             assert '周一开放' in str(messages) and 'previous' not in str(messages)
+            if mode == 'adaptive-v4':
+                assert '项目公告' in str(messages) and 'example.org' in str(messages)
             if aligned:
                 assert '可说明具体开放日期' in str(messages) and '本轮只接' in messages[-1]['content']
             events.append('draft')
