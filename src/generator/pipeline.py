@@ -24,6 +24,16 @@ from .strategy_history import StrategyHistory
 
 _logger = logging.getLogger(__name__)
 
+QUESTION_REVIEW_APPENDIX = (
+    '追问口径补充（对全部 chat_type 适用）：对索取信息、要求澄清或确认观点的问句（非即时惊叹、非调侃接梗或修辞性反问），'
+    '符合以下任一情况判 revise，reason 以「连续追问」或「无必要追问」开头：\n'
+    '1. 一份 replies 里有两个及以上气泡在问问题或索要回答；\n'
+    '2. conversation.context 中本人最近一条 is_self 发言是在向对方提问（无论 reply_source 是否为 confirmed_bot），'
+    '草稿本轮又向对方问任何内容（包括要名字、要出处、“是A还是B”确认），除非对方已在后文明确给出了该问题答案；\n'
+    '3. 对方只是在陈述观点、态度或情绪，草稿不直接回应内容而追问对方定义、动机或二选一意图（如“你是什么意思”“是不肯让步还是重罚”），'
+    '且该澄清并不妨碍直接给一句自然接话。'
+)
+
 
 def _visible(case):
     # In particular, never serialize the answer, source span or evaluation labels.
@@ -49,6 +59,8 @@ class ReplyPipeline:
         self.recover = self.policy.get('material_agent') == 'adaptive-v4'
         self.short_group_examples = self.recover and self.policy['runtime_sha256'] in _THREE_TURN_RUNTIMES
         self.review_repair = self.recover and self.policy['runtime_sha256'] == _RECOVERY_RUNTIME
+        if self.review_repair:
+            self.information_prompt = self.information_prompt.rstrip() + '\n\n' + QUESTION_REVIEW_APPENDIX
         self.direct_group_examples = self.short_group_examples or (
             self.recover and self.policy['runtime_sha256'] == _FULL_TOP3_RUNTIME)
         self.distilled = self.recover or self.policy.get('material_agent') == 'adaptive-v3'
@@ -138,6 +150,8 @@ class ReplyPipeline:
             parts['materials']['completion'] = agent.retrieval['completion']
         if self.aligned:
             parts['materials']['brief'] = agent.brief
+            if self.review_repair:
+                parts['materials']['last_self_question'] = getattr(agent, 'last_self_question', '')
             parts['example_filter'] = lambda *args: agent.choose_examples(*args, deadline=deadline)
         return agent, plan, pool, deadline
 

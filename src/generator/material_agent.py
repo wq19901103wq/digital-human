@@ -426,7 +426,12 @@ class AdaptiveMaterialAgent(MaterialAgent):
             ctx['latest'] = chat_list[-1]
             if self.recover:
                 previous = next((m for m in reversed(chat_list[-8:]) if m['is_self']), None)
-                if previous and previous.get('reply_source') == 'confirmed_bot':
+                if quality_fixes:
+                    if previous:
+                        ctx['last_sent'] = previous['text']
+                        if is_question_text(previous['text']):
+                            self.last_self_question = previous['text']
+                elif previous and previous.get('reply_source') == 'confirmed_bot':
                     ctx['last_sent'] = previous['text']
 
         def valid(v):
@@ -600,6 +605,11 @@ def turn_text(text):
     return '\n'.join(s for s in text.splitlines() if not s.startswith('图片描述和识别文字为机器推测'))
 
 
+def is_question_text(text):
+    s = (text or '').strip()
+    return bool('?' in s or '？' in s or re.search(r'(吗|嘛|呢)\s*$', s))
+
+
 def clean_turn_text(text):
     lines = []
     for line in text.splitlines():
@@ -754,10 +764,16 @@ class DistilledMaterialAgent(TurnMaterialAgent):
         try:
             prompt = self.prompts.get('brief_prompt', BRIEF)
             if 'last_sent' in ctx:
-                prompt += ('\nlast_sent 是上一轮已发送的原话，只判断是否刚问过问题，不作为新话题。'
-                           '若刚刚问过，在 brief 里提示不要连续发问，提供一种陈述或收住的接法。')
+                if self.cfg.get('quality_fixes'):
+                    prompt += ('\nlast_sent 是本人最近发的话。若它是在向对方要答案，brief 只提示直接接话或陈述的意图方向，'
+                               '绝不写追问建议或问句。')
+                else:
+                    prompt += ('\nlast_sent 是上一轮已发送的原话，只判断是否刚问过问题，不作为新话题。'
+                               '若刚刚问过，在 brief 里提示不要连续发问，提供一种陈述或收住的接法。')
             brief = self.ask('brief', prompt, dict(**ctx, evidence=evidence),
-                             lambda d: isinstance(d.get('brief'), str) and d['brief'].strip(), deadline)
+                             lambda d: (isinstance(d.get('brief'), str) and bool(d['brief'].strip())
+                                        and (not self.cfg.get('quality_fixes')
+                                             or not re.search(r'[?？]|追问', d['brief']))), deadline)
         except (StageInvalid, BudgetExceeded) as exc:
             if not self.recover:
                 raise

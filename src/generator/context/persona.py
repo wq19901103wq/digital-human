@@ -25,6 +25,9 @@ _SCENARIO_BY_CHAT_TYPE = {
 }
 CONTEXT_IDENTITY_POLICY = "explicit-self-v1"
 UNREAD_IDENTITY_POLICY = "group-speaker-v1"
+QUESTION_DISCIPLINE = (
+    "<question_discipline>接话优先直接给反应、判断或承接，少发问。只有缺少的信息确实会改变这次回应且上文无法判断时，才最多问一个简短必要的问题；不要一稿连问两问、不要追着对方要定义或用\"是A还是B\"盘问，也不要把 brief 里的问法照抄成回复。本约束优先于上文规则中的追问建议。</question_discipline>\n"
+)
 NO_AI_CLAIM = (
     "<identity_boundary>参考示例只学措辞节奏，不照搬事实。对方拿 AI、机器人或傻 AI 调侃时，"
     "不要顺着认领或默认自己是 AI，可否认、回怼或直接接话内容。</identity_boundary>\n"
@@ -302,9 +305,13 @@ class PersonaPromptBuilder:
             f"<unread>\n{unread}\n</unread>\n"
         )
         if quality_prompts:
+            last_q = str((draft_material.get('materials') or {}).get('last_self_question') or '').strip()
+            discipline = NO_AI_CLAIM + QUESTION_DISCIPLINE
+            if last_q:
+                discipline += f'<question_discipline>本人最近已问过：「{last_q[:80]}」，本轮不要再发问追问。</question_discipline>\n'
             marker = '<output_schema>'
-            system = (system.replace(marker, NO_AI_CLAIM + marker, 1)
-                      if marker in system else system + '\n' + NO_AI_CLAIM)
+            system = (system.replace(marker, discipline + marker, 1)
+                      if marker in system else system + '\n' + discipline)
         if quality_prompts and style_block.lstrip().startswith('<style_examples'):
             examples_xml = style_block.rstrip() + '\n'
         else:

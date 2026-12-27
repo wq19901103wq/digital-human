@@ -513,7 +513,7 @@ def test_adaptive_materials_reach_first_draft_in_both_entry_points(env, monkeypa
                 if not steps:
                     return json.dumps(dict(action='web', query='项目进度', why='查公告'))
                 return json.dumps(dict(action='enough', keep=['W1'], why='已知时间', brief='可说明具体开放日期'))
-            if prompt == pipeline.INFORMATION_PROMPT.read_text(encoding='utf-8'):
+            if prompt.startswith(pipeline.INFORMATION_PROMPT.read_text(encoding='utf-8')[:25]):
                 events.append('review')
                 assert '周一开放' in str(json.loads(messages[1]['content'])['tool_results'])
                 return json.dumps(dict(checks=[dict(reply='可以啊', decision='accept', analysis='checked',
@@ -610,7 +610,7 @@ def test_reviewable_drafts_must_pass_both_reviews(env, monkeypatch, kind, failur
                 return json.dumps(dict(primary='W7' if failure == 'filter' else '', why='筛选'))
             if prompt == material_agent.BRIEF:
                 return json.dumps(dict(brief='回应进展', why='已取得消息'))
-            if prompt == pipeline.INFORMATION_PROMPT.read_text(encoding='utf-8'):
+            if prompt.startswith(pipeline.INFORMATION_PROMPT.read_text(encoding='utf-8')[:25]):
                 events.append('review')
                 response = json.loads(messages[1]['content'])
                 assert response['replies'] == ['初稿']

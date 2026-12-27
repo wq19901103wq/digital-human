@@ -266,6 +266,7 @@ def test_review_repair_end_to_end_and_threshold_alignment(env, monkeypatch, kind
     events = []
     draft_texts = []
     models_used = []
+    review_systems = []
 
     class Logic:
         def __init__(self, *args):
@@ -295,10 +296,11 @@ def test_review_repair_end_to_end_and_threshold_alignment(env, monkeypatch, kind
                 if outcome in ('revised_accept', 'pointwise_block'):
                     return json.dumps(dict(replies=['好泡', '修好的泡']))
                 return json.dumps(dict(replies=['好泡', '仍有问题']))
-            if system == pipeline.INFORMATION_PROMPT.read_text(encoding='utf-8'):
+            if system.startswith(pipeline.INFORMATION_PROMPT.read_text(encoding='utf-8')[:25]):
                 body = json.loads(messages[1]['content'])
                 texts = body['replies']
                 draft_texts.append(tuple(texts))
+                review_systems.append(system)
                 checks = []
                 for t in texts:
                     bad = '坏泡' in t or '问题' in t
@@ -356,6 +358,7 @@ def test_review_repair_end_to_end_and_threshold_alignment(env, monkeypatch, kind
     assert draft_texts[0] == ('好泡', '坏泡改')  # 初审对象是选稿选中的那份
     focus_models = [m for m, sysm in models_used if sysm.startswith(material_agent.CURRENT_TURN)]
     assert focus_models and all(m == 'material-only-model' for m in focus_models)
+    assert review_systems and all('追问口径补充' in rs for rs in review_systems)
     assert gen_client_model != 'material-only-model'
     assert any(sysm.startswith(_REPAIR_SYSTEM_PREFIX) and m == gen_client_model for m, sysm in models_used)
 
@@ -381,3 +384,50 @@ def test_generate_invalid_json_retry_includes_feedback(monkeypatch, review_repai
         assert calls[1][1] == {'role': 'assistant', 'content': '裸文本回复'}
     else:
         assert calls[1] == calls[0]
+
+
+def test_question_discipline_in_base_and_revision_system_and_brief_guard():
+    from src.generator.context import persona as pm
+    Builder = pm.PersonaPromptBuilder
+    builder = object.__new__(Builder)
+    for attr, val in (('_context_bot_history', None), ('_context_identity', ''), ('identity', None),
+                      ('_unread_identity', None), ('_group_participation', ''), ('_persona', 'PERSONA\n<output_schema>{}</output_schema>'),
+                      ('_context_quote', None), ('_group_system', False), ('_group_draft_hints', None),
+                      ('_group_current_last', False)):
+        setattr(builder, attr, val)
+    builder._confirmed_aliases_layer = lambda *a: ''
+    builder._wiki_corrections_layer = lambda *a: ''
+    builder.scenario_layer = lambda case: ''
+    case = {'chat_type': 'group', 'context': [{'sender': '甲', 'text': '嗨', 'is_self': False}]}
+    m = Builder.build_messages(builder, case, '', False,
+                               draft_material={'quality_prompts': True, 'materials': {'last_self_question': '互相收割啥'}})
+    sys_part = m[0]['content']
+    pre = sys_part.split('<output_schema>')[0]
+    assert pm.QUESTION_DISCIPLINE.strip() in pre and '本人最近已问过：「互相收割啥」' in pre
+    # revision doc slices before <output_schema> and must retain both constraints
+    assert pm.QUESTION_DISCIPLINE.strip() in pre
+
+    assert material_agent.is_question_text('互相收割啥') is False
+    assert material_agent.is_question_text('这是哪位？') is True
+    assert material_agent.is_question_text('有视频吗') is True
+
+    agent = object.__new__(material_agent.DistilledMaterialAgent)
+    agent.prompts = {'brief_prompt': 'BP'}
+    agent.cfg = {'quality_fixes': True}
+    agent.retrieval = {'interrupted_at': None, 'issues': []}
+    captured = {}
+    def ask(stage, prompt, payload, valid, deadline):
+        captured['valid'] = valid
+        captured['prompt'] = prompt
+        return {'brief': '顺着对方调侃表态即可'}
+    agent.ask = ask
+    agent.handoff(dict(topic='t', last_sent='这是哪位'), {}, None)
+    v = captured['valid']
+    assert v({'brief': '顺着对方接'}) is True
+    assert v({'brief': '可以追问他是谁？'}) is False
+    assert v({'brief': '建议追问具体原因'}) is False
+    assert '绝不写追问建议或问句' in captured['prompt']
+
+    agent.cfg = {'quality_fixes': False}
+    agent.handoff(dict(topic='t'), {}, None)
+    assert captured['valid']({'brief': '可追问他是谁？'}) is True
