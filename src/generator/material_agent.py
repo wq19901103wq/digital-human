@@ -113,14 +113,14 @@ class MaterialAgent(GroupStrategyEngine):
                 result = json.loads(raw)
             except ValueError:
                 result = None
-            if (self.recover and isinstance(result, dict)
-                    and (not isinstance(result.get('why'), str) or not result['why'].strip()) and valid(result)):
-                self.issue(stage, 'missing_reason', 'unknown')
-                result['why'] = '模型未提供理由'
-            if (isinstance(result, dict) and isinstance(result.get('why'), str)
-                    and result['why'].strip() and valid(result)):
-                tracing.note('material_decision', dict(stage=stage, result=result))
-                return result
+            if isinstance(result, dict):
+                reason = isinstance(result.get('why'), str) and result['why'].strip()
+                if (reason or self.recover) and valid(result):
+                    if not reason:
+                        self.issue(stage, 'missing_reason', 'unknown')
+                        result['why'] = '模型未提供理由'
+                    tracing.note('material_decision', dict(stage=stage, result=result))
+                    return result
             if self.recover:
                 self.issue(stage, 'invalid_action' if isinstance(result, dict) else 'invalid_response', 'unknown')
             detail = dict(response=raw[:600]) if self.distilled else {}
@@ -745,6 +745,8 @@ class DistilledMaterialAgent(TurnMaterialAgent):
             if self.recover:
                 self.issue('revision', 'invalid_response', 'unknown')
             return 'unverified'
+        if self.recover and not self.cfg.get('legacy_edit_review'):
+            return 'pair'
         comparison = dict(chat=doc['chat'], target=doc['topics'][0], evidence=doc['records'],
                           previous=previous, revision=proposal['replies'])
         try:

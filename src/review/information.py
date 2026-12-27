@@ -16,7 +16,7 @@ class DraftRejected(RuntimeError):
 def review_information(case, replies, client, *, remaining, web_enabled, tool_results=(),
                        people_material=(), self_profile_material=(), speaker_identity=None,
                        information_preparation='', previous_checks=(), prompt=None, check=None,
-                       chat=None, trace=_trace):
+                       chat=None, trace=_trace, clean_retry=False):
     """Review one draft against the supplied evidence without executing any tools."""
     if prompt is None:
         prompt = INFORMATION_PROMPT.read_text(encoding='utf-8')
@@ -107,6 +107,11 @@ def review_information(case, replies, client, *, remaining, web_enabled, tool_re
                 record.result['parsed'] = result
                 return result
             record.status = 'invalid'
+        if clean_retry and value is None:
+            turns = [dict(role='system', content=prompt +
+                     f'\n上次输出不是合法 JSON。重新输出 checks 数组，共 {len(replies)} 项。每项内写完 decision 与 reason 再写下一项。'),
+                     turns[1]]
+            continue
         turns.extend([dict(role='assistant', content=raw), dict(role='user',
             content='核对无效。' + history_notice + '按原顺序逐条核对全部 replies，reply 须逐字相同；只返回 checks JSON。每条 evidence 引用本轮 source_id 和其中逐字存在的原话，不能引用草稿、此前核对或其他材料。每条 analysis 非空，合计不超过1800字；accept 理由为空，revise 理由非空且合计不超过800字。')])
     raise DraftRejected('已有信息核对连续两次无效')

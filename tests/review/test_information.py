@@ -44,6 +44,17 @@ def test_invalid_evidence_stops_after_retry(source, quote):
     assert client.chat.call_count == 2
 
 
+def test_malformed_review_retries_original_bubbles_without_copying_broken_json():
+    client = Mock()
+    rows = [check('一', 'context:0', '问题'), check('二', 'context:0', '问题', '重复提问')]
+    client.chat.side_effect = ['{"checks":[{},{}],"decision":"accept"},{}]}', json.dumps(dict(checks=rows))]
+    result = review_information(dict(context=[dict(text='问题')]), ['一', '二'], client,
+                                remaining=0, web_enabled=False, clean_retry=True)
+    first, retry = [call.args[0] for call in client.chat.call_args_list]
+    assert len(retry) == 2 and retry[1] == first[1] and '共 2 项' in retry[0]['content']
+    assert result['decision'] == 'revise'
+
+
 def test_frozen_prompt_and_background_provenance_survive_retry():
     client = Mock()
     rows = [check('一', 'background:0', '背景'), check('二', 'self_profile:0', '档案')]

@@ -363,22 +363,29 @@ def test_distillation_isolated_from_search_and_rejected_material(choose):
         assert engine.retrieval['completion'] == 'enough' and engine.brief == '回应进展'
 
 
-def test_low_score_edit_cannot_erase_a_useful_detail_from_the_first_draft():
+@pytest.mark.parametrize('engine_type,legacy', [(agent.DistilledMaterialAgent, True),
+    (agent.ReviewableMaterialAgent, True), (agent.ReviewableMaterialAgent, False)])
+def test_only_frozen_older_edits_call_an_extra_model(engine_type, legacy):
     def chat(turns, timeout):
         if turns[0]['content'] == agent.PRESERVE:
+            assert legacy
             data = json.loads(turns[1]['content'])
             assert data['previous'] == [['周一就能申请了']]
             return json.dumps(dict(lost=True, why='删去了开放时间'))
         return json.dumps(dict(keep=False, replies=['方案挺好'], source='C1', evidence='方案', phrase='方案'))
 
-    engine = agent.DistilledMaterialAgent(make_cfg(), chat_fn=chat, score_fn=lambda *_: .001,
-                                         search_fn=lambda *_: [])
+    scores = iter([.001, .9])
+    engine = engine_type(make_cfg(legacy_edit_review=legacy), chat_fn=chat, score_fn=lambda *_: next(scores),
+                         search_fn=lambda *_: [])
     engine.brief = '开放时间'
     plan = dict(prompt=dict(make_t_body(), focus=focus()), binding=dict(D=dict(
                 target=dict(line=3, topic='方案'), keep=['W1'])))
     pool = dict(W1=dict(source='web', data=dict(excerpt='周一开放申请')))
     answer, info = engine.revise(make_row(), plan, pool, ['周一就能申请了'], None)
-    assert answer == ['周一就能申请了'] and info['selected_n'] == 0 and info['attempts_n'] == 4
+    if legacy:
+        assert answer == ['周一就能申请了'] and info['selected_n'] == 0 and info['attempts_n'] == 4
+    else:
+        assert answer == ['方案挺好'] and info['selected_n'] == 1 and info['attempts_n'] == 2
 
 
 def test_reviewable_missing_reason_does_not_restart_search_or_discard_a_valid_selection():

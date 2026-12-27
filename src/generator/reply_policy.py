@@ -18,7 +18,9 @@ from .scopes import online_candidate_scope
 # Only this exact extension adds forced historical drafts to the frozen live path.
 _PRE_DRAFT_RUNTIME = '7d1c23a190e409539baae511da3c6be47a6cd2a194b5323b765617135745af33'
 _DRAFT_RUNTIME = 'f2cd957578e22a23503587c2e2e4f71d73f7998a774f0fe7c7670e4a82db78f9'
-_RECOVERY_RUNTIME = '3ebf703e1fe48bba4a1c9a708b0255c9a879300d0441c7eae565e7b32d91b995'
+_RECOVERY_RUNTIME = 'ff7fab1817be3be1d5cd8f61e24b8d92ffe588cae7e26d432d2e44122058a24d'
+_PRE_RETRY_RUNTIME = '1831ec688d37a103f00245edecd59e08330c2c31a923511653960d590c8cef48'
+_EDIT_REVIEW_RUNTIME = '3ebf703e1fe48bba4a1c9a708b0255c9a879300d0441c7eae565e7b32d91b995'
 _PRE_ACCESS_RUNTIME = 'ecb23e7088ed50c490c2bbd31a349746184ca2b51b8f4f067b789532364c72a5'
 _DISTILLED_RUNTIME = '369547c0635d7dbfbbef1213b3ba14f56ae28da7a45e64c5094334c7565a62e9'
 _TURN_RUNTIME = '67fec561f2d0848155239c7e8aa0f7b829b88d2dacc3f28a681b411049537b84'
@@ -112,23 +114,16 @@ def resolve(config, settings, *, initializing=False):
     if logic != ('context_logic' in switches) or (logic and (
             set(switches) - {'enabled', 'context_logic', 'example_instruction'} or policy['edit_chats'])):
         raise ConfigError('单话题资料获取与逻辑 JEV 需要独立的示例排序配置')
-    if runtime == _RECOVERY_RUNTIME and policy.get('runtime_sha256') == _PRE_ACCESS_RUNTIME:
-        runtime = _PRE_ACCESS_RUNTIME
-    if runtime == _RECOVERY_RUNTIME and policy.get('material_agent') != 'adaptive-v4' and policy.get('runtime_sha256') in (
-            _PRE_DRAFT_RUNTIME, _DRAFT_RUNTIME, _RETRIEVAL_RUNTIME, _QUERY_RUNTIME, _AGENT_RUNTIME,
-            _LOGIC_RUNTIME, _ADAPTIVE_RUNTIME, _TURN_RUNTIME, _DISTILLED_RUNTIME):
-        runtime = _DISTILLED_RUNTIME
-    if runtime == _DISTILLED_RUNTIME and policy.get('material_agent') != 'adaptive-v3' and policy.get('runtime_sha256') in (
-            _PRE_DRAFT_RUNTIME, _DRAFT_RUNTIME, _RETRIEVAL_RUNTIME, _QUERY_RUNTIME, _AGENT_RUNTIME,
-            _LOGIC_RUNTIME, _ADAPTIVE_RUNTIME, _TURN_RUNTIME):
-        runtime = _TURN_RUNTIME
-    if runtime == _TURN_RUNTIME and policy.get('material_agent') != 'adaptive-v2' and policy.get('runtime_sha256') in (
-            _PRE_DRAFT_RUNTIME, _DRAFT_RUNTIME, _RETRIEVAL_RUNTIME, _QUERY_RUNTIME, _AGENT_RUNTIME,
-            _LOGIC_RUNTIME, _ADAPTIVE_RUNTIME):
-        runtime = _ADAPTIVE_RUNTIME
-    if runtime == _ADAPTIVE_RUNTIME and policy.get('material_agent') != 'adaptive-v1' and policy.get('runtime_sha256') in (
-            _PRE_DRAFT_RUNTIME, _DRAFT_RUNTIME, _RETRIEVAL_RUNTIME, _QUERY_RUNTIME, _AGENT_RUNTIME, _LOGIC_RUNTIME):
-        runtime = _LOGIC_RUNTIME
+    frozen = policy.get('runtime_sha256')
+    if runtime == _RECOVERY_RUNTIME and frozen in (_PRE_ACCESS_RUNTIME, _EDIT_REVIEW_RUNTIME, _PRE_RETRY_RUNTIME):
+        runtime = frozen
+    for current, mode, previous in (
+            (_RECOVERY_RUNTIME, 'adaptive-v4', _DISTILLED_RUNTIME),
+            (_DISTILLED_RUNTIME, 'adaptive-v3', _TURN_RUNTIME),
+            (_TURN_RUNTIME, 'adaptive-v2', _ADAPTIVE_RUNTIME),
+            (_ADAPTIVE_RUNTIME, 'adaptive-v1', _LOGIC_RUNTIME)):
+        if runtime == current and frozen and frozen != current and policy.get('material_agent') != mode:
+            runtime = previous
     if runtime == _LOGIC_RUNTIME and not logic and policy.get('runtime_sha256') in (
             _PRE_DRAFT_RUNTIME, _DRAFT_RUNTIME, _RETRIEVAL_RUNTIME, _QUERY_RUNTIME, _AGENT_RUNTIME):
         runtime = _AGENT_RUNTIME
