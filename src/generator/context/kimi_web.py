@@ -15,6 +15,12 @@ import uuid
 PROVIDER = 'kimi-code-v1'
 
 
+class ServiceError(OSError):
+    def __init__(self, status):
+        self.status = status
+        super().__init__(f'Kimi Code HTTP {status}')
+
+
 def _python():
     cli = shutil.which('kimi') or Path.home() / '.local/bin/kimi'
     return Path(cli).resolve().with_name('python')
@@ -28,8 +34,12 @@ def _request(operation, value, timeout):
                                 env={k: os.environ[k] for k in ('HOME', 'PATH', 'LANG', 'TMPDIR',
                                      'SSL_CERT_FILE', 'KIMI_SHARE_DIR') if k in os.environ})
         data = json.loads(result.stdout)
+    except subprocess.TimeoutExpired as exc:
+        raise TimeoutError('Kimi Code transport timeout') from exc
     except (subprocess.SubprocessError, OSError, ValueError) as exc:
         raise OSError('Kimi Code transport failed') from exc
+    if isinstance(data, dict) and type(data.get('http_status')) is int and 400 <= data['http_status'] < 600:
+        raise ServiceError(data['http_status'])
     if not isinstance(data, str):
         raise ValueError('Invalid Kimi Code response')
     return data
@@ -99,6 +109,10 @@ async def _invoke(operation, value):
     call = ToolCall(id='call_' + uuid.uuid4().hex,
                     function=ToolCall.FunctionBody(name=tool.name, arguments=json.dumps(args)))
     result = (await tools.handle(call)).return_value
+    if result.is_error:
+        status = re.search(r'\bStatus: ([45]\d\d)\b', result.message)
+        if status:
+            return dict(http_status=int(status[1]))
     if result.is_error or not isinstance(result.output, str):
         raise RuntimeError('Kimi Code web tool failed')
     return result.output

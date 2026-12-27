@@ -33,3 +33,11 @@ def test_public_search_and_remote_fetch():
     assert results and any('pathlib' in r['title'].lower() for r in results)
     url = next(r['url'] for r in results if GroupStrategyRunner.eligible_url(r['url']))
     assert len(kimi_web.browse(url, 40).strip()) > 80
+
+
+def test_fetch_service_http_status_is_not_page_text(monkeypatch):
+    monkeypatch.setattr(subprocess, 'run', lambda *args, **kwargs:
+                        subprocess.CompletedProcess([], 0, stdout='{"http_status":403}'))
+    with pytest.raises(kimi_web.ServiceError) as exc:
+        kimi_web.browse('https://example.org/watch?id=1', 10)
+    assert exc.value.status == 403

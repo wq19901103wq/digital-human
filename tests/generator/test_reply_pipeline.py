@@ -62,7 +62,7 @@ def test_same_requests_and_review_through_both_entry_points(env, monkeypatch, ki
     calls = []
     output = ['新方案版本1'] if multi else ['新方案版本0'] if kind == 'group' else ['换一个回答']
     query = 'Python 3.12 pathlib.Path / API'
-    url = 'https://example.org/docs'
+    url = 'https://example.org/docs?part=1&lang=zh%2DCN'
     page = '新方案提供了全新的路径查询方式。'
 
     def search(q, timeout):

@@ -16,7 +16,7 @@ from src.review import INFORMATION_PROMPT, review_information
 from .context import kimi_web
 from .group_strategy import GroupStrategyEngine
 from .private_strategy import PrivateStrategyRunner
-from .reply_policy import resolve
+from .reply_policy import _RETRIEVAL_RUNTIME, resolve
 from .strategy_history import StrategyHistory
 
 
@@ -130,6 +130,7 @@ class ReplyPipeline:
 
             if 'prompts' in cfg:
                 budget = cfg.get('wall_budget_seconds', 300)
+                cfg['legacy_browse'] = self.policy['runtime_sha256'] == _RETRIEVAL_RUNTIME
                 engine = GroupStrategyEngine(cfg, chat_fn=chat, score_fn=score,
                                              search_fn=kimi_web.search if self.web else None,
                                              browse_fn=kimi_web.browse if self.web else None,

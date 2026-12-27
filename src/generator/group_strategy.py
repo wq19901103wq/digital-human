@@ -8,6 +8,7 @@ import unicodedata
 from urllib.parse import urlsplit
 
 from src import tracing
+from src.generator.context.kimi_web import ServiceError
 from src.llm import LLMError
 from src.share.memory.wiki_library import valid_arguments
 
@@ -100,7 +101,7 @@ class GroupStrategyRunner:
             return False
         return bool(u.scheme in ('https', 'http') and re.fullmatch(r'[\w.-]+\.[a-zA-Z]{2,}', u.netloc, re.ASCII)
                     and not u.netloc.endswith(('.local', '.test', '.internal', '.localhost'))
-                    and not u.query and not u.fragment and not re.search(r'[\s\\]', url))
+                    and not re.search(r'[\s\\]', url))
 
     @staticmethod
     def parts(text: str) -> list[str]:
@@ -414,10 +415,14 @@ class GroupStrategyEngine:
     def _browse(self, url, deadline):
         counts = self.retrieval['sources']['browse']
         counts['calls'] += 1
-        clean_url = re.sub(r'\?refid=\d{1,12}$', '', url)
+        legacy = self.cfg.get('legacy_browse', False)
+        clean_url = re.sub(r'\?refid=\d{1,12}$', '', url) if legacy else url.split('#', 1)[0]
         if not GroupStrategyRunner.eligible_url(clean_url):
             counts['skipped'] += 1
             return 'ineligible', ''
+        if legacy and (urlsplit(clean_url).query or urlsplit(clean_url).fragment):
+            counts['skipped'] += 1
+            return 'legacy_query' if urlsplit(clean_url).query else 'legacy_fragment', ''
         if self._rem(deadline) < 10.0:
             raise BudgetExceeded('browse_url')
         if self.browse_fn is None:
@@ -425,6 +430,12 @@ class GroupStrategyEngine:
             return 'unavailable', ''
         try:
             body = self.browse_fn(clean_url, self._rem(deadline) - 6)
+        except ServiceError as exc:
+            counts['errors'] += 1
+            return f'http_{exc.status}', ''
+        except TimeoutError:
+            counts['errors'] += 1
+            return 'timeout', ''
         except (OSError, LookupError, ValueError):
             counts['errors'] += 1
             return 'transport_error', ''
@@ -482,7 +493,8 @@ class GroupStrategyEngine:
             chunks = {}
             if w['read'] or gap.get(tag, {}).get('read'):
                 status, body = self._browse(d['url'], deadline)
-                tracing.note('material_browse', dict(title=docs[i]['title'], status=status, chars=len(body)))
+                tracing.note('material_browse', dict(title=docs[i]['title'], site=docs[i]['site'], result_id=i,
+                             has_query=bool(urlsplit(d['url']).query), status=status, chars=len(body)))
                 page_status[tag] = status
                 if status == 'returned':
                     chunks['B'] = body

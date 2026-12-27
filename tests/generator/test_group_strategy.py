@@ -221,3 +221,33 @@ def test_stage_invalid_falls_back_to_base():
     assert replies == base and info['route'] == 'keep_invalid' and info['failed_stage'] == 'read'
 
 
+
+
+def test_browse_preserves_result_parameters_and_reports_unread_pages():
+    requests = []
+    engine = gs.GroupStrategyEngine(make_cfg(), chat_fn=None,
+        browse_fn=lambda url, timeout: requests.append(url) or 'body')
+    url = 'https://example.org/item?id=123&sort=asc'
+    assert engine._browse(url + '#top', None) == ('returned', 'body')
+    assert engine._browse('https://example.org/item?refid=5', None) == ('returned', 'body')
+    assert engine._browse('https://localhost/path?id=1', None) == ('ineligible', '')
+    assert engine._browse('https://user@example.org/path?id=1', None) == ('ineligible', '')
+    assert requests == [url, 'https://example.org/item?refid=5']
+    engine.cfg['legacy_browse'] = True
+    assert engine._browse(url, None) == ('legacy_query', '')
+    assert engine._browse('https://example.org/item?refid=5', None) == ('returned', 'body')
+    assert requests[2:] == ['https://example.org/item']
+    assert engine.retrieval['sources']['browse']['skipped'] == 3
+
+
+def test_browse_http_failure_timeout_and_empty_are_distinct():
+    def fetch(url, timeout):
+        if url.endswith('/video'):
+            raise gs.ServiceError(403)
+        if url.endswith('/slow'):
+            raise TimeoutError
+        return ' '
+    engine = gs.GroupStrategyEngine(make_cfg(), chat_fn=None, browse_fn=fetch)
+    for path, status in [('video', 'http_403'), ('slow', 'timeout'), ('empty', 'empty')]:
+        assert engine._browse('https://example.org/' + path, None) == (status, '')
+    assert engine.retrieval['sources']['browse'] == dict(calls=3, errors=2, hits=0, skipped=0, to_writer=0)
