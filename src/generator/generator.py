@@ -399,6 +399,7 @@ class ReplyGenerator:
             tracing.note("retrieval", {"enabled": False, "rendered": "(无)"})
             return "(无)"
         is_group = case.get("chat_type") == "group"
+        max_shots, budget = self._max_shots, self._budget
         group_selected = self._cfg.get('retriever', {}).get('reranker_scope') == 'group_selected_v1'
         reranker = self._reranker if is_group or not group_selected else None
         messages = case.get("context", [])
@@ -435,11 +436,14 @@ class ReplyGenerator:
                     query_text = turn_text(query_text)
                 retrieval['limit'] = 20
                 candidates = retriever.retrieve(query=query_text, context_logic=logic, **retrieval)
-                if example_filter:
+                if is_group and self.pipeline.direct_group_examples:
+                    max_shots, budget = 3, None
+                    rows, ranked = logic.rank(focused, candidates, max_shots)
+                elif example_filter:
                     rows, ranked = logic.rank(focused, candidates, len(candidates))
-                    rows = example_filter(focused, ranked, rows, self._max_shots)
+                    rows = example_filter(focused, ranked, rows, max_shots)
                 else:
-                    rows, ranked = logic.rank(messages[:target], candidates, self._max_shots)
+                    rows, ranked = logic.rank(messages[:target], candidates, max_shots)
                 selection_trace = dict(method='context_logic', target=target, ranked=ranked)
             elif self._learned is not None:
                 from .learned_selection import recall
@@ -470,7 +474,7 @@ class ReplyGenerator:
                                             retriever=retriever, check=check)
             else:
                 rows = rows[:self._max_shots]
-            block, ids = retriever.render_selected(rows, max_chars=self._budget)
+            block, ids = retriever.render_selected(rows, max_chars=budget)
             if self._builder.identity is not None:
                 block = self._builder.identity.examples(block, rows, ids)
             if is_group and self._example_instruction is not None:
@@ -484,7 +488,7 @@ class ReplyGenerator:
                 else:
                     block = mark_latest_example_turn(block)
             tracing.note("retrieval", {"enabled": True, "query": query_text, "selected_ids": ids,
-                                      "max_shots": self._max_shots, "char_budget": self._budget,
+                                      "max_shots": max_shots, "char_budget": budget,
                                       "rendered": block,
                                       **({'selection': selection_trace} if selection_trace or self._selection else {})})
             _logger.debug("风格召回 %d 条: %s", len(ids), ids)

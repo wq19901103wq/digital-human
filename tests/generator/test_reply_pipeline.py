@@ -666,3 +666,47 @@ def test_reviewable_drafts_must_pass_both_reviews(env, monkeypatch, kind, failur
         assert result['replies'] == (['初稿'] if p['decision'] == 'allow' else [])
     finally:
         live.close()
+
+
+@pytest.mark.parametrize('kind,legacy,hits', [
+    ('group', False, 20), ('group', False, 2), ('group', False, 0),
+    ('private', False, 20), ('group', True, 20)])
+def test_direct_group_examples_only_for_new_group(env, monkeypatch, kind, legacy, hits):
+    from types import SimpleNamespace
+    from src.generator.fewshot import context_logic
+    from src.generator.fewshot.session import RecallSession
+
+    source, config = setup_version(env, monkeypatch, kind, multi=True, web=True)
+    policy = config['reply_pipeline']
+    policy.update(material_agent='adaptive-v4', group=policy['private'])
+    if legacy:
+        policy['runtime_sha256'] = reply_policy._PRE_TOP3_RUNTIME
+    config['retriever'] = dict(enabled=True, context_logic={})
+    case = source.roles['development'][0]
+    rows = [dict(id=str(i), context=['很长的上文' * 1100], reply=[f'回复{i}']) for i in range(hits)]
+    filtered = []
+
+    def rank(context, recalled, count):
+        assert context == case['context'][:1] and recalled == rows
+        assert count == (hits if legacy or kind == 'private' else 3)
+        return list(reversed(recalled))[:count], []
+
+    def select(context, ranked, candidates, count):
+        filtered.append(len(candidates))
+        return []
+
+    monkeypatch.setattr(context_logic, 'ContextLogic', lambda *_: SimpleNamespace(rank=rank))
+    gen = ReplyGenerator(load_settings(), config, env.client, prompt_root=env.gdir,
+                         pool_path=source.directory / 'fewshot_pool.jsonl')
+    try:
+        monkeypatch.setattr(gen._retriever, 'retrieve', lambda **kw: rows[:kw['limit']])
+        monkeypatch.setattr(gen._retriever, 'render_selected', RecallSession.render)
+        block = gen._style_block(case, focus=dict(target=1, related=[]), example_filter=select)
+        if legacy or kind == 'private':
+            assert filtered == [hits] and not block
+        else:
+            assert not filtered
+            assert [item.split('"')[0] for item in block.split('<example id="')[1:]] == [
+                row['id'] for row in rows[::-1][:3]]
+    finally:
+        gen._retriever.close()

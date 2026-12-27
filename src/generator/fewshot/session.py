@@ -167,13 +167,13 @@ class RecallSession:
     def render_selected(
         self,
         rows: list[dict[str, Any]],
-        max_chars: int = 2500,
+        max_chars: int | None = 2500,
     ) -> tuple[str, list[str]]:
         from .rendering import render_selected
         return render_selected(self, rows, max_chars=max_chars)
 
     @staticmethod
-    def render(rows: list[dict[str, Any]], max_chars: int = 2500) -> tuple[str, list[str]]:
+    def render(rows: list[dict[str, Any]], max_chars: int | None = 2500) -> tuple[str, list[str]]:
         if not rows:
             return "", []
         parts = [
@@ -206,7 +206,7 @@ class RecallSession:
                     f"<message{sender_attr}>{xml_escape(str(message.get('text') or ''))}</message>"
                 )
             block.extend(["</response>", "</example>"])
-            if len("\n".join(parts + block)) > max_chars:
+            if max_chars is not None and len("\n".join(parts + block)) > max_chars:
                 break
             parts.extend(block)
             ids.append(row["id"])

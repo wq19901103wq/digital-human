@@ -18,7 +18,8 @@ from .scopes import online_candidate_scope
 # Only this exact extension adds forced historical drafts to the frozen live path.
 _PRE_DRAFT_RUNTIME = '7d1c23a190e409539baae511da3c6be47a6cd2a194b5323b765617135745af33'
 _DRAFT_RUNTIME = 'f2cd957578e22a23503587c2e2e4f71d73f7998a774f0fe7c7670e4a82db78f9'
-_RECOVERY_RUNTIME = 'd8c5812646578c9477b239a193c40adb61545051172261bddd9388ad2dcdafd8'
+_RECOVERY_RUNTIME = '1322dea6fd0cdb73c9b0953efdc24d7e87bc6e490a7f13273c17f38a0bf34eff'
+_PRE_TOP3_RUNTIME = 'd8c5812646578c9477b239a193c40adb61545051172261bddd9388ad2dcdafd8'
 _PRE_TITLE_RUNTIME = 'ff7fab1817be3be1d5cd8f61e24b8d92ffe588cae7e26d432d2e44122058a24d'
 _PRE_RETRY_RUNTIME = '1831ec688d37a103f00245edecd59e08330c2c31a923511653960d590c8cef48'
 _EDIT_REVIEW_RUNTIME = '3ebf703e1fe48bba4a1c9a708b0255c9a879300d0441c7eae565e7b32d91b995'
@@ -117,7 +118,7 @@ def resolve(config, settings, *, initializing=False):
         raise ConfigError('单话题资料获取与逻辑 JEV 需要独立的示例排序配置')
     frozen = policy.get('runtime_sha256')
     if runtime == _RECOVERY_RUNTIME and frozen in (
-            _PRE_ACCESS_RUNTIME, _EDIT_REVIEW_RUNTIME, _PRE_RETRY_RUNTIME, _PRE_TITLE_RUNTIME):
+            _PRE_ACCESS_RUNTIME, _EDIT_REVIEW_RUNTIME, _PRE_RETRY_RUNTIME, _PRE_TITLE_RUNTIME, _PRE_TOP3_RUNTIME):
         runtime = frozen
     for current, mode, previous in (
             (_RECOVERY_RUNTIME, 'adaptive-v4', _DISTILLED_RUNTIME),
