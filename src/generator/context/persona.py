@@ -308,7 +308,8 @@ class PersonaPromptBuilder:
             last_q = str((draft_material.get('materials') or {}).get('last_self_question') or '').strip()
             discipline = NO_AI_CLAIM + QUESTION_DISCIPLINE
             if last_q:
-                discipline += f'<question_discipline>本人最近已问过：「{last_q[:80]}」，本轮不要再发问追问。</question_discipline>\n'
+                discipline += (f'<question_discipline>本人最近已向对方发问：「{last_q[:80]}」。'
+               '若对方尚未回答该问且你也不是在接新话头，本轮避免继续索答或追问。</question_discipline>\n')
             marker = '<output_schema>'
             system = (system.replace(marker, discipline + marker, 1)
                       if marker in system else system + '\n' + discipline)

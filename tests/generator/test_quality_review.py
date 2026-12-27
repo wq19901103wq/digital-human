@@ -403,13 +403,15 @@ def test_question_discipline_in_base_and_revision_system_and_brief_guard():
                                draft_material={'quality_prompts': True, 'materials': {'last_self_question': '互相收割啥'}})
     sys_part = m[0]['content']
     pre = sys_part.split('<output_schema>')[0]
-    assert pm.QUESTION_DISCIPLINE.strip() in pre and '本人最近已问过：「互相收割啥」' in pre
+    assert pm.QUESTION_DISCIPLINE.strip() in pre and '互相收割啥' in pre and '避免继续索答' in pre
     # revision doc slices before <output_schema> and must retain both constraints
     assert pm.QUESTION_DISCIPLINE.strip() in pre
 
     assert material_agent.is_question_text('互相收割啥') is False
     assert material_agent.is_question_text('这是哪位？') is True
     assert material_agent.is_question_text('有视频吗') is True
+    assert material_agent.is_question_text('这不是很正常嘛') is False
+    assert material_agent.is_question_text('我也不知道呢') is False
 
     agent = object.__new__(material_agent.DistilledMaterialAgent)
     agent.prompts = {'brief_prompt': 'BP'}
@@ -425,8 +427,9 @@ def test_question_discipline_in_base_and_revision_system_and_brief_guard():
     v = captured['valid']
     assert v({'brief': '顺着对方接'}) is True
     assert v({'brief': '可以追问他是谁？'}) is False
-    assert v({'brief': '建议追问具体原因'}) is False
-    assert '绝不写追问建议或问句' in captured['prompt']
+    assert v({'brief': '建议追问具体原因'}) is True
+    assert v({'brief': '避免追问'}) is True  # 无问号不误拒正当表述
+    assert '不作为新话题' in captured['prompt']
 
     agent.cfg = {'quality_fixes': False}
     agent.handoff(dict(topic='t'), {}, None)

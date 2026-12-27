@@ -391,6 +391,7 @@ class AdaptiveMaterialAgent(MaterialAgent):
         return result
 
     def prepare(self, row, t_body, chat_list, deadline, ds_index):
+        self.last_self_question = ''
         focus = t_body['focus']
         target = chat_list[focus['target'] - 1]
         related = [m for m in chat_list if m['line'] in focus['related']]
@@ -607,7 +608,7 @@ def turn_text(text):
 
 def is_question_text(text):
     s = (text or '').strip()
-    return bool('?' in s or '？' in s or re.search(r'(吗|嘛|呢)\s*$', s))
+    return bool('?' in s or '？' in s or s.endswith('吗'))
 
 
 def clean_turn_text(text):
@@ -765,15 +766,15 @@ class DistilledMaterialAgent(TurnMaterialAgent):
             prompt = self.prompts.get('brief_prompt', BRIEF)
             if 'last_sent' in ctx:
                 if self.cfg.get('quality_fixes'):
-                    prompt += ('\nlast_sent 是本人最近发的话。若它是在向对方要答案，brief 只提示直接接话或陈述的意图方向，'
-                               '绝不写追问建议或问句。')
+                    prompt += ('\nlast_sent 是本人最近发的话（只作参考，不作为新话题）。若它是在向对方要答案，'
+                               'brief 只提示直接接话或陈述的意图方向，不写建议问法或问号。')
                 else:
                     prompt += ('\nlast_sent 是上一轮已发送的原话，只判断是否刚问过问题，不作为新话题。'
                                '若刚刚问过，在 brief 里提示不要连续发问，提供一种陈述或收住的接法。')
             brief = self.ask('brief', prompt, dict(**ctx, evidence=evidence),
                              lambda d: (isinstance(d.get('brief'), str) and bool(d['brief'].strip())
                                         and (not self.cfg.get('quality_fixes')
-                                             or not re.search(r'[?？]|追问', d['brief']))), deadline)
+                                             or not re.search(r'[?？]', d['brief']))), deadline)
         except (StageInvalid, BudgetExceeded) as exc:
             if not self.recover:
                 raise
