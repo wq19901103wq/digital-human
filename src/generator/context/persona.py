@@ -318,7 +318,9 @@ class PersonaPromptBuilder:
         )
         if draft_material and draft_material.get('direct_v3'):
             examples_xml = (style_block.rstrip() + '\n') if style_block.lstrip().startswith('<style_examples') else f"<style_examples>\n{style_block}\n</style_examples>\n"
-            system = f"{DIRECT_VOICE_RULES}\n{identity_rule}"
+            rules = (DIRECT_VOICE_RULES.replace('没想接可输出 {"replies": []}', '本次必须给出回复，不得输出空数组')
+                     if forced_reply else DIRECT_VOICE_RULES)
+            system = f"{rules}\n{identity_rule}"
             draft_material.update(system=system, references=examples_xml)
             user = identity_rule + source_instruction(case.get("context", [])) + conversation + examples_xml
             return [{"role": "system", "content": system}, {"role": "user", "content": user}]

@@ -18,7 +18,7 @@ from src.review import DraftRejected, INFORMATION_PROMPT, review_information
 from .context import kimi_web
 from .group_strategy import GroupStrategyEngine
 from .private_strategy import PrivateStrategyRunner
-from .reply_policy import (_FULL_TOP3_RUNTIME, _PRE_TITLE_RUNTIME, _PRE_TOP3_RUNTIME, _RECOVERY_RUNTIME,
+from .reply_policy import (_DIRECT_V3_RUNTIMES, _FULL_TOP3_RUNTIME, _PRE_TITLE_RUNTIME, _PRE_TOP3_RUNTIME,
                            _RETRIEVAL_RUNTIME, _REVIEW_REPAIR_RUNTIMES, _THREE_TURN_RUNTIMES, resolve)
 from .strategy_history import StrategyHistory
 
@@ -81,7 +81,7 @@ class ReplyPipeline:
         self.recover = mode == 'adaptive-v4'
         self.short_group_examples = self.recover and runtime in _THREE_TURN_RUNTIMES
         self.review_repair = self.recover and runtime in _REVIEW_REPAIR_RUNTIMES
-        self.direct_v3 = self.review_repair and runtime == _RECOVERY_RUNTIME
+        self.direct_v3 = self.review_repair and runtime in _DIRECT_V3_RUNTIMES
         if self.direct_v3:
             self.information_prompt = DIRECT_REVIEW_PROMPT
         elif self.review_repair:

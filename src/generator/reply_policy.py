@@ -18,9 +18,11 @@ from .scopes import online_candidate_scope
 # Only this exact extension adds forced historical drafts to the frozen live path.
 _PRE_DRAFT_RUNTIME = '7d1c23a190e409539baae511da3c6be47a6cd2a194b5323b765617135745af33'
 _DRAFT_RUNTIME = 'f2cd957578e22a23503587c2e2e4f71d73f7998a774f0fe7c7670e4a82db78f9'
-_RECOVERY_RUNTIME = '1d56b1376d73b6a1daf570ad70db8fe693be44f8173e2828077d2efa071ef53f'
+_DIRECT_V3_FIRST_RUNTIME = '1d56b1376d73b6a1daf570ad70db8fe693be44f8173e2828077d2efa071ef53f'
+_RECOVERY_RUNTIME = '4654ce7d125c9bcfc9d52e8b9c85b31177ae1c4c2312bf8bae7814870af1e9ac'
 _PRE_QUALITY_RUNTIME = '2698e4607afd05aa2758f9a5fea6b976d416ae498ea399c81e5b8902deb2ebb6'
 _QUALITY_QUESTION_RUNTIME = '3c71aef93639ac91aa383dfa81a620d50dce9685462f60bc687748ab92860f9c'
+_DIRECT_V3_RUNTIMES = (_RECOVERY_RUNTIME, _DIRECT_V3_FIRST_RUNTIME)
 _THREE_TURN_RUNTIMES = (_RECOVERY_RUNTIME, _QUALITY_QUESTION_RUNTIME, _PRE_QUALITY_RUNTIME)
 _REVIEW_REPAIR_RUNTIMES = (_RECOVERY_RUNTIME, _QUALITY_QUESTION_RUNTIME)
 _FULL_TOP3_RUNTIME = '1322dea6fd0cdb73c9b0953efdc24d7e87bc6e490a7f13273c17f38a0bf34eff'
@@ -135,7 +137,7 @@ def resolve(config, settings, *, initializing=False):
     frozen = policy.get('runtime_sha256')
     if runtime == _RECOVERY_RUNTIME and frozen in (
             _PRE_ACCESS_RUNTIME, _EDIT_REVIEW_RUNTIME, _PRE_RETRY_RUNTIME, _PRE_TITLE_RUNTIME, _PRE_TOP3_RUNTIME,
-            _FULL_TOP3_RUNTIME, _QUALITY_QUESTION_RUNTIME, _PRE_QUALITY_RUNTIME):
+            _FULL_TOP3_RUNTIME, _QUALITY_QUESTION_RUNTIME, _DIRECT_V3_FIRST_RUNTIME, _PRE_QUALITY_RUNTIME):
         runtime = frozen
     for current, mode, previous in _MATERIAL_FALLBACKS:
         if runtime == current and frozen and frozen != current and policy.get('material_agent') != mode:
