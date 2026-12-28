@@ -21,7 +21,7 @@ from .context import kimi_web
 from .group_strategy import GroupStrategyEngine
 from .private_strategy import PrivateStrategyRunner
 from .reply_policy import (_DIRECT_V3_RUNTIMES, _DIRECT_V3_SECOND_RUNTIME, _FULL_TOP3_RUNTIME, _PEOPLE_WIKI_RUNTIMES,
-                           _BOUND_RUNTIME, _PRE_TITLE_RUNTIME, _PRE_TOP3_RUNTIME, _RECOVERY_RUNTIME, _RETRIEVAL_RUNTIME,
+                           _BOUND_RUNTIME, _RHYTHM_RUNTIME, _PRE_TITLE_RUNTIME, _PRE_TOP3_RUNTIME, _RECOVERY_RUNTIME, _RETRIEVAL_RUNTIME,
                            _REVIEW_REPAIR_RUNTIMES, _RHYTHM_V4_RUNTIMES, _THREE_TURN_RUNTIMES, _VOICE_V5_RUNTIME,
                            _VOICE_V6_RUNTIME, _VOICE_V7_RUNTIME, resolve)
 from .strategy_history import StrategyHistory
@@ -147,7 +147,7 @@ class ReplyPipeline:
         self.voice_v5 = self.people_wiki and runtime == _VOICE_V5_RUNTIME
         self.voice_v6 = self.people_wiki and runtime == _VOICE_V6_RUNTIME
         self.voice_v7 = self.people_wiki and runtime == _VOICE_V7_RUNTIME
-        self.bound_target = self.review_repair and runtime == _BOUND_RUNTIME
+        self.bound_target = self.review_repair and runtime in (_BOUND_RUNTIME, _RHYTHM_RUNTIME)
         self.orig_clean = self.bound_target or (self.review_repair and not self.direct_v3 and runtime == _RECOVERY_RUNTIME)
         if self.bound_target:
             self.information_prompt += (
@@ -208,6 +208,9 @@ class ReplyPipeline:
                 cfg['direct_v3'] = True
                 parts['orig_clean'] = True
                 cfg['bound_target'] = self.bound_target
+                if self.policy['runtime_sha256'] == _RHYTHM_RUNTIME:
+                    parts['message_rhythm'] = cfg['prompts'].get('message_rhythm')
+                    cfg['stop_repeated_edits'] = bool(parts['message_rhythm'])
             if self.rhythm_v4:
                 parts['rhythm_v4'] = True
                 parts['people_wiki'] = self.people_wiki
@@ -621,6 +624,8 @@ class ReplyPipeline:
                 '不新增事实，不连续追问，不顺着认领或默认自己是 AI。只输出 JSON 对象 {"replies":[...]}，'
                 '返回 1 到 3 条非空回复；若怎么改都不自然，可返回 {"replies": []} 放弃。'
             )
+            if parts.get('message_rhythm'):
+                system += '\n' + parts['message_rhythm']
         seen = {tuple(replies)}
         revised = []
         give_up = ''

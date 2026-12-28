@@ -383,6 +383,11 @@ class PersonaPromptBuilder:
         name = self.identity.name if self.identity is not None else ''
         id_line = (f'<identity>你是{name}，[本人]是你本人、[其他人]是聊天对象。</identity>\n' if name
                    else '<identity>[本人]是你本人、[其他人]是聊天对象。</identity>\n')
+        if rhythm := draft_material.get('message_rhythm'):
+            persona_text, count = re.subn(r'<message_rhythm>.*?</message_rhythm>',
+                lambda _: f'<message_rhythm>\n{rhythm}\n</message_rhythm>', persona_text, flags=re.S)
+            if count != 1:
+                raise ConfigError('expected one message_rhythm section in persona.md')
         system = id_line + persona_text.strip()
 
         ctx_recent = context[-8:]

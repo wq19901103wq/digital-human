@@ -885,6 +885,8 @@ def test_people_wiki_self_basic_excludes_residence(env, monkeypatch):
      dict(direct_v3=True, rhythm_v4=True, people_wiki=True, voice_v5=False, voice_v6=False, voice_v7=True, prompt='v7')),
     (reply_policy._RECOVERY_RUNTIME,
      dict(direct_v3=False, rhythm_v4=False, people_wiki=False, voice_v5=False, voice_v6=False, voice_v7=False, prompt='clean')),
+    (reply_policy._RHYTHM_RUNTIME,
+     dict(direct_v3=False, rhythm_v4=False, people_wiki=False, voice_v5=False, voice_v6=False, voice_v7=False, prompt='bound')),
     (reply_policy._BOUND_RUNTIME,
      dict(direct_v3=False, rhythm_v4=False, people_wiki=False, voice_v5=False, voice_v6=False, voice_v7=False, prompt='bound')),
 ])
@@ -972,3 +974,84 @@ def test_bound_writer_handles_no_other_speaker_without_target_instruction(env, m
     assert '我的上一句' not in calls['writer_users'][0].split('<unread>')[1].split('</unread>')[0]
     assert '只接 unread' not in calls['writer_systems'][0]
     assert 'conversation.target' not in calls['review_messages'][0][0]['content']
+
+
+@pytest.mark.parametrize('kind', ['group', 'private'])
+@pytest.mark.parametrize('runtime,configured,enabled', [
+    (reply_policy._RECOVERY_RUNTIME, ('group', 'private'), ()),
+    (reply_policy._BOUND_RUNTIME, ('group', 'private'), ()),
+    (reply_policy._implementation(), (), ()),
+    (reply_policy._implementation(), ('group',), ('group',)),
+    (reply_policy._implementation(), ('private',), ('private',)),
+    (reply_policy._implementation(), ('group', 'private'), ('group', 'private'))])
+def test_rhythm_reaches_writing_and_both_edits_only(env, monkeypatch, kind, runtime, configured, enabled):
+    from src.generator.context import persona
+
+    def review(n, body, system):
+        if n == 1:
+            src = body['conversation']['context'][-1]
+            return json.dumps(dict(checks=[dict(reply=t, decision='revise', reason='修改', analysis='核对',
+                evidence=[dict(source=src['source_id'], quote=_synthetic_quote(src['text']))])
+                for t in body['replies']]), ensure_ascii=False)
+
+    active = kind in enabled
+    _, config, calls, raw = _setup_harness(
+        env, monkeypatch, kind=kind, runtime_target=runtime, default_score=0.02, review_hook=review,
+        repair_hook=lambda s, u: json.dumps(dict(replies=['另一句'])))
+    if configured:
+        for side in configured:
+            cfg = config['reply_pipeline'][side]
+            cfg['prompts'] = dict(cfg['prompts'], message_rhythm='合成节奏' + side)
+        write_json(env.gdir / 'config.json', config)
+    live = DraftRuntime('draft-test', generator_ref='g-0001')
+    live.generator._builder._persona = ('\n'.join(a for a, _ in persona._CLEAN_PERSONA_REPLACEMENTS)
+        + '\n<message_rhythm>\n原节奏\n</message_rhythm>\n<tail>保留</tail>')
+    try:
+        live.draft(dict(request_id='rhythm', input=raw))
+    finally:
+        live.close()
+    for stage in ('writer_systems', 'revision_systems', 'repair_systems'):
+        assert calls[stage], stage
+        for prompt in calls[stage]:
+            assert prompt.count('合成节奏') == prompt.count('合成节奏' + kind) == int(active), stage
+            if stage != 'repair_systems':
+                assert prompt.count('原节奏') == int(not active)
+                assert prompt.count('<message_rhythm>') == 1 and '<tail>保留</tail>' in prompt
+    assert [json.loads(m[-1]['content'])['replies'] for m in calls['review_messages']] == [['好滴'], ['另一句']]
+    assert '合成节奏' not in str(calls['review_messages'])
+
+
+@pytest.mark.parametrize('value', ['  ', 12])
+def test_invalid_rhythm_rejected_before_writing(env, monkeypatch, value):
+    from src.infrastructure.config import ConfigError
+
+    _, config, _, _ = _setup_harness(env, monkeypatch, runtime_target=reply_policy._implementation())
+    config['reply_pipeline']['group']['prompts']['message_rhythm'] = value
+    with pytest.raises(ConfigError, match='message_rhythm'):
+        reply_policy.freeze(config)
+
+
+@pytest.mark.parametrize('runtime,attempts', [(reply_policy._BOUND_RUNTIME, 3), (reply_policy._implementation(), 2)])
+def test_repeated_revision_keeps_best_valid_draft(env, monkeypatch, runtime, attempts):
+    from src.generator.context import persona
+
+    def revise(system, user):
+        return json.dumps(dict(keep=False, replies=['周六去'], source='C1', evidence='周六', phrase='周六去'))
+
+    _, cfg, calls, raw = _setup_harness(
+        env, monkeypatch, first_replies=('周六去吧',), default_score=0.03,
+        score_map={('周六去',): 0.07}, strategy_hook=revise, runtime_target=runtime,
+        context_text=[('周六去不去', False)])
+    policy = cfg['reply_pipeline']['private']
+    policy['edits'] = 3
+    policy['prompts'] = dict(policy['prompts'], message_rhythm='合成节奏')
+    write_json(env.gdir / 'config.json', cfg)
+    live = DraftRuntime('draft-test', generator_ref='g-0001')
+    live.generator._builder._persona = ('\n'.join(a for a, _ in persona._CLEAN_PERSONA_REPLACEMENTS)
+                                        + '\n<message_rhythm>合成</message_rhythm>')
+    try:
+        live.draft(dict(request_id='repeat-edit', input=raw))
+    finally:
+        live.close()
+    assert len(calls['revision_systems']) == attempts
+    assert json.loads(calls['review_messages'][0][-1]['content'])['replies'] == ['周六去']

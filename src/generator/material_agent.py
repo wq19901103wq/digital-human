@@ -301,6 +301,8 @@ class MaterialAgent(GroupStrategyEngine):
                     except ValueError:
                         proposal = {}
                     kind = check_proposal(proposal, v)
+                    if kind == 'pair' and self.cfg.get('stop_repeated_edits') and proposal['replies'] in payload['previous']:
+                        kind = 'same'
                     if self.recover and kind in ('format', 'unverified'):
                         cause = 'unverified_evidence' if self.cfg.get('bound_target') and kind == 'unverified' else 'invalid_response'
                         self.issue('revision', cause, 'internal' if cause == 'unverified_evidence' else 'unknown')
