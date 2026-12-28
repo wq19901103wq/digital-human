@@ -28,6 +28,11 @@ UNREAD_IDENTITY_POLICY = "group-speaker-v1"
 QUESTION_DISCIPLINE = (
     "<question_discipline>接话优先直接给反应、判断或承接，少发问。只有缺少的信息确实会改变这次回应且上文无法判断时，才最多问一个简短必要的问题；不要一稿连问两问、不要追着对方要定义或用\"是A还是B\"盘问，也不要把 brief 里的问法照抄成回复。本约束优先于上文规则中的追问建议。</question_discipline>\n"
 )
+QUESTION_DISCIPLINE_V2 = (
+    "<question_discipline>默认直接给反应、看法或接梗，不向聊天对象提问要答案。对方只是在分享、吐槽、表态或开玩笑时，直接给态度；"
+    "当自己最近已经问过对方且对方还没回答时，本轮不再提问。缺少小细节也不靠盘问解决，可以给带保留的反应、只接最确定的一点，或者不回复。"
+    "不要写解释说明、总结或事实核对句，像本人平时随手打字那样说话。</question_discipline>\n"
+)
 NO_AI_CLAIM = (
     "<identity_boundary>参考示例只学措辞节奏，不照搬事实。对方拿 AI、机器人或傻 AI 调侃时，"
     "不要顺着认领或默认自己是 AI，可否认、回怼或直接接话内容。</identity_boundary>\n"
@@ -306,10 +311,16 @@ class PersonaPromptBuilder:
         )
         if quality_prompts:
             last_q = str((draft_material.get('materials') or {}).get('last_self_question') or '').strip()
-            discipline = NO_AI_CLAIM + QUESTION_DISCIPLINE
-            if last_q:
-                discipline += (f'<question_discipline>本人最近已向对方发问：「{last_q[:80]}」。'
-               '若对方尚未回答该问且你也不是在接新话头，本轮避免继续索答或追问。</question_discipline>\n')
+            if draft_material.get('quality_v2'):
+                v2 = QUESTION_DISCIPLINE_V2.rstrip('\n')
+                if last_q:
+                    v2 = v2.replace('</question_discipline>', f'（本人最近问过：「{last_q[:80]}」。先结合后文判断对方是否已回答，只有尚未回答时才不再追问。）</question_discipline>')
+                discipline = NO_AI_CLAIM + v2 + '\n'
+            else:
+                discipline = NO_AI_CLAIM + QUESTION_DISCIPLINE
+                if last_q:
+                    discipline += (f'<question_discipline>本人最近已向对方发问：「{last_q[:80]}」。'
+                       '若对方尚未回答该问且你也不是在接新话头，本轮避免继续索答或追问。</question_discipline>\n')
             marker = '<output_schema>'
             system = (system.replace(marker, discipline + marker, 1)
                       if marker in system else system + '\n' + discipline)

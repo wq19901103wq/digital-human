@@ -13,10 +13,19 @@ class DraftRejected(RuntimeError):
     pass
 
 
+def _unique_pairs(pairs):
+    out = {}
+    for k, v in pairs:
+        if k in out:
+            raise ValueError('duplicate JSON key')
+        out[k] = v
+    return out
+
+
 def review_information(case, replies, client, *, remaining, web_enabled, tool_results=(),
                        people_material=(), self_profile_material=(), speaker_identity=None,
                        information_preparation='', previous_checks=(), prompt=None, check=None,
-                       chat=None, trace=_trace, clean_retry=False):
+                       chat=None, trace=_trace, clean_retry=False, strict_json=False):
     """Review one draft against the supplied evidence without executing any tools."""
     if prompt is None:
         prompt = INFORMATION_PROMPT.read_text(encoding='utf-8')
@@ -81,7 +90,7 @@ def review_information(case, replies, client, *, remaining, web_enabled, tool_re
             if check is not None:
                 check()
             try:
-                value = json.loads(raw)
+                value = json.loads(raw, object_pairs_hook=_unique_pairs) if strict_json else json.loads(raw)
             except (TypeError, ValueError):
                 value = None
             checks = value.get('checks') if isinstance(value, dict) and set(value) == {'checks'} else None
@@ -111,6 +120,14 @@ def review_information(case, replies, client, *, remaining, web_enabled, tool_re
                 record.result['parsed'] = result
                 return result
             record.status = 'invalid'
+        if strict_json:
+            reason = ('上次输出不是合法 JSON 或含重复的键。' if value is None else
+                      f'上次结构未通过校验：checks 当前 {0 if not isinstance(checks, list) else len(checks)} 项（应恰好 {len(replies)} 项），'
+                      '或存在 reply 未逐字相同、evidence 未逐字出自来源、长度超限等问题。')
+            turns = [dict(role='system', content=prompt + '\n只输出一个合法 JSON 对象，顶层唯一键为 "checks"，不要重复任何键。'),
+                     dict(role='user', content=turns[1]['content'] + '\n\n' + reason +
+                          f'请重新只输出一个 {{"checks":[...]}} 对象，checks 恰好 {len(replies)} 项且顺序与 replies 一致。')]
+            continue
         if clean_retry and value is None:
             turns = [dict(role='system', content=prompt +
                      f'\n上次输出不是合法 JSON。重新输出 checks 数组，共 {len(replies)} 项。每项内写完 decision 与 reason 再写下一项。'),

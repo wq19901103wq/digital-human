@@ -690,9 +690,10 @@ class TurnMaterialAgent(AdaptiveMaterialAgent):
         value['doc']['chat'] = {k: v for k, v in value['doc']['chat'].items()
                                 if int(k[1:]) in keep_lines}
         value['doc']['brief'] = self.brief
-        value['system'] += '\n' + EDIT_FOCUS
-        if self.recover:
-            value['system'] += '\n' + TURN_CHECK
+        if not self.cfg.get('voice_v2'):
+            value['system'] += '\n' + EDIT_FOCUS
+            if self.recover:
+                value['system'] += '\n' + TURN_CHECK
         return value
 
 

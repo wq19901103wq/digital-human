@@ -17,6 +17,7 @@ from test_online_draft import env
 from test_reply_pipeline import Memory, setup_version
 
 _REPAIR_SYSTEM_PREFIX = '你是微信草稿修改器'
+_REPAIR_PREFIXES = (_REPAIR_SYSTEM_PREFIX, '你是本人微信回复的改稿助手')
 _ID = lambda xs: list(xs)
 
 
@@ -291,7 +292,7 @@ def test_review_repair_end_to_end_and_threshold_alignment(env, monkeypatch, kind
                 return json.dumps(dict(action='enough', why='聊天已够'))
             if system == material_agent.BRIEF:
                 return json.dumps(dict(brief='顺势接话', why='聊天足够'))
-            if system.startswith(_REPAIR_SYSTEM_PREFIX):
+            if system.startswith(_REPAIR_PREFIXES):
                 events.append('repair_draft')
                 if outcome in ('revised_accept', 'pointwise_block'):
                     return json.dumps(dict(replies=['好泡', '修好的泡']))
@@ -360,7 +361,7 @@ def test_review_repair_end_to_end_and_threshold_alignment(env, monkeypatch, kind
     assert focus_models and all(m == 'material-only-model' for m in focus_models)
     assert review_systems and all('追问口径补充' in rs for rs in review_systems)
     assert gen_client_model != 'material-only-model'
-    assert any(sysm.startswith(_REPAIR_SYSTEM_PREFIX) and m == gen_client_model for m, sysm in models_used)
+    assert any(sysm.startswith(_REPAIR_PREFIXES) and m == gen_client_model for m, sysm in models_used)
 
 
 @pytest.mark.parametrize('review_repair,expect_feedback', [(True, True), (False, False)])

@@ -569,10 +569,14 @@ class ReplyGenerator:
                     + json.dumps(draft_material['materials'], ensure_ascii=False))))
                 if getattr(self.pipeline, 'aligned', False):
                     from .material_agent import DRAFT_FOCUS, NATURAL_TURN
-                    if getattr(self.pipeline, 'recover', False):
+                    if draft_material.get('quality_v2'):
+                        messages[-2]['content'] = (
+                            '像本人平时随手发微信那样直接说：短、口语、有自己的态度或反应，不写总结、解释或事实核对句。'
+                            '别把对方刚说的意思换词还回去，别把资料写成摘要。\n' + messages[-2]['content'])
+                    elif getattr(self.pipeline, 'recover', False):
                         from .material_agent import TURN_CHECK
                         messages[-2]['content'] = TURN_CHECK + '\n' + messages[-2]['content']
-                    if getattr(self.pipeline, "distilled", False):
+                    if getattr(self.pipeline, "distilled", False) and not draft_material.get('quality_v2'):
                         messages[-2]["content"] = NATURAL_TURN + "\n" + messages[-2]["content"]
                     messages[-2]['content'] = DRAFT_FOCUS + '\n' + messages[-2]['content']
                     messages[-1]['content'] += ('\n本轮只接以下对象的这句话，允许不回复时也可收住。数据：'

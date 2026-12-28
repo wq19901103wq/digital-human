@@ -112,3 +112,29 @@ def test_repeated_invalid_history_quote_rejects_only_this_draft(quote):
                            web_enabled=False, tool_results=[dict(name='search_wiki', result={}),
                                dict(name='search_chat_history', result=dict(matches=[], fallback=dict(query='站台')))])
     assert client.chat.call_count == 2
+
+
+def test_strict_json_rejects_duplicate_checks_key_and_retries_cleanly():
+    good = json.dumps(dict(checks=[check('已到', 'context:0', '出发')]), ensure_ascii=False)
+    bad = good[:-1] + ',"checks":[]}'
+    calls = []
+    def chat(turns):
+        calls.append([t['role'] for t in turns])
+        return bad if len(calls) == 1 else good
+    reviewed = review_information(dict(context=[dict(text='出发')]), ['已到'], Mock(), remaining=0,
+                                  web_enabled=False, chat=chat, clean_retry=True, strict_json=True)
+    assert reviewed['decision'] == 'accept'
+    assert len(calls) == 2 and calls[1] == ['system', 'user']
+
+
+def test_strict_json_structure_failure_uses_clean_retry_without_bad_assistant():
+    good = json.dumps(dict(checks=[check('已到', 'context:0', '出发'), check('好', 'context:0', '出发')]), ensure_ascii=False)
+    calls = []
+    def chat(turns):
+        calls.append(turns)
+        return json.dumps(dict(checks=[check('已到', 'context:0', '出发')]), ensure_ascii=False)
+    case = dict(context=[dict(text='出发')])
+    with pytest.raises(DraftRejected):
+        review_information(case, ['已到', '好'], Mock(), remaining=0, web_enabled=False,
+                           chat=chat, clean_retry=True, strict_json=True)
+    assert len(calls) == 2 and all(t['role'] != 'assistant' for t in calls[1])
