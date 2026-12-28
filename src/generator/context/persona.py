@@ -338,6 +338,8 @@ class PersonaPromptBuilder:
             rules = (base_rules.replace('没想接可输出 {"replies": []}', '本次必须给出回复，不得输出空数组')
                      if forced_reply else base_rules)
             system = f"{rules}\n{identity_rule}"
+            if forced_reply:
+                system += '\n<force_reply>本次必须回复，replies 至少包含一条非空消息，不得返回空数组。</force_reply>'
             draft_material.update(system=system, references=examples_xml)
             user = identity_rule + source_instruction(case.get("context", [])) + conversation + examples_xml
             return [{"role": "system", "content": system}, {"role": "user", "content": user}]
