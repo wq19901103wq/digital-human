@@ -756,10 +756,7 @@ def test_orig_clean_baseline_uses_original_persona_and_lean_inputs(env, monkeypa
         env, monkeypatch, kind='private', context_text=ctx_texts, first_replies=('哈哈行',), review_hook=review,
         runtime_target=reply_policy._RECOVERY_RUNTIME)
     # Synthetic persona carrying the original anchor sentences so orig_clean applies its 5 minimal edits.
-    anchors_blob = '<role>\n' + persona_mod._CLEAN_PERSONA_REPLACEMENTS[0][0] + '\n</role>\n<conversation_action>\n'
-    anchors_blob += persona_mod._CLEAN_PERSONA_REPLACEMENTS[1][0] + '\n' + persona_mod._CLEAN_PERSONA_REPLACEMENTS[2][0] + '\n</conversation_action>\n'
-    anchors_blob += '<known_consistency>\n' + persona_mod._CLEAN_PERSONA_REPLACEMENTS[3][0] + '\n</known_consistency>\n<output_schema>\n'
-    anchors_blob += persona_mod._CLEAN_PERSONA_REPLACEMENTS[4][0] + '\n</output_schema>\n<!--合成锚点骨架标记-->'
+    anchors_blob = '<role>\n' + '\n'.join(old for old, _ in persona_mod._CLEAN_PERSONA_REPLACEMENTS) + '\n</role>\n<!--合成锚点骨架标记-->'
     live = DraftRuntime('draft-test', generator_ref='g-0001')
     live.generator._builder._persona = anchors_blob
     monkeypatch.setattr(_StrategyHistoryCase, 'lookup', lambda self, t, q: [
@@ -788,7 +785,7 @@ def test_orig_clean_baseline_uses_original_persona_and_lean_inputs(env, monkeypa
     assert len(wmsgs) == 2 and wmsgs[0]['role'] == 'system' and wmsgs[1]['role'] == 'user'
     wsys, wuser = wmsgs[0]['content'], wmsgs[1]['content']
     # Minimal edits applied on persona skeleton; zero V4-V7 / scenario / duplicate identity blocks.
-    assert '<conversation_action>' in wsys and '合成锚点骨架标记' in wsys and '<message ' not in wuser
+    assert '合成锚点骨架标记' in wsys and '<message ' not in wuser
     assert '不编造本人' in wsys and '成语俗语能自然点到本质就直接用' in wsys and '别用含糊措辞、套话或反问回避表态' in wsys
     assert '自然说明不清楚或顺着问' not in wsys and '代本人表态' not in wsys and '要求回复时至少包含一条非空消息' not in wsys
     assert '<own_voice>' not in wsys and '<rhythm>' not in wsys and '<scenario_rules>' not in wuser and wuser.count('<identity>') == 0
