@@ -256,11 +256,22 @@ class ReplyPipeline:
                 res = self.background.search(case, name, top_k=4, project_result=lambda item: item['card'])
                 used = 0
                 for c in (res.get('results') or []):
-                    s = json.dumps(c, ensure_ascii=False)
-                    if cards and used + len(s) > 1800:
+                    if isinstance(c, dict) and isinstance(c.get('facts'), list):
+                        facts = [f for f in c['facts'] if isinstance(f, dict) and f.get('kind') in ('relation', 'address')]
+                        if not facts:
+                            continue
+                        slim = dict(identities=[{k: per[k] for k in ('id', 'name', 'role') if k in per}
+                                               for per in (c.get('identities') or []) if isinstance(per, dict)],
+                                    facts=facts)
+                    else:
+                        slim = c
+                    s = json.dumps(slim, ensure_ascii=False)
+                    if cards and used + len(s) > 1600:
                         continue
-                    cards.append(c)
+                    cards.append(slim)
                     used += len(s)
+                    if len(cards) >= 3:
+                        break
             except Exception as exc:
                 errors.append('wiki:' + name + ':' + type(exc).__name__)
             peer_entry = dict(name=name, wiki_cards=cards,

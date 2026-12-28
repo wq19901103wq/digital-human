@@ -711,3 +711,27 @@ def test_people_real_content_string_passes_as_evidence(env, monkeypatch):
     finally:
         live.close()
     assert result['pipeline']['decision'] == 'allow'
+
+
+def test_people_wiki_filters_out_pure_attribute_cards(env, monkeypatch):
+    class FilterBg(_StubBackground):
+        def search(self, case, query, top_k=3, project_result=None):
+            items = [
+                {'card': {'facts': [{'kind': 'attribute', 'field': 'preference', 'value': '爱吃芒果'}], 'identities': []}},
+                {'card': {'facts': [{'kind': 'relation', 'predicate': '称呼', 'detail': '亲属称呼证据'}], 'identities': []}},
+            ]
+            return dict(results=[project_result(x) if project_result else x['card'] for x in items])
+
+    _, _, calls, raw = _setup_harness(env, monkeypatch, kind='private', first_replies=('好滴',))
+    monkeypatch.setattr(_StrategyHistoryCase, 'lookup', lambda self, t, q: [])
+    live = DraftRuntime('draft-test', generator_ref='g-0001')
+    try:
+        bg = FilterBg()
+        live.generator._background = bg
+        live.generator.pipeline.background = bg
+        live.draft(dict(request_id='fw1', input=raw))
+    finally:
+        live.close()
+    pc = json.loads(re.search(r'<people_context>\n(.*?)\n</people_context>', calls['writer_users'][-1], re.S).group(1))
+    cards = pc['peers'][0]['wiki_cards']
+    assert len(cards) == 1 and cards[0]['facts'][0]['kind'] == 'relation', f'纯属性卡未被过滤: {cards}'
