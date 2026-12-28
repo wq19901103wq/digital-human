@@ -761,13 +761,14 @@ def test_voice_v7_feature_rules_reach_writer_reviewer_and_repair(env, monkeypatc
         live.close()
     wsys = calls['writer_systems'][0]
     from src.generator.context import persona
-    for needle in ('确实，', '说实话，', '别为了显得有态度，给复述硬接一句评价', '杀鸡儆猴', '拿这么有名的开刀', '好上手', '装死', '真人表达更精炼'):
+    for needle in ('确实，', '说实话，', '别为了显得有态度，给复述硬接一句评价', '杀鸡儆猴', '拿这么有名的开刀', '产品测评腔', '真人表达更精炼'):
         assert needle in wsys, f'writer prompt missing feature rule: {needle}'
     assert '任何时候都不要写“确实”' not in wsys and '本人从来不用“确实”' not in wsys
     assert '本人从来不用“确实”' in persona.DIRECT_VOICE_RULES_V5
     assert '空泛的议论/捧场虚词壳' in persona.DIRECT_VOICE_RULES_V6
     assert seen_review_systems and '杀鸡儆猴' in seen_review_systems[0]
     assert '那确实肥' in seen_review_systems[0] and '拿这么有名的开刀' in seen_review_systems[0]
+    assert '整体在接话，不算复述' in seen_review_systems[0]
     assert '语气小词或开场虚词壳本身不作硬拦截理由' in seen_review_systems[0]
     assert '严禁以“换词复述”“没有新增信息/对话动作”判 revise' in seen_review_systems[0]
     assert '注明删虚词壳' not in seen_review_systems[0]
