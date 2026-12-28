@@ -761,7 +761,7 @@ def test_orig_clean_baseline_uses_original_persona_and_lean_inputs(env, monkeypa
     live.generator._builder._persona = anchors_blob
     monkeypatch.setattr(_StrategyHistoryCase, 'lookup', lambda self, t, q: [
         dict(text='老妈，这个视频太好笑了'), dict(text='我妈昨天去跳舞了'),
-        dict(text='哈哈，老妈说的对'), dict(text='老妈她今天不想出门'),
+        dict(text='哈哈，老妈说的对'), dict(text='老妈今天又买了菜'),
         dict(text='老妈你辛苦了'), dict(text='老妈，晚上吃啥'),
     ] if t == 'self' else [])
     try:
@@ -786,13 +786,15 @@ def test_orig_clean_baseline_uses_original_persona_and_lean_inputs(env, monkeypa
     wsys, wuser = wmsgs[0]['content'], wmsgs[1]['content']
     # Minimal edits applied on persona skeleton; zero V4-V7 / scenario / duplicate identity blocks.
     assert '合成锚点骨架标记' in wsys and '<message ' not in wuser
-    assert '不编造本人' in wsys and '成语俗语能自然点到本质就直接用' in wsys and '别用含糊措辞、套话或反问回避表态' in wsys
+    assert '不编造本人' in wsys and '直接给本人的反应、看法或判断，不要换词复述' in wsys and '别用含糊措辞、套话或反问回避表态' in wsys
+    assert '成语俗语' not in wsys
     assert '自然说明不清楚或顺着问' not in wsys and '代本人表态' not in wsys and '要求回复时至少包含一条非空消息' not in wsys
     assert '<own_voice>' not in wsys and '<rhythm>' not in wsys and '<scenario_rules>' not in wuser and wuser.count('<identity>') == 0
     for leak in ('杀鸡儆猴', '那确实肥', '拿这么有名的开刀', '公告送达都上了'):
         assert leak not in wsys and leak not in seen_review_systems[0]
     # Review uses original INFORMATION_PROMPT abstract rule 3.
     assert seen_review_systems and '换词交还对方' in seen_review_systems[0] and '只硬查这两类' not in seen_review_systems[0]
+    assert '是不肯让步还是重罚' not in seen_review_systems[0]
     # Lean history (last 16), short stamps, no boilerplate.
     assert '首次观察时间' not in wuser and '发送时间未知' not in wuser and boiler not in wuser
     h_block = wuser.split('<history>\n', 1)[1].split('\n</history>', 1)[0]
@@ -805,7 +807,7 @@ def test_orig_clean_baseline_uses_original_persona_and_lean_inputs(env, monkeypa
     ah = wuser.split('<address_hint>\n', 1)[1].split('\n</address_hint>', 1)[0]
     ah_items = [line[2:] for line in ah.splitlines() if line.startswith('- ')]
     assert len(ah_items) == 3 and all(pipeline.ReplyPipeline._DIRECT_ADDRESS_RE.match(x) for x in ah_items)
-    assert '我妈昨天去跳舞了' not in ah and '老妈她今天不想出门' not in ah
+    assert '我妈昨天去跳舞了' not in ah and '老妈今天又买了菜' not in ah
 
 
 def test_plain_examples_text_renders_lines_and_separator_without_xml():
@@ -817,7 +819,7 @@ def test_plain_examples_text_renders_lines_and_separator_without_xml():
            '<response><message identity="本人">吃过了</message></response></example></style_examples>')
     out = PersonaPromptBuilder._plain_examples_text(xml)
     assert '最近忙啥呢' in out and '甲：最近忙啥呢' in out
-    assert '本人当时回复：忙加班\n你呢' in out and '\n\n---\n\n' in out and '乙：吃饭了没' in out
+    assert '本人当时回复：\n本人：忙加班\n本人：你呢' in out and '\n\n---\n\n' in out and '乙：吃饭了没' in out
     assert '<message' not in out and '<example' not in out and 'purpose' not in out
 
 
@@ -908,7 +910,7 @@ def test_reply_pipeline_runtime_flag_isolation(monkeypatch, runtime, expected):
         assert rp.information_prompt == want_prompt
     elif expected['prompt'] == 'clean':
         assert '换词交还对方' in rp.information_prompt
-        assert all(x not in rp.information_prompt for x in ('杀鸡儆猴', '那确实肥', '拿这么有名的开刀'))
+        assert all(x not in rp.information_prompt for x in ('杀鸡儆猴', '那确实肥', '拿这么有名的开刀', '是不肯让步还是重罚'))
     else:
         assert rp.information_prompt not in (pipeline.DIRECT_REVIEW_PROMPT_V4, pipeline.DIRECT_REVIEW_PROMPT_V5,
                                              pipeline.DIRECT_REVIEW_PROMPT_V6, pipeline.DIRECT_REVIEW_PROMPT_V7)

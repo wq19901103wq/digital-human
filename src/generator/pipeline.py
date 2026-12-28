@@ -153,7 +153,7 @@ class ReplyPipeline:
                                        else (DIRECT_REVIEW_PROMPT_V6 if self.voice_v6
                                              else (DIRECT_REVIEW_PROMPT_V5 if self.voice_v5
                                                    else (DIRECT_REVIEW_PROMPT_V4 if self.rhythm_v4 else DIRECT_REVIEW_PROMPT))))
-        elif self.review_repair:
+        elif self.review_repair and not self.orig_clean:
             self.information_prompt = self.information_prompt.rstrip() + '\n\n' + QUESTION_REVIEW_APPENDIX
         self.direct_group_examples = self.short_group_examples or (
             self.recover and runtime == _FULL_TOP3_RUNTIME)
@@ -282,7 +282,7 @@ class ReplyPipeline:
 
     _DIRECT_ADDRESS_RE = re.compile(
         r'^(?:哈哈[，,]?|嘿嘿[，,]?|哎[呀，,]?|诶[，,]?)?(?:老妈|妈妈|老爸|老婆|老公|媳妇|亲爱的|宝贝)'
-        r'(?:[，,：:、~～\s!！]|(?=[你我这今又还快点真]))')
+        r'(?:[，,：:、~～\s!！]|(?=你))')
 
     def _inject_clean_address_hint(self, case, history, parts):
         """Private chat only: up to 3 newest direct-address vocative quotes from THIS chat by self."""
