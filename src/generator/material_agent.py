@@ -495,6 +495,9 @@ class AdaptiveMaterialAgent(MaterialAgent):
                     if self.distilled:
                         if self.cfg.get('local_wiki'):
                             prompt = self.prompts.get('local_search', LOCAL_SEARCH)
+                            if self.cfg.get('named_lookup'):
+                                prompt += ('\n先看聊天本身是否已够用。查过本地 Wiki 后，有具体新线索再追查；'
+                                           '只剩同义换词或无关命中时，报告缺口。')
                         else:
                             prompt = self.prompts.get('search_turn', SEARCH_TURN)
                         if not self.wiki_search:
@@ -677,7 +680,9 @@ class TurnMaterialAgent(AdaptiveMaterialAgent):
         data = dict(chat_type=row['chat_type'], self_name=self.self_name, chat=recent,
                     targets=choices, latest=latest)
         prompt = CURRENT_TURN
-        if self.distilled:
+        if self.cfg.get('named_lookup'):
+            prompt += NAMED_CONTEXT.format(name=self.self_name)
+        elif self.distilled:
             prompt += LOCAL_CONTEXT if self.cfg.get('local_wiki') else TURN_CONTEXT
         if self.recover:
             prompt += '\nanchors 只填能指认具体人物、产品或事件的原文名称，不用发言者称呼、媒介、动作或泛称代替。没有就留空。'
@@ -744,6 +749,10 @@ class TurnMaterialAgent(AdaptiveMaterialAgent):
             value['system'] += '\n' + TURN_CHECK
         return value
 
+
+NAMED_CONTEXT = """
+用 related 补全指代。需要本人资料时，wiki 写本人姓名「{name}」和所问事项；问到其他人时用对应的人名。
+本地查询可按含义换词，属性可填字段名，如 school、occupation、residence。无需额外背景就留空。"""
 
 LOCAL_CONTEXT = """
 用 related 补全指代。问到本人资料、人物关系或经历时，wiki 填主体和要查的属性或事件，指向本人时用 self_name。

@@ -887,6 +887,8 @@ def test_people_wiki_self_basic_excludes_residence(env, monkeypatch):
      dict(direct_v3=True, rhythm_v4=True, people_wiki=True, voice_v5=False, voice_v6=False, voice_v7=True, prompt='v7')),
     (reply_policy._RECOVERY_RUNTIME,
      dict(direct_v3=False, rhythm_v4=False, people_wiki=False, voice_v5=False, voice_v6=False, voice_v7=False, prompt='clean')),
+    (reply_policy._NAMED_WIKI_RUNTIME,
+     dict(direct_v3=False, rhythm_v4=False, people_wiki=False, voice_v5=False, voice_v6=False, voice_v7=False, prompt='bound')),
     (reply_policy._LOCAL_WIKI_RUNTIME,
      dict(direct_v3=False, rhythm_v4=False, people_wiki=False, voice_v5=False, voice_v6=False, voice_v7=False, prompt='bound')),
     (reply_policy._RHYTHM_RUNTIME,
@@ -985,6 +987,7 @@ def test_bound_writer_handles_no_other_speaker_without_target_instruction(env, m
     (reply_policy._RECOVERY_RUNTIME, ('group', 'private'), ()),
     (reply_policy._BOUND_RUNTIME, ('group', 'private'), ()),
     (reply_policy._RHYTHM_RUNTIME, ('group', 'private'), ('group', 'private')),
+    (reply_policy._LOCAL_WIKI_RUNTIME, ('group', 'private'), ('group', 'private')),
     (reply_policy._implementation(), (), ()),
     (reply_policy._implementation(), ('group',), ('group',)),
     (reply_policy._implementation(), ('private',), ('private',)),
@@ -1065,6 +1068,7 @@ def test_repeated_revision_keeps_best_valid_draft(env, monkeypatch, runtime, att
 @pytest.mark.parametrize('kind', ['private', 'group'])
 @pytest.mark.parametrize('runtime,query,keep,lookup', [
     (reply_policy._RHYTHM_RUNTIME, '本人 residence', True, False),
+    (reply_policy._LOCAL_WIKI_RUNTIME, '本人 residence', True, True),
     (reply_policy._implementation(), '本人 residence', True, True),
     (reply_policy._implementation(), '本人 school', False, True),
     (reply_policy._implementation(), '本人 hometown', False, True),
@@ -1100,6 +1104,10 @@ def test_local_personal_lookup_through_writer(env, monkeypatch, kind, runtime, q
     assert queries == ([query] if lookup else [])
     assert ('合成南岸' in calls['writer_users'][0]) == (lookup and keep)
     legacy = runtime == reply_policy._RHYTHM_RUNTIME
+    latest = runtime == reply_policy._implementation()
+    if latest:
+        assert 'self_name' not in calls['focus_prompt']
+        assert '「' + cfg['self_name'] + '」' in calls['focus_prompt'] and '新线索' in calls['search_prompt']
     assert ('本人资料' in calls['focus_prompt']) == (not legacy)
     assert ('本地 Wiki' in calls['search_prompt']) == (not legacy)
     assert ('个人事实要有依据' in calls['writer_systems'][0]) == legacy
