@@ -735,3 +735,98 @@ def test_people_wiki_filters_out_pure_attribute_cards(env, monkeypatch):
     pc = json.loads(re.search(r'<people_context>\n(.*?)\n</people_context>', calls['writer_users'][-1], re.S).group(1))
     cards = pc['peers'][0]['wiki_cards']
     assert len(cards) == 1 and cards[0]['facts'][0]['kind'] == 'relation', f'纯属性卡未被过滤: {cards}'
+
+
+def test_voice_v5_rules_reach_writer_reviewer_and_repair(env, monkeypatch):
+    seen_review_systems = []
+
+    def review(n, body, system):
+        seen_review_systems.append(system)
+        src = body['conversation']['context'][-1]
+        if n == 1:
+            return json.dumps(dict(checks=[
+                dict(reply=t, evidence=[dict(source=src['source_id'], quote=_synthetic_quote(src['text']))],
+                     analysis='白话解释前缀', decision='revise', reason='多余解释：拿这么有名的开刀是白话解释前缀')
+                for t in body['replies']]), ensure_ascii=False)
+        return None
+
+    _, _, calls, raw = _setup_harness(
+        env, monkeypatch, kind='private', context_text=[('杀鸡儆猴', False), ('大户呗', False)],
+        first_replies=('拿这么有名的开刀，就是杀鸡儆猴',), review_hook=review,
+        repair_hook=lambda system, user: json.dumps(dict(replies=['杀鸡儆猴']), ensure_ascii=False))
+    live = DraftRuntime('draft-test', generator_ref='g-0001')
+    try:
+        result = live.draft(dict(request_id='v5-1', input=raw))
+    finally:
+        live.close()
+    wsys = calls['writer_systems'][0]
+    for needle in ('确实', '杀鸡儆猴', '拿这么有名的开刀', '那确实肥', '真人表达更精炼'):
+        assert needle in wsys, f'writer prompt missing rule: {needle}'
+    assert seen_review_systems and '杀鸡儆猴' in seen_review_systems[0]
+    assert '那确实肥' in seen_review_systems[0] and '拿这么有名的开刀' in seen_review_systems[0]
+    assert '严禁以“换词复述”“没有新增信息/对话动作”判 revise' in seen_review_systems[0]
+    assert calls['repair_systems'] and '本人从不用“确实”' in calls['repair_systems'][0]
+    assert result['pipeline']['decision'] == 'allow'
+
+
+def test_people_wiki_self_basic_excludes_residence(env, monkeypatch):
+    class HomeLib:
+        def self_profile(self, case):
+            return dict(records=[
+                dict(field='residence', value='某市某小区3号楼501室'),
+                dict(field='hometown', value='示例市'),
+                dict(field='occupation', value='设计'),
+            ])
+
+    class HomeBg(_StubBackground):
+        library = HomeLib()
+
+    _, _, calls, raw = _setup_harness(env, monkeypatch, kind='private', first_replies=('好',))
+    monkeypatch.setattr(_StrategyHistoryCase, 'lookup', lambda self, t, q: [])
+    live = DraftRuntime('draft-test', generator_ref='g-0001')
+    try:
+        bg = HomeBg()
+        live.generator._background = bg
+        live.generator.pipeline.background = bg
+        live.draft(dict(request_id='home-1', input=raw))
+    finally:
+        live.close()
+    pc = json.loads(re.search(r'<people_context>\n(.*?)\n</people_context>', calls['writer_users'][-1], re.S).group(1))
+    fields = {f['field'] for f in pc['self_basic']}
+    assert 'residence' not in fields and fields == {'hometown', 'occupation'}
+    assert '501室' not in json.dumps(pc, ensure_ascii=False)
+
+
+@pytest.mark.parametrize('runtime,expected', [
+    ('3c71aef93639ac91aa383dfa81a620d50dce9685462f60bc687748ab92860f9c',
+     dict(direct_v3=False, rhythm_v4=False, people_wiki=False, voice_v5=False, prompt='legacy')),
+    (reply_policy._DIRECT_V3_FIRST_RUNTIME,
+     dict(direct_v3=True, rhythm_v4=False, people_wiki=False, voice_v5=False, prompt='v1')),
+    (reply_policy._DIRECT_V3_SECOND_RUNTIME,
+     dict(direct_v3=True, rhythm_v4=True, people_wiki=False, voice_v5=False, prompt='v4')),
+    (reply_policy._PEOPLE_WIKI_RUNTIME,
+     dict(direct_v3=True, rhythm_v4=True, people_wiki=True, voice_v5=False, prompt='v4')),
+    (reply_policy._RECOVERY_RUNTIME,
+     dict(direct_v3=True, rhythm_v4=True, people_wiki=True, voice_v5=True, prompt='v5')),
+])
+def test_reply_pipeline_runtime_flag_isolation(monkeypatch, runtime, expected):
+    class DummyLogic:
+        def __init__(self, *a, **k):
+            pass
+
+    monkeypatch.setattr(context_logic, 'ContextLogic', DummyLogic)
+    monkeypatch.setattr(pipeline, 'resolve', lambda cfg, s: (SimpleNamespace(judge={}, threshold=0.5), None, None))
+    monkeypatch.setattr(pipeline.ReplyPipeline, 'bind_sources', lambda self, **kw: None)
+    gen = SimpleNamespace(_settings={}, _background=None, _retriever=SimpleNamespace(pool=None))
+    cfg = dict(reply_pipeline=dict(material_agent='adaptive-v4', runtime_sha256=runtime, edit_chats=['private'],
+                                   schema=1, max_shots_per_case=3, shots_char_budget=5000),
+               retriever=dict(enabled=True, context_logic={}, switches={}), background={'policy': 'none'})
+    rp = pipeline.ReplyPipeline(gen, cfg)
+    assert (rp.direct_v3, rp.rhythm_v4, rp.people_wiki, rp.voice_v5) == (
+        expected['direct_v3'], expected['rhythm_v4'], expected['people_wiki'], expected['voice_v5'])
+    want_prompt = {'v1': pipeline.DIRECT_REVIEW_PROMPT, 'v4': pipeline.DIRECT_REVIEW_PROMPT_V4,
+                   'v5': pipeline.DIRECT_REVIEW_PROMPT_V5}.get(expected['prompt'])
+    if want_prompt is not None:
+        assert rp.information_prompt == want_prompt
+    else:
+        assert rp.information_prompt != pipeline.DIRECT_REVIEW_PROMPT_V4 and rp.information_prompt != pipeline.DIRECT_REVIEW_PROMPT_V5

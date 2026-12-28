@@ -19,9 +19,9 @@ from src.review import DraftRejected, INFORMATION_PROMPT, review_information
 from .context import kimi_web
 from .group_strategy import GroupStrategyEngine
 from .private_strategy import PrivateStrategyRunner
-from .reply_policy import (_DIRECT_V3_RUNTIMES, _DIRECT_V3_SECOND_RUNTIME, _FULL_TOP3_RUNTIME, _PRE_TITLE_RUNTIME,
-                           _PRE_TOP3_RUNTIME, _RECOVERY_RUNTIME,
-                           _RETRIEVAL_RUNTIME, _REVIEW_REPAIR_RUNTIMES, _THREE_TURN_RUNTIMES, resolve)
+from .reply_policy import (_DIRECT_V3_RUNTIMES, _DIRECT_V3_SECOND_RUNTIME, _FULL_TOP3_RUNTIME, _PEOPLE_WIKI_RUNTIMES,
+                           _PRE_TITLE_RUNTIME, _PRE_TOP3_RUNTIME, _RECOVERY_RUNTIME, _RETRIEVAL_RUNTIME,
+                           _REVIEW_REPAIR_RUNTIMES, _RHYTHM_V4_RUNTIMES, _THREE_TURN_RUNTIMES, resolve)
 from .strategy_history import StrategyHistory
 
 _logger = logging.getLogger(__name__)
@@ -65,6 +65,18 @@ DIRECT_REVIEW_PROMPT_V4 = (DIRECT_REVIEW_PROMPT.replace(
 )).replace('只查下面三条硬边界，其余不挑刺：', '只查下面四类问题，其余不挑刺：')
 
 
+DIRECT_REVIEW_PROMPT_V5 = DIRECT_REVIEW_PROMPT_V4.replace(
+    '4. 换词复述与多余解释（要和有态度的观点反应分清）：若某条气泡只是把对方刚说的判断或截图/OCR文字换个说法重讲一遍、没有本人的态度或反应（例如对方说“有把握拿捏”草稿写“有把握才公开”，截图写“拍下后给视频”草稿写“意思就是拍下才给”），对该条判 revise，reason 以「换词复述」开头。'
+    '若前半句已经自然接住话，后面又多加一条专门解释原因、科普背景或罗列资料细节的气泡，只针对多余的那条解释判 revise，reason 以「多余解释」开头。\n'
+    '明确放行：简短表态（“肯定的”“感觉会补吧”）、吐槽、站队、调侃、复读、惊讶、羡慕等有态度的自然反应都是好接话，不属于换词复述，不要拦。',
+    '4. 换词复述、白话解释啰嗦与“确实”附和腔（要和成语总结、立场反应分清）：'
+    '若某条气泡把对方刚说的属性或事实换个词重讲、没有本人态度（如对方说大户/有钱，草稿写“那确实肥”；对方说“有把握拿捏”草稿写“有把握才公开”；截图写“拍下后给视频”草稿写“意思就是拍下才给”），判 revise，reason 以「换词复述」开头。'
+    '若出现白话解释动作/成语的前缀或自我解释（如“拿这么有名的开刀，就是杀鸡儆猴”里的“拿这么有名的开刀”），或前半句已自然接住话后面又多加解释原因、科普背景的气泡，只针对多余解释判 revise，reason 以「多余解释」开头。'
+    '若草稿使用“确实”（含“那确实”），判 revise，reason 以「多余解释」开头并注明不用“确实”。\n'
+    '明确放行：成语/俗语总结（“杀鸡儆猴”）、简短表态和定性判断（“肯定的”“肯定的，跑不掉”“感觉会补吧”）、吐槽、站队、调侃、惊讶、情绪或身体反应（“生的不敢吃”）都是好接话，不属于换词复述，严禁以“换词复述”“没有新增信息/对话动作”判 revise。'
+)
+
+
 def _is_json_object(raw):
     if not isinstance(raw, str):
         return False
@@ -101,10 +113,12 @@ class ReplyPipeline:
         self.short_group_examples = self.recover and runtime in _THREE_TURN_RUNTIMES
         self.review_repair = self.recover and runtime in _REVIEW_REPAIR_RUNTIMES
         self.direct_v3 = self.review_repair and runtime in _DIRECT_V3_RUNTIMES
-        self.rhythm_v4 = self.direct_v3 and runtime in (_RECOVERY_RUNTIME, _DIRECT_V3_SECOND_RUNTIME)
-        self.people_wiki = self.rhythm_v4 and runtime == _RECOVERY_RUNTIME
+        self.rhythm_v4 = self.direct_v3 and runtime in _RHYTHM_V4_RUNTIMES
+        self.people_wiki = self.rhythm_v4 and runtime in _PEOPLE_WIKI_RUNTIMES
+        self.voice_v5 = self.people_wiki and runtime == _RECOVERY_RUNTIME
         if self.direct_v3:
-            self.information_prompt = DIRECT_REVIEW_PROMPT_V4 if self.rhythm_v4 else DIRECT_REVIEW_PROMPT
+            self.information_prompt = (DIRECT_REVIEW_PROMPT_V5 if self.voice_v5
+                                       else (DIRECT_REVIEW_PROMPT_V4 if self.rhythm_v4 else DIRECT_REVIEW_PROMPT))
         elif self.review_repair:
             self.information_prompt = self.information_prompt.rstrip() + '\n\n' + QUESTION_REVIEW_APPENDIX
         self.direct_group_examples = self.short_group_examples or (
@@ -154,6 +168,7 @@ class ReplyPipeline:
             if self.rhythm_v4:
                 parts['rhythm_v4'] = True
                 parts['people_wiki'] = self.people_wiki
+                parts['voice_v5'] = self.voice_v5
         settings = {**gen._settings, 'llm': {**gen._settings['llm'], 'max_retries': 0}}
 
         def chat(turns, timeout):
@@ -226,7 +241,8 @@ class ReplyPipeline:
         try:
             prof = self.background.library.self_profile(case)
             facts = [{k: f[k] for k in ('field', 'value', 'time_scope') if f.get(k)}
-                     for f in (prof.get('records') or [])[:6]]
+                     for f in (prof.get('records') or [])
+                     if f.get('field') not in ('residence', 'address')][:6]
             ctx['self_basic'] = facts
         except Exception as exc:
             errors.append('self_profile:' + type(exc).__name__)
@@ -492,6 +508,8 @@ class ReplyPipeline:
             )
             if parts.get('rhythm_v4'):
                 system += '重点删掉换词复述和多余的解释尾巴，把它改成一句本人脱口而出、带自己态度的短话。'
+            if parts.get('voice_v5'):
+                system += '本人从不用“确实”，改稿里不许出现；能用成语或短定性直接总结就删掉白话解释前缀（如删掉“拿这么有名的开刀”，只留“杀鸡儆猴”），成语和短态度本身不算复述。'
         else:
             payload = dict(
                 current_replies=replies,
