@@ -555,8 +555,8 @@ class GroupStrategyEngine:
                 if topic not in doc['topics']:
                     doc['topics'].append(topic)
         base_sys = t['system'].split('<output_schema>')[0]
-        if self.cfg.get('voice_v2'):
-            base_sys += f'\n<speaker_identity>你就是{self.self_name}，以本人身份回复；chat 中 self=true 为本人，self=false 为对方。</speaker_identity>\n'
+        if self.cfg.get('direct_v3'):
+            base_sys += (f'\n<speaker_identity>你就是{self.self_name}，以本人身份回复；chat 中 self=true 为本人，self=false 为对方。</speaker_identity>\n')
         return dict(doc=doc, types=types, base=base, refs=t['references'],
                     system=base_sys + self.prompts['writer'])
 

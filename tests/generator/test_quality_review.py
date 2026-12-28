@@ -261,6 +261,7 @@ def test_review_repair_end_to_end_and_threshold_alignment(env, monkeypatch, kind
     policy.pop('runtime_sha256')
     config['retriever'] = dict(enabled=True, context_logic={})
     config = reply_policy.freeze(config)
+    config['reply_pipeline']['runtime_sha256'] = reply_policy._QUALITY_QUESTION_RUNTIME
     write_json(env.gdir / 'config.json', config)
     case = source.roles['development'][0]
     raw = dict(kind='messages', **{k: case[k] for k in ('chat_name', 'chat_type', 'context', 'source_chat_id')})
@@ -359,7 +360,7 @@ def test_review_repair_end_to_end_and_threshold_alignment(env, monkeypatch, kind
     assert draft_texts[0] == ('好泡', '坏泡改')  # 初审对象是选稿选中的那份
     focus_models = [m for m, sysm in models_used if sysm.startswith(material_agent.CURRENT_TURN)]
     assert focus_models and all(m == 'material-only-model' for m in focus_models)
-    assert review_systems and all('追问口径补充' in rs for rs in review_systems)
+    assert review_systems and all('连续提问' in rs for rs in review_systems)
     assert gen_client_model != 'material-only-model'
     assert any(sysm.startswith(_REPAIR_PREFIXES) and m == gen_client_model for m, sysm in models_used)
 

@@ -689,11 +689,13 @@ class TurnMaterialAgent(AdaptiveMaterialAgent):
         keep_lines = {*focus['related'], target['line']}
         value['doc']['chat'] = {k: v for k, v in value['doc']['chat'].items()
                                 if int(k[1:]) in keep_lines}
+        if self.cfg.get('direct_v3'):
+            value['doc'].pop('brief', None)
+            return value
         value['doc']['brief'] = self.brief
-        if not self.cfg.get('voice_v2'):
-            value['system'] += '\n' + EDIT_FOCUS
-            if self.recover:
-                value['system'] += '\n' + TURN_CHECK
+        value['system'] += '\n' + EDIT_FOCUS
+        if self.recover:
+            value['system'] += '\n' + TURN_CHECK
         return value
 
 
@@ -765,6 +767,9 @@ class DistilledMaterialAgent(TurnMaterialAgent):
                     if key not in kept:
                         kept.append(key)
         evidence = {k: choices[k] for k in kept}
+        if self.cfg.get('direct_v3'):
+            self.brief = ''
+            return kept
         try:
             prompt = self.prompts.get('brief_prompt', BRIEF)
             if 'last_sent' in ctx:

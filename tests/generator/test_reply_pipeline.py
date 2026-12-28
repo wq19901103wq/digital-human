@@ -467,6 +467,7 @@ def test_adaptive_materials_reach_first_draft_in_both_entry_points(env, monkeypa
     policy.pop('runtime_sha256')
     config['retriever'] = dict(enabled=True, context_logic={})
     config = reply_policy.freeze(config)
+    config['reply_pipeline']['runtime_sha256'] = reply_policy._QUALITY_QUESTION_RUNTIME
     write_json(env.gdir / 'config.json', config)
     case = source.roles['development'][0]
     raw = dict(kind='messages', **{key: case[key] for key in ('chat_name', 'chat_type', 'context', 'source_chat_id')})
@@ -579,6 +580,7 @@ def test_reviewable_drafts_must_pass_both_reviews(env, monkeypatch, kind, failur
     policy.pop('runtime_sha256')
     config['retriever'] = dict(enabled=True, context_logic={})
     config = reply_policy.freeze(config)
+    config['reply_pipeline']['runtime_sha256'] = reply_policy._QUALITY_QUESTION_RUNTIME
     write_json(env.gdir / 'config.json', config)
     case = source.roles['development'][0]
     raw = dict(kind='messages', **{k: case[k] for k in ('chat_name', 'chat_type', 'context', 'source_chat_id')})
