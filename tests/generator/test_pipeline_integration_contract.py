@@ -737,7 +737,7 @@ def test_people_wiki_filters_out_pure_attribute_cards(env, monkeypatch):
     assert len(cards) == 1 and cards[0]['facts'][0]['kind'] == 'relation', f'纯属性卡未被过滤: {cards}'
 
 
-def test_voice_v5_rules_reach_writer_reviewer_and_repair(env, monkeypatch):
+def test_voice_v6_feature_rules_reach_writer_reviewer_and_repair(env, monkeypatch):
     seen_review_systems = []
 
     def review(n, body, system):
@@ -760,12 +760,20 @@ def test_voice_v5_rules_reach_writer_reviewer_and_repair(env, monkeypatch):
     finally:
         live.close()
     wsys = calls['writer_systems'][0]
-    for needle in ('确实', '杀鸡儆猴', '拿这么有名的开刀', '那确实肥', '真人表达更精炼'):
-        assert needle in wsys, f'writer prompt missing rule: {needle}'
+    from src.generator.context import persona
+    for needle in ('确实，', '说实话，', '空泛的议论/捧场虚词壳', '杀鸡儆猴', '拿这么有名的开刀', '那确实肥', '真人表达更精炼'):
+        assert needle in wsys, f'writer prompt missing feature rule: {needle}'
+    # Single-word overfit bans removed from V6; V5 constant preserved verbatim for g-0346.
+    assert '任何时候都不要写“确实”' not in wsys and '本人从来不用“确实”' not in wsys
+    assert '本人从来不用“确实”' in persona.DIRECT_VOICE_RULES_V5
     assert seen_review_systems and '杀鸡儆猴' in seen_review_systems[0]
     assert '那确实肥' in seen_review_systems[0] and '拿这么有名的开刀' in seen_review_systems[0]
+    assert '同一条气泡只贴最优先的一类 reason' in seen_review_systems[0]
+    assert '不在放行范围内' in seen_review_systems[0]
+    assert '注明不用“确实”' not in seen_review_systems[0]
     assert '严禁以“换词复述”“没有新增信息/对话动作”判 revise' in seen_review_systems[0]
-    assert calls['repair_systems'] and '本人从不用“确实”' in calls['repair_systems'][0]
+    assert calls['repair_systems'] and '空垫的开场议论虚词壳' in calls['repair_systems'][0]
+    assert '改稿里不许出现' not in calls['repair_systems'][0]
     assert result['pipeline']['decision'] == 'allow'
 
 
@@ -799,15 +807,17 @@ def test_people_wiki_self_basic_excludes_residence(env, monkeypatch):
 
 @pytest.mark.parametrize('runtime,expected', [
     ('3c71aef93639ac91aa383dfa81a620d50dce9685462f60bc687748ab92860f9c',
-     dict(direct_v3=False, rhythm_v4=False, people_wiki=False, voice_v5=False, prompt='legacy')),
+     dict(direct_v3=False, rhythm_v4=False, people_wiki=False, voice_v5=False, voice_v6=False, prompt='legacy')),
     (reply_policy._DIRECT_V3_FIRST_RUNTIME,
-     dict(direct_v3=True, rhythm_v4=False, people_wiki=False, voice_v5=False, prompt='v1')),
+     dict(direct_v3=True, rhythm_v4=False, people_wiki=False, voice_v5=False, voice_v6=False, prompt='v1')),
     (reply_policy._DIRECT_V3_SECOND_RUNTIME,
-     dict(direct_v3=True, rhythm_v4=True, people_wiki=False, voice_v5=False, prompt='v4')),
+     dict(direct_v3=True, rhythm_v4=True, people_wiki=False, voice_v5=False, voice_v6=False, prompt='v4')),
     (reply_policy._PEOPLE_WIKI_RUNTIME,
-     dict(direct_v3=True, rhythm_v4=True, people_wiki=True, voice_v5=False, prompt='v4')),
+     dict(direct_v3=True, rhythm_v4=True, people_wiki=True, voice_v5=False, voice_v6=False, prompt='v4')),
+    (reply_policy._VOICE_V5_RUNTIME,
+     dict(direct_v3=True, rhythm_v4=True, people_wiki=True, voice_v5=True, voice_v6=False, prompt='v5')),
     (reply_policy._RECOVERY_RUNTIME,
-     dict(direct_v3=True, rhythm_v4=True, people_wiki=True, voice_v5=True, prompt='v5')),
+     dict(direct_v3=True, rhythm_v4=True, people_wiki=True, voice_v5=False, voice_v6=True, prompt='v6')),
 ])
 def test_reply_pipeline_runtime_flag_isolation(monkeypatch, runtime, expected):
     class DummyLogic:
@@ -822,11 +832,13 @@ def test_reply_pipeline_runtime_flag_isolation(monkeypatch, runtime, expected):
                                    schema=1, max_shots_per_case=3, shots_char_budget=5000),
                retriever=dict(enabled=True, context_logic={}, switches={}), background={'policy': 'none'})
     rp = pipeline.ReplyPipeline(gen, cfg)
-    assert (rp.direct_v3, rp.rhythm_v4, rp.people_wiki, rp.voice_v5) == (
-        expected['direct_v3'], expected['rhythm_v4'], expected['people_wiki'], expected['voice_v5'])
+    assert (rp.direct_v3, rp.rhythm_v4, rp.people_wiki, rp.voice_v5, rp.voice_v6) == (
+        expected['direct_v3'], expected['rhythm_v4'], expected['people_wiki'], expected['voice_v5'], expected['voice_v6'])
+    assert rp.short_group_examples == (runtime in reply_policy._THREE_TURN_RUNTIMES)
     want_prompt = {'v1': pipeline.DIRECT_REVIEW_PROMPT, 'v4': pipeline.DIRECT_REVIEW_PROMPT_V4,
-                   'v5': pipeline.DIRECT_REVIEW_PROMPT_V5}.get(expected['prompt'])
+                   'v5': pipeline.DIRECT_REVIEW_PROMPT_V5, 'v6': pipeline.DIRECT_REVIEW_PROMPT_V6}.get(expected['prompt'])
     if want_prompt is not None:
         assert rp.information_prompt == want_prompt
     else:
-        assert rp.information_prompt != pipeline.DIRECT_REVIEW_PROMPT_V4 and rp.information_prompt != pipeline.DIRECT_REVIEW_PROMPT_V5
+        assert rp.information_prompt not in (pipeline.DIRECT_REVIEW_PROMPT_V4, pipeline.DIRECT_REVIEW_PROMPT_V5,
+                                             pipeline.DIRECT_REVIEW_PROMPT_V6)

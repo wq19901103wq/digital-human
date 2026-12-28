@@ -21,7 +21,7 @@ from .group_strategy import GroupStrategyEngine
 from .private_strategy import PrivateStrategyRunner
 from .reply_policy import (_DIRECT_V3_RUNTIMES, _DIRECT_V3_SECOND_RUNTIME, _FULL_TOP3_RUNTIME, _PEOPLE_WIKI_RUNTIMES,
                            _PRE_TITLE_RUNTIME, _PRE_TOP3_RUNTIME, _RECOVERY_RUNTIME, _RETRIEVAL_RUNTIME,
-                           _REVIEW_REPAIR_RUNTIMES, _RHYTHM_V4_RUNTIMES, _THREE_TURN_RUNTIMES, resolve)
+                           _REVIEW_REPAIR_RUNTIMES, _RHYTHM_V4_RUNTIMES, _THREE_TURN_RUNTIMES, _VOICE_V5_RUNTIME, resolve)
 from .strategy_history import StrategyHistory
 
 _logger = logging.getLogger(__name__)
@@ -77,6 +77,20 @@ DIRECT_REVIEW_PROMPT_V5 = DIRECT_REVIEW_PROMPT_V4.replace(
 )
 
 
+DIRECT_REVIEW_PROMPT_V6 = DIRECT_REVIEW_PROMPT_V4.replace(
+    '4. 换词复述与多余解释（要和有态度的观点反应分清）：若某条气泡只是把对方刚说的判断或截图/OCR文字换个说法重讲一遍、没有本人的态度或反应（例如对方说“有把握拿捏”草稿写“有把握才公开”，截图写“拍下后给视频”草稿写“意思就是拍下才给”），对该条判 revise，reason 以「换词复述」开头。'
+    '若前半句已经自然接住话，后面又多加一条专门解释原因、科普背景或罗列资料细节的气泡，只针对多余的那条解释判 revise，reason 以「多余解释」开头。\n'
+    '明确放行：简短表态（“肯定的”“感觉会补吧”）、吐槽、站队、调侃、复读、惊讶、羡慕等有态度的自然反应都是好接话，不属于换词复述，不要拦。',
+    (
+        '4. 换词复述、白话解释啰嗦与空垫虚词壳（按下面 a→b→c 顺序判定，同一条气泡只贴最优先的一类 reason）：'
+        '(a) 换词复述：气泡只是把对方刚说的属性、判断或截图/OCR文字换个说法重讲一遍，没有本人的态度、反应或凝练总结（例如对方说大户/有钱，草稿写“那确实肥”；对方说“有把握拿捏”草稿写“有把握才公开”；截图写“拍下后给视频”草稿写“意思就是拍下才给”），判 revise，reason 以「换词复述」开头。'
+        '(b) 多余解释：出现白话解释动作或成语的前缀、自我解释（如“拿这么有名的开刀，就是杀鸡儆猴”里的“拿这么有名的开刀”），或前半句已自然接住话、后面又补解释原因或科普背景的气泡，判 revise，reason 以「多余解释」开头。'
+        '(c) 空垫虚词壳/旁观腔：气泡开头垫了删掉后完全不影响意思的议论评注套话壳（如“确实，”“说实话，”这类空定调前缀），或整句只是干巴巴的旁观属性点评腔，判 revise，reason 以「多余解释」开头并注明删虚词壳；只针对空壳和旁观腔，句中自然表达真实感受时不硬拦。\n'
+        '明确放行：有独立态度、立场、情绪反应或凝练总结的表达——成语/俗语总结（“杀鸡儆猴”）、简短表态（“肯定的”“肯定的，跑不掉”“感觉会补吧”）、吐槽、站队、调侃、惊讶、情绪或身体反应（“生的不敢吃”）——都不是换词复述，严禁以“换词复述”“没有新增信息/对话动作”判 revise；仅把对方属性换词重述的（如“那确实肥”）不在放行范围内。'
+    )
+)
+
+
 def _is_json_object(raw):
     if not isinstance(raw, str):
         return False
@@ -115,10 +129,12 @@ class ReplyPipeline:
         self.direct_v3 = self.review_repair and runtime in _DIRECT_V3_RUNTIMES
         self.rhythm_v4 = self.direct_v3 and runtime in _RHYTHM_V4_RUNTIMES
         self.people_wiki = self.rhythm_v4 and runtime in _PEOPLE_WIKI_RUNTIMES
-        self.voice_v5 = self.people_wiki and runtime == _RECOVERY_RUNTIME
+        self.voice_v5 = self.people_wiki and runtime == _VOICE_V5_RUNTIME
+        self.voice_v6 = self.people_wiki and runtime == _RECOVERY_RUNTIME
         if self.direct_v3:
-            self.information_prompt = (DIRECT_REVIEW_PROMPT_V5 if self.voice_v5
-                                       else (DIRECT_REVIEW_PROMPT_V4 if self.rhythm_v4 else DIRECT_REVIEW_PROMPT))
+            self.information_prompt = (DIRECT_REVIEW_PROMPT_V6 if self.voice_v6
+                                       else (DIRECT_REVIEW_PROMPT_V5 if self.voice_v5
+                                             else (DIRECT_REVIEW_PROMPT_V4 if self.rhythm_v4 else DIRECT_REVIEW_PROMPT)))
         elif self.review_repair:
             self.information_prompt = self.information_prompt.rstrip() + '\n\n' + QUESTION_REVIEW_APPENDIX
         self.direct_group_examples = self.short_group_examples or (
@@ -169,6 +185,7 @@ class ReplyPipeline:
                 parts['rhythm_v4'] = True
                 parts['people_wiki'] = self.people_wiki
                 parts['voice_v5'] = self.voice_v5
+                parts['voice_v6'] = self.voice_v6
         settings = {**gen._settings, 'llm': {**gen._settings['llm'], 'max_retries': 0}}
 
         def chat(turns, timeout):
@@ -510,6 +527,9 @@ class ReplyPipeline:
                 system += '重点删掉换词复述和多余的解释尾巴，把它改成一句本人脱口而出、带自己态度的短话。'
             if parts.get('voice_v5'):
                 system += '本人从不用“确实”，改稿里不许出现；能用成语或短定性直接总结就删掉白话解释前缀（如删掉“拿这么有名的开刀”，只留“杀鸡儆猴”），成语和短态度本身不算复述。两句独立的短节奏（事实/情绪承接 + 短反应）保留或拆成两条短气泡，不要合并成一个逗号长句。'
+            if parts.get('voice_v6'):
+                system += ('改掉三样东西：换词复述属性（改成有本人态度的直接反应）、白话解释前缀/解释尾巴（删掉解释前缀直甩成语或短判断，如删掉“拿这么有名的开刀”留“杀鸡儆猴”）、'
+                           '空垫的开场议论虚词壳（如“确实，”“说实话，”这类删掉不影响意思的套话头）和旁观干点评腔。成语和短态度本身不算复述；两句独立短节奏保留两条短气泡，不揉成一条长逗号句；被调侃 AI 时直接接内容，别硬喊“你才AI”。')
         else:
             payload = dict(
                 current_replies=replies,
