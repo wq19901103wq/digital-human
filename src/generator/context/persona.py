@@ -337,7 +337,9 @@ class PersonaPromptBuilder:
             base_rules = DIRECT_VOICE_RULES_V4 if draft_material.get('rhythm_v4') else DIRECT_VOICE_RULES
             rules = (base_rules.replace('没想接可输出 {"replies": []}', '本次必须给出回复，不得输出空数组')
                      if forced_reply else base_rules)
-            system = f"{rules}\n{identity_rule}"
+            extra_layers = (self._confirmed_aliases_layer(case, context)
+                            + self._wiki_corrections_layer(case, context))
+            system = f"{rules}\n{extra_layers}\n{identity_rule}"
             if forced_reply:
                 system += '\n<force_reply>本次必须回复，replies 至少包含一条非空消息，不得返回空数组。</force_reply>'
             draft_material.update(system=system, references=examples_xml)

@@ -11,6 +11,7 @@ from contextlib import nullcontext
 from src import tracing
 from src.data.history.sources import digest
 from src.data.online import OnlineCase
+from src.infrastructure import cache as llm_cache
 from src.infrastructure.config import ConfigError
 from src.llm import ChatClient, LLMError, LLMRefusal
 from src.review import DraftRejected, INFORMATION_PROMPT, review_information
@@ -62,6 +63,15 @@ DIRECT_REVIEW_PROMPT_V4 = (DIRECT_REVIEW_PROMPT.replace(
     '若前半句已经自然接住话，后面又多加一条专门解释原因、科普背景或罗列资料细节的气泡，只针对多余的那条解释判 revise，reason 以「多余解释」开头。\n'
     '明确放行：简短表态（“肯定的”“感觉会补吧”）、吐槽、站队、调侃、复读、惊讶、羡慕等有态度的自然反应都是好接话，不属于换词复述，不要拦。'
 )).replace('只查下面三条硬边界，其余不挑刺：', '只查下面四类问题，其余不挑刺：')
+
+
+def _is_json_object(raw):
+    if not isinstance(raw, str):
+        return False
+    try:
+        return isinstance(json.loads(raw), dict)
+    except ValueError:
+        return False
 
 
 def _visible(case):
@@ -206,6 +216,7 @@ class ReplyPipeline:
             parts['example_filter'] = lambda *args: agent.choose_examples(*args, deadline=deadline)
         if self.people_wiki:
             self._inject_people_context(case, plan['binding']['D']['target'], history, parts)
+            agent.cfg['people_context_data'] = parts.get('people_context')
         return agent, plan, pool, deadline
 
     def _inject_people_context(self, case, target, history, parts):
@@ -227,16 +238,16 @@ class ReplyPipeline:
         quotes = []
         if case.get('chat_type') == 'private':
             try:
-                rows = history().lookup('self', kinship_q)
+                rows = history().lookup('self', kinship_q) or []
                 seen_q = set()
-                for r in reversed(rows or []):
+                for r in rows:  # lookup('self') already returns newest-first
                     txt = str(r.get('text', '')).strip()
                     if txt and len(txt) <= 80 and txt not in seen_q:
                         seen_q.add(txt)
                         quotes.append(txt)
                         if len(quotes) >= 5:
                             break
-                quotes.reverse()
+                quotes.reverse()  # display chosen recent quotes in chronological order
             except Exception as exc:
                 errors.append('self_quotes:' + type(exc).__name__)
         for name in peer_names[:2]:
@@ -253,7 +264,7 @@ class ReplyPipeline:
             except Exception as exc:
                 errors.append('wiki:' + name + ':' + type(exc).__name__)
             peer_entry = dict(name=name, wiki_cards=cards,
-                              self_address_quotes=(quotes if case.get('chat_type') == 'private' else []))
+                              kinship_mentions=(quotes if case.get('chat_type') == 'private' else []))
             ctx['peers'].append(peer_entry)
         material.append(dict(kind='self_profile', facts=ctx['self_basic']))
         for p in ctx['peers']:
@@ -267,6 +278,8 @@ class ReplyPipeline:
             raise ConfigError('线上请求不能使用强制评测模式')
         start = time.monotonic()
         gen = self.generator
+        if hasattr(gen, '_validate_case_eligibility'):
+            gen._validate_case_eligibility(case, constraints)
         if gen._background is not self.background:
             raise ConfigError('禁止替换冻结流水线的检索逻辑')
         kind = case['chat_type']
@@ -310,7 +323,8 @@ class ReplyPipeline:
             if review_prompt is not None and review_prompt(copy.deepcopy(turns)) is not True:
                 raise ConfigError('回复策略或审核提示未通过检查')
             gen._check_request_sources(constraints)
-            return client.chat(turns, json_mode=True)
+            with llm_cache.validation(lambda r: _is_json_object(r)):
+                return client.chat(turns, json_mode=True)
 
         scores = {}
 
@@ -376,7 +390,9 @@ class ReplyPipeline:
         if gen._draft_editor is not None and kind in self.policy['edit_chats'] and replies:
             replies = gen._edit_draft(row, dict(replies=replies), forced_reply, constraints, review_prompt)['replies']
         if self.phrases and kind == 'group':
-            replies = self.phrases.trim(replies, blocked)
+            trimmed = self.phrases.trim(replies, blocked)
+            if trimmed or not forced_reply:
+                replies = trimmed
         valid = gen._validate(dict(replies=replies), forced_reply)
         if valid is None:
             raise RuntimeError('策略返回的气泡格式无效')
@@ -419,6 +435,7 @@ class ReplyPipeline:
         check = run_review(replies)
         if check.get('review_format_failed'):
             info['review_format_failed'] = True
+            info['failed_stage'] = 'information_review_format'
             return finish('block', stage='information')
         if check['decision'] != 'accept' and self.review_repair:
             replies, check, repair_status = self.repair_after_review(
@@ -426,6 +443,9 @@ class ReplyPipeline:
                 lambda d: score(row, d, score_timeout))
             info['review_repair'] = repair_status
             info['review_repair_draft'] = list(replies)
+            if check.get('review_format_failed'):
+                info['review_format_failed'] = True
+                info['failed_stage'] = 'information_review_format'
         if check['decision'] != 'accept':
             return finish('block', stage='information')
         value = score(row, replies, score_timeout)
@@ -486,8 +506,8 @@ class ReplyPipeline:
             parsed = gen._parse(raw)
             revised = postprocess((parsed or {}).get('replies'))
             if revised and getattr(self, 'direct_v3', False):
-                it = iter(revised)
-                if not all(t in it for t in accepted):
+                if len(revised) != len(replies) or any(
+                        revised[i] != t for i, t in enumerate(replies) if checks[i]['decision'] == 'accept'):
                     give_up = '改稿未逐字保留已通过气泡，改走保留子集'
             if give_up:
                 revised = []
@@ -508,6 +528,7 @@ class ReplyPipeline:
         threshold = self.guard.threshold
         best_info = None
         best_rank = None
+        recheck_format_failed = False
         candidates = ([('revised', 'recheck', 'revised_accept', revised)] if revised else []) + (
             [('keep_accepted', 'recheck_accepted', 'accepted_only', accepted)] if accepted else [])
         for action, recheck_action, status, candidate in candidates:
@@ -518,6 +539,8 @@ class ReplyPipeline:
             tracing.note('review_repair', dict(action=action, replies=candidate,
                                               original=replies, reason=check['reason']))
             recheck = run_review(candidate)
+            if recheck.get('review_format_failed'):
+                recheck_format_failed = True
             tracing.note('review_repair', dict(action=recheck_action, replies=candidate,
                                               decision=recheck['decision'], reason=recheck['reason']))
             if recheck['decision'] != 'accept':
@@ -539,4 +562,6 @@ class ReplyPipeline:
                                               score=value, reason='取信息核对通过的最高分候选交单稿审核记录'))
             return candidate, recheck, status
         tracing.note('review_repair', dict(action='block', replies=replies, reason=check['reason']))
+        if recheck_format_failed:
+            return replies, dict(check, review_format_failed=True), 'block'
         return replies, check, 'block'

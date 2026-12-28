@@ -899,6 +899,7 @@
     "tests/generator/test_online_draft.py",
     "tests/generator/test_online_history.py",
     "tests/generator/test_personal_hints.py",
+    "tests/generator/test_pipeline_integration_contract.py",
     "tests/generator/test_private_strategy.py",
     "tests/generator/test_quality_review.py",
     "tests/generator/test_ranker_expansion.py",

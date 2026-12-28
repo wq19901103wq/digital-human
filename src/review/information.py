@@ -60,11 +60,29 @@ def review_information(case, replies, client, *, remaining, web_enabled, tool_re
         sources[source_id] = list(texts(result))
     if history_notice:
         prompt += '\n' + history_notice
+    def content_texts(value):
+        # Exclude structural metadata labels (source_id/kind/field) from verbatim citation text.
+        if isinstance(value, str):
+            yield value
+        elif isinstance(value, dict):
+            for key, item in value.items():
+                if key not in ('source_id', 'kind', 'field'):
+                    yield from content_texts(item)
+        elif isinstance(value, list):
+            for item in value:
+                yield from content_texts(item)
+
     people = [dict(row, source_id=f'background:{i}') for i, row in enumerate(people_material)]
-    sources.update({row['source_id']: list(texts(row)) for row in people})
+    for row in people:
+        vals = list(content_texts(row))
+        if vals:
+            sources[row['source_id']] = vals
     self_profile = [dict(row, source_id=f'self_profile:{i}')
                     for i, row in enumerate(self_profile_material)]
-    sources.update({row['source_id']: list(texts(row)) for row in self_profile})
+    for row in self_profile:
+        vals = list(content_texts(row))
+        if vals:
+            sources[row['source_id']] = vals
     available = ['search_chat_history', 'search_wiki'] if remaining else []
     if remaining and web_enabled:
         available += ['web_search', 'browse_url']
@@ -124,9 +142,11 @@ def review_information(case, replies, client, *, remaining, web_enabled, tool_re
             reason = ('上次输出不是合法 JSON 或含重复的键。' if value is None else
                       f'上次结构未通过校验：checks 当前 {0 if not isinstance(checks, list) else len(checks)} 项（应恰好 {len(replies)} 项），'
                       '或存在 reply 未逐字相同、evidence 未逐字出自来源、长度超限等问题。')
-            turns = [dict(role='system', content=prompt + '\n只输出一个合法 JSON 对象，顶层唯一键为 "checks"，不要重复任何键。'),
-                     dict(role='user', content=turns[1]['content'] + '\n\n' + reason +
-                          f'请重新只输出一个 {{"checks":[...]}} 对象，checks 恰好 {len(replies)} 项且顺序与 replies 一致。')]
+            user_obj = json.loads(turns[1]['content'])
+            user_obj['retry_feedback'] = (
+                reason + f' 请重新只输出一个 {{"checks":[...]}} 对象，checks 恰好 {len(replies)} 项且顺序与 replies 一致，不要重复任何键。')
+            turns = [dict(role='system', content=prompt),
+                     dict(role='user', content=json.dumps(user_obj, ensure_ascii=False))]
             continue
         if clean_retry and value is None:
             turns = [dict(role='system', content=prompt +

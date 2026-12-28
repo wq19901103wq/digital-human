@@ -1,0 +1,713 @@
+"""Integration contracts for ReplyPipeline through the live DraftRuntime entry point.
+
+Uses scripted model transports (synthetic data only) to exercise real orchestration,
+review parsing, repair loops and prompt assembly end to end.
+"""
+import json
+import math
+import re
+from types import SimpleNamespace
+
+import pytest
+from contextlib import nullcontext
+from src.infrastructure import cache as icache
+
+from src.generator import draft, material_agent, pipeline, reply_policy
+from src.generator.draft import DraftRuntime
+from src.generator.fewshot import context_logic
+from src.generator.strategy_history import _StrategyHistoryCase
+from src.infrastructure.storage import read_json, write_json
+from src.llm import LLMError
+from src.review import pointwise
+from src.share.memory import wiki_library
+from test_online_draft import env  # noqa: F401  (pytest fixture)
+from test_reply_pipeline import Memory, setup_version
+
+
+class _StubBackground:
+    class _Lib:
+        def self_profile(self, case):
+            return dict(records=[dict(field='hometown', value='示例城市')])
+
+    library = _Lib()
+
+    def message(self, *a, **k):
+        return {'role': 'system', 'content': ''}
+
+    def search(self, case, query, top_k=3, project_result=None):
+        raw = {'card': {'relation': '真实人物关系正文片段'}}
+        return dict(results=[project_result(raw) if project_result else raw['card']])
+
+
+def _install_stub_bg(live):
+    stub = _StubBackground()
+    live.generator._background = stub
+    live.generator.pipeline.background = stub
+
+
+_REPAIR_PREFIXES = ('你是微信草稿修改器', '你是本人微信回复的改稿助手')
+
+
+def _synthetic_quote(text):
+    s = str(text or '').strip()
+    return s[:min(8, len(s))] if s else ''
+
+
+def _setup_harness(env, monkeypatch, kind='private', *, first_replies=('好滴',),
+                   score_map=None, default_score=0.8, review_hook=None,
+                   repair_hook=None, strategy_hook=None, keep_first_candidate=False,
+                   context_text=None, patches=None):
+    source, config = setup_version(env, monkeypatch, kind, multi=True, web=True)
+    policy = config['reply_pipeline']
+    policy.update(material_agent='adaptive-v4', judge=dict(policy['judge'], threshold=0.1))
+    policy['group'] = dict(policy['private'])
+    policy['private'] = dict(policy['private'])
+    for side in ('group', 'private'):
+        policy[side]['threshold'] = 0.1
+        policy[side]['edits'] = 2
+    policy.pop('runtime_sha256')
+    policy.pop('environment_sha256', None)
+    config['retriever'] = dict(enabled=True, context_logic={})
+    config = reply_policy.freeze(config)
+    assert config['reply_pipeline']['runtime_sha256'] == reply_policy._RECOVERY_RUNTIME
+    write_json(env.gdir / 'config.json', config)
+
+    case = source.roles['development'][0]
+    if context_text:
+        base_m = dict(case['context'][0])
+        ctx = []
+        for i, (text, is_self) in enumerate(context_text):
+            m = dict(base_m)
+            m.update(text=text, is_self=is_self)
+            m['timestamp'] = base_m.get('timestamp', 1700000000.0) + i
+            ctx.append(m)
+        raw = dict(kind='messages', chat_name=case['chat_name'], chat_type=kind,
+                   context=ctx, source_chat_id=case['source_chat_id'])
+    else:
+        raw = dict(kind='messages', **{k: case[k] for k in ('chat_name', 'chat_type', 'context', 'source_chat_id')})
+
+    calls = dict(writer_systems=[], writer_users=[], revision_systems=[], review_messages=[],
+                 repair_systems=[], brief_calls=0, pointwise_drafts=[], order=[])
+
+    class Logic:
+        def __init__(self, *args):
+            pass
+
+        def recall(self, rows, query):
+            return []
+
+        def rank(self, *args):
+            return [], []
+
+    class Transport:
+        def __init__(self, settings, model):
+            self.model_name = model['model']
+
+        def chat(self, messages, **kwargs):
+            calls['order'].append('llm')
+            system = next((m['content'] for m in messages if m.get('role') == 'system'), '')
+            user = str(messages[-1]['content']) if messages else ''
+            udata = None
+            if user.startswith('{'):
+                try:
+                    udata = json.loads(user)
+                except ValueError:
+                    udata = None
+            if system.startswith(material_agent.CURRENT_TURN) or (isinstance(udata, dict) and 'targets' in udata):
+                t = (udata.get('targets') or [1])[-1] if isinstance(udata, dict) else 1
+                return json.dumps(dict(target=t, related=[], topic='合成话题', anchors=[], wiki=''),
+                                  ensure_ascii=False)
+            if isinstance(udata, dict) and 'steps' in udata:
+                return json.dumps(dict(action='enough', why='合成足够'), ensure_ascii=False)
+            if isinstance(udata, dict) and 'candidates' in udata:
+                cands = list((udata.get('candidates') or {}).keys())
+                pick = cands[0] if (keep_first_candidate and cands) else ''
+                return json.dumps(dict(primary=pick, extra='', why='合成筛选'), ensure_ascii=False)
+            if system.startswith('只从这段对话和入选证据里概括'):
+                calls['brief_calls'] += 1
+                return json.dumps(dict(brief='不应生成提示', why='合成'), ensure_ascii=False)
+            if system.startswith('审阅未发送的微信草稿'):
+                calls['review_messages'].append([dict(role=m['role'], content=m['content']) for m in messages])
+                body = json.loads(user)
+                if review_hook is not None:
+                    out = review_hook(len(calls['review_messages']), body, system)
+                    if out is not None:
+                        return out
+                checks = []
+                for t in body['replies']:
+                    src = body['conversation']['context'][-1]
+                    q = _synthetic_quote(src.get('text'))
+                    checks.append(dict(reply=t, evidence=[dict(source=src['source_id'], quote=q)] if q else [],
+                                      analysis='合成核对', decision='accept', reason=''))
+                return json.dumps(dict(checks=checks), ensure_ascii=False)
+            if system.startswith(_REPAIR_PREFIXES) or (isinstance(udata, dict) and 'current_replies' in udata):
+                calls['repair_systems'].append(system)
+                if repair_hook is not None:
+                    out = repair_hook(system, user)
+                    if out is not None:
+                        return out
+            if isinstance(udata, dict) and 'previous' in udata:
+                calls['revision_systems'].append(system)
+                if strategy_hook is not None:
+                    out = strategy_hook(system, user)
+                    if out is not None:
+                        return out
+                return json.dumps(dict(keep=True, why='保留'), ensure_ascii=False)
+            calls['writer_systems'].append(system)
+            calls['writer_users'].append(user)
+            return json.dumps(dict(replies=list(first_replies)), ensure_ascii=False)
+
+    score_map = score_map or {}
+
+    def worker(self, command, payload, *, timeout):
+        draft_list = tuple(payload['states'][0]['draft'])
+        calls['pointwise_drafts'].append(draft_list)
+        s = score_map.get(draft_list, default_score)
+        logit = math.log(s / (1 - s))
+        return [dict(standalone=[logit, logit])]
+
+    monkeypatch.setattr(Memory, 'score', lambda self, q, texts, complete: ([0.] * len(texts), {}))
+    monkeypatch.setattr(context_logic, 'ContextLogic', Logic)
+    monkeypatch.setattr(pointwise.JsonWorker, 'request', worker)
+    monkeypatch.setattr(pipeline, 'ChatClient', Transport)
+    monkeypatch.setattr(draft, 'build_clients', Transport)
+    if patches is not None:
+        patches()
+    return source, config, calls, raw
+
+
+def test_first_draft_allow_uses_exact_reviewed_and_scored_text(env, monkeypatch):
+    _, _, calls, raw = _setup_harness(env, monkeypatch, first_replies=('三点到',), default_score=0.8)
+    live = DraftRuntime('draft-test', generator_ref='g-0001')
+    try:
+        result = live.draft(dict(request_id='r1', input=raw))
+    finally:
+        live.close()
+    assert result['pipeline']['decision'] == 'allow' and result['pipeline']['stage'] == 'pointwise'
+    assert result['replies'] == ['三点到']
+    assert calls['pointwise_drafts'][-1] == ('三点到',)
+    reviewed = [json.loads(m[-1]['content'])['replies'] for m in calls['review_messages']]
+    assert reviewed and all(r == ['三点到'] for r in reviewed)
+
+
+def test_review_format_failure_must_be_recorded_as_failed_stage(env, monkeypatch):
+    # Bracket misplacement seen in real trace: extra evidence leaks into checks list.
+    broken = ('{"checks":[{"reply":"好滴","evidence":[{"source":"context:0","quote":"x"}],'
+              '"analysis":"a"},{"source":"context:0","quote":"y","analysis":"b"}],'
+              '"decision":"accept","reason":""}')
+
+    def hook(n, body, system):
+        return broken
+
+    _, _, calls, raw = _setup_harness(env, monkeypatch, first_replies=('好滴',), review_hook=hook)
+    live = DraftRuntime('draft-test', generator_ref='g-0001')
+    try:
+        result = live.draft(dict(request_id='r2', input=raw))
+    finally:
+        live.close()
+    assert len(calls['review_messages']) == 2
+    assert result['replies'] == [] and result['pipeline']['decision'] == 'block'
+    assert result['pipeline'].get('review_format_failed') is True
+    assert result['pipeline'].get('failed_stage'), '审核格式失败被伪装成了正常审核拦截（failed_stage 为空）'
+    assert all(m['role'] != 'assistant' for m in calls['review_messages'][1])
+    # Retry user message must remain valid JSON so downstream parsers/models can read it cleanly.
+    json.loads(calls['review_messages'][1][-1]['content'])
+
+
+def test_repair_cannot_drop_accepted_bubbles_even_with_high_score(env, monkeypatch):
+    def review(n, body, system):
+        checks = []
+        for t in body['replies']:
+            src = body['conversation']['context'][-1]
+            q = _synthetic_quote(src.get('text'))
+            bad = '在哪' in t
+            checks.append(dict(reply=t, evidence=[dict(source=src['source_id'], quote=q)],
+                              analysis='核对', decision='revise' if bad else 'accept',
+                              reason='需要确认地点' if bad else ''))
+        return json.dumps(dict(checks=checks), ensure_ascii=False)
+
+    _, _, calls, raw = _setup_harness(
+        env, monkeypatch, first_replies=('好滴', '在哪？'),
+        score_map={('好滴', '在哪？'): 0.05, ('马上就到',): 0.95, ('好滴',): 0.85},
+        review_hook=review,
+        repair_hook=lambda s, u: json.dumps(dict(replies=['马上就到']), ensure_ascii=False),
+    )
+    live = DraftRuntime('draft-test', generator_ref='g-0001')
+    try:
+        result = live.draft(dict(request_id='r3', input=raw))
+    finally:
+        live.close()
+    assert not (result['replies'] == ['马上就到'] and result['pipeline'].get('review_repair') == 'revised_accept')
+    if result['pipeline'].get('review_repair') == 'accepted_only':
+        assert '好滴' in result['replies']
+
+
+def test_direct_v3_no_brief_and_direct_records_delivered(env, monkeypatch):
+    _, _, calls, raw = _setup_harness(env, monkeypatch, keep_first_candidate=True, default_score=0.8)
+    live = DraftRuntime('draft-test', generator_ref='g-0001')
+    try:
+        result = live.draft(dict(request_id='r4', input=raw))
+    finally:
+        live.close()
+    assert calls['brief_calls'] == 0
+    m = re.search(r'<materials>\n(.*?)\n</materials>', calls['writer_users'][-1], re.S)
+    assert m
+    mat = json.loads(m.group(1))
+    assert 'brief' not in mat and 'target' in mat and 'records' in mat
+    assert result['pipeline'].get('failed_stage') is None
+
+
+def test_people_wiki_context_reaches_writer_and_reviewer_safely(env, monkeypatch):
+    review_bodies = []
+
+    class FakeLib:
+        def self_profile(self, case):
+            return dict(records=[dict(field='hometown', value='示例市')])
+
+    class StubBackground:
+        library = FakeLib()
+
+        def message(self, *a, **k):
+            return {'role': 'system', 'content': ''}
+
+        def search(self, case, query, top_k=3, project_result=None):
+            raw = {'card': {'relation': '示例称呼关系卡'}}
+            return dict(results=[project_result(raw) if project_result else raw['card']])
+
+    def review(n, body, system):
+        review_bodies.append(body)
+        bg = body.get('people_background') or []
+        assert bg
+        src = body['conversation']['context'][-1]
+        checks = [dict(reply=t, evidence=[dict(source=src['source_id'], quote=_synthetic_quote(src['text']))],
+                      analysis='核对', decision='accept', reason='')
+                  for t in body['replies']]
+        checks[0]['evidence'].append(dict(source=bg[0]['source_id'], quote='示例市'))
+        return json.dumps(dict(checks=checks), ensure_ascii=False)
+
+    _, _, calls, raw = _setup_harness(
+        env, monkeypatch, kind='private',
+        context_text=[('今天心情不错', True), ('你看这个', False)],
+        first_replies=('挺好的',), review_hook=review,
+    )
+    monkeypatch.setattr(_StrategyHistoryCase, 'lookup',
+                        lambda self, t, q: [dict(role='self', time=1.0, text='老妈今天辛苦了')] if t == 'self' else [])
+    live = DraftRuntime('draft-test', generator_ref='g-0001')
+    try:
+        stub = StubBackground()
+        live.generator._background = stub
+        live.generator.pipeline.background = stub
+        result = live.draft(dict(request_id='r5', input=raw))
+    finally:
+        live.close()
+    joined = '\n'.join(calls['writer_users'])
+    pc = json.loads(re.search(r'<people_context>\n(.*?)\n</people_context>', joined, re.S).group(1))
+    assert pc['self_basic'], f"self_basic 为空（接口异常被静默吞掉）: {pc}"
+    assert pc['peers'][0]['wiki_cards'], f"wiki_cards 为空（接口异常被静默吞掉）: {pc}"
+    assert '老妈今天辛苦了' in joined
+    assert review_bodies and 'people_background' in review_bodies[0]
+    assert result['pipeline']['decision'] == 'allow'
+
+
+def test_multi_case_same_runtime_does_not_leak_previous_people_context(env, monkeypatch):
+    state = {'mode': 1}
+
+    def fake_lookup(self, tool, query):
+        if tool == 'self' and state['mode'] == 1:
+            return [dict(role='self', time=1.0, text='老妈早安')]
+        return []
+
+    def patches():
+        monkeypatch.setattr(_StrategyHistoryCase, 'lookup', fake_lookup)
+        monkeypatch.setattr(wiki_library.WikiLibrary, 'self_profile', lambda self, case, **k: dict(records=[]))
+        monkeypatch.setattr(wiki_library.WikiLibrary, 'search', lambda self, case, q, **k: dict(results=[]))
+
+    _, _, calls, raw = _setup_harness(
+        env, monkeypatch, kind='private',
+        context_text=[('最近如何', True), ('刚看到消息', False)],
+        first_replies=('还行',), patches=patches,
+    )
+    live = DraftRuntime('draft-test', generator_ref='g-0001')
+    try:
+        live.draft(dict(request_id='m1', input=raw))
+        first_count = len(calls['writer_users'])
+        state['mode'] = 2
+        raw2 = dict(raw)
+        raw2['context'] = list(raw['context']) + [
+            dict(raw['context'][-1], text='换个话题说晚饭', is_self=False, timestamp=float(raw['context'][-1].get('timestamp', 1700000000)) + 100)]
+        live.draft(dict(request_id='m2', input=raw2))
+        second_writer = calls['writer_users'][first_count:]
+    finally:
+        live.close()
+    assert second_writer
+    assert '老妈早安' not in '\n'.join(second_writer)
+
+
+def test_strategy_revision_prompt_keeps_identity_and_no_empty_rule_conflict(env, monkeypatch):
+    _, _, calls, raw = _setup_harness(env, monkeypatch, first_replies=('普通一句',), default_score=0.02)
+    live = DraftRuntime('draft-test', generator_ref='g-0001')
+    try:
+        live.draft(dict(request_id='r6', input=raw))
+    finally:
+        live.close()
+    assert calls['revision_systems'], '未触发策略改稿请求'
+    sys_prompt = calls['revision_systems'][0]
+    assert '<speaker_identity>' in sys_prompt
+    assert '允许不回复时也可收住' not in sys_prompt
+    assert '同一备选' not in sys_prompt
+
+
+def test_forced_reply_offline_prompt_contract_matches_validator(env, monkeypatch):
+    _, _, calls, raw = _setup_harness(env, monkeypatch)
+    live = DraftRuntime('draft-test', generator_ref='g-0001')
+    try:
+        b = live.generator._builder
+        case = dict(chat_type='private', chat_name='合成',
+                    context=[dict(sender='对方', text='在吗', is_self=False)],
+                    input_cutoff=dict(timestamp=1700000000.0), source_chat_id=raw['source_chat_id'])
+        msgs = b.build_messages(
+            case, '<example id="e1"><response>嗯</response></example>', True,
+            draft_material=dict(direct_v3=True, rhythm_v4=True,
+                                materials={'target': {'line': 1}, 'records': []}, quality_prompts=True))
+    finally:
+        live.close()
+    assert '不得返回空数组' in msgs[0]['content'] or '至少包含一条非空消息' in msgs[0]['content']
+
+
+def test_review_and_repair_requests_run_under_semantic_cache_validation(env, monkeypatch):
+    seen = {}
+
+    def review(n, body, system):
+        seen['review_has_validator'] = not icache.response_valid('garbage-not-json')
+        src = body['conversation']['context'][-1]
+        return json.dumps(dict(checks=[dict(reply=t, evidence=[dict(source=src['source_id'], quote=_synthetic_quote(src['text']))],
+                                            analysis='核对', decision='revise', reason='改写')
+                                       for t in body['replies']]), ensure_ascii=False)
+
+    def repair(system, user):
+        seen['repair_has_validator'] = not icache.response_valid('garbage-not-json')
+        return json.dumps(dict(replies=['换一句']), ensure_ascii=False)
+
+    _, _, calls, raw = _setup_harness(
+        env, monkeypatch, first_replies=('原句',), review_hook=review, repair_hook=repair, default_score=0.8)
+    live = DraftRuntime('draft-test', generator_ref='g-0001')
+    try:
+        live.draft(dict(request_id='c1', input=raw))
+    finally:
+        live.close()
+    assert seen.get('review_has_validator') is True, '信息核对请求没有注册缓存语义校验器（坏响应会写进缓存）'
+    assert seen.get('repair_has_validator') is True, '审核后改稿请求没有注册缓存语义校验器'
+
+
+def test_material_ask_runs_under_semantic_cache_validation(env, monkeypatch):
+    seen = {}
+
+    class ProbeTransport:
+        pass
+
+    # Probe via patches after harness Transport defined: wrap pipeline.ChatClient / draft.build_clients
+    _, _, calls, raw = _setup_harness(env, monkeypatch)
+
+    orig_transport = pipeline.ChatClient
+
+    class WrappingTransport:
+        def __init__(self, settings, model):
+            self.model_name = model['model']
+            self._inner = orig_transport(settings, model)
+
+        def chat(self, messages, **kwargs):
+            calls['order'].append('llm')
+            system = next((m['content'] for m in messages if m.get('role') == 'system'), '')
+            if system.startswith(material_agent.CURRENT_TURN):
+                seen['focus_has_validator'] = not icache.response_valid('garbage-not-json')
+            return self._inner.chat(messages, **kwargs)
+
+    monkeypatch.setattr(pipeline, 'ChatClient', WrappingTransport)
+    monkeypatch.setattr(draft, 'build_clients', WrappingTransport)
+    live = DraftRuntime('draft-test', generator_ref='g-0001')
+    try:
+        live.draft(dict(request_id='c2', input=raw))
+    finally:
+        live.close()
+    assert seen.get('focus_has_validator') is True, '资料阶段 ask 请求没有注册缓存语义校验器'
+
+
+def test_recheck_format_failure_propagates_review_format_failed_flag(env, monkeypatch):
+    calls = {'n': 0}
+
+    def review(n, body, system):
+        calls['n'] += 1
+        if calls['n'] == 1:
+            src = body['conversation']['context'][-1]
+            return json.dumps(dict(checks=[dict(reply=t, evidence=[dict(source=src['source_id'], quote=_synthetic_quote(src['text']))],
+                                                analysis='需改', decision='revise', reason='有误')
+                                           for t in body['replies']]), ensure_ascii=False)
+        return '{"broken": true}'
+
+    _, _, raw_calls, raw = _setup_harness(
+        env, monkeypatch, first_replies=('原稿一句',), review_hook=review,
+        repair_hook=lambda s, u: json.dumps(dict(replies=['改后一句']), ensure_ascii=False), default_score=0.8)
+    live = DraftRuntime('draft-test', generator_ref='g-0001')
+    try:
+        result = live.draft(dict(request_id='c3', input=raw))
+    finally:
+        live.close()
+    assert result['replies'] == []
+    assert result['pipeline'].get('review_format_failed') is True, '改稿复核格式失败未透传到最终 pipeline 状态'
+    assert result['pipeline'].get('failed_stage')
+
+
+def test_people_metadata_fields_cannot_pass_as_verbatim_evidence(env, monkeypatch):
+    # Reviewer cites metadata value (source_id string or kind) instead of actual fact content.
+    def fake_search(self, case, q, **k):
+        return dict(results=[{'card': {'relation': '真实人物关系正文片段'}}])
+
+    def patches():
+        monkeypatch.setattr(_StrategyHistoryCase, 'lookup', lambda self, t, q: [])
+        monkeypatch.setattr(wiki_library.WikiLibrary, 'self_profile', lambda self, case, **k: dict(records=[]))
+        monkeypatch.setattr(wiki_library.WikiLibrary, 'search', fake_search)
+
+    def review(n, body, system):
+        bg = body.get('people_background') or []
+        src = next((s for s in bg if s.get('source_id')), None)
+        q = src['source_id'] if src else 'background:0'
+        checks = [dict(reply=t, evidence=[dict(source=src['source_id'] if src else 'background:0', quote=q)],
+                      analysis='用编号当证据', decision='accept', reason='')
+                  for t in body['replies']]
+        return json.dumps(dict(checks=checks), ensure_ascii=False)
+
+    _, _, calls, raw = _setup_harness(
+        env, monkeypatch, kind='private', first_replies=('好滴',), review_hook=review, patches=patches)
+    live = DraftRuntime('draft-test', generator_ref='g-0001')
+    _install_stub_bg(live)
+    try:
+        result = live.draft(dict(request_id='c4', input=raw))
+    finally:
+        live.close()
+    assert result['pipeline']['decision'] != 'allow', 'source_id 元数据被当作人物事实逐字证据放行'
+
+
+def test_people_kind_and_field_labels_cannot_pass_as_evidence(env, monkeypatch):
+    def review(n, body, system):
+        bg = body.get('people_background') or []
+        b0 = bg[0] if bg else {}
+        src = b0.get('source_id', 'background:0')
+        # Use kind value or field label
+        q = b0.get('kind') or 'field'
+        checks = [dict(reply=t, evidence=[dict(source=src, quote=q)], analysis='kind当证据', decision='accept', reason='')
+                  for t in body['replies']]
+        return json.dumps(dict(checks=checks), ensure_ascii=False)
+
+    def patches():
+        monkeypatch.setattr(wiki_library.WikiLibrary, 'self_profile',
+                            lambda self, case, **k: dict(records=[dict(field='hometown', value='示例城市')]))
+
+    _, _, calls, raw = _setup_harness(
+        env, monkeypatch, kind='private', first_replies=('好滴',), review_hook=review, patches=patches)
+    live = DraftRuntime('draft-test', generator_ref='g-0001')
+    _install_stub_bg(live)
+    try:
+        result = live.draft(dict(request_id='c5', input=raw))
+    finally:
+        live.close()
+    assert result['pipeline']['decision'] != 'allow', 'kind 等元数据标签被当作人物事实证据放行'
+
+
+def test_case_eligibility_validate_runs_before_any_material_llm(env, monkeypatch):
+    _, _, calls, raw = _setup_harness(env, monkeypatch)
+    # Spy on history sources validate call order relative to LLM calls.
+    import src.data.online as hs
+    orig_validate = hs.validate_online
+    def spy_validate(sources, row, **kw):
+        calls['order'].append('validate_case')
+        return orig_validate(sources, row, **kw)
+    monkeypatch.setattr(hs, 'validate_online', spy_validate)
+    live = DraftRuntime('draft-test', generator_ref='g-0001')
+    try:
+        live.draft(dict(request_id='c6', input=raw))
+    finally:
+        live.close()
+    assert 'validate_case' in calls['order'], '未捕获逐题来源校验'
+    assert calls['order'].index('validate_case') < calls['order'].index('llm'), (
+        f"第一次 LLM 请求早于逐题资格校验，调用顺序前 8 项: {calls['order'][:8]}")
+
+
+def test_direct_v3_keeps_confirmed_aliases_and_wiki_corrections(env, monkeypatch):
+    def patches():
+        from src.generator.context.persona import PersonaPromptBuilder
+        monkeypatch.setattr(PersonaPromptBuilder, '_confirmed_aliases_layer',
+                            lambda self, case, ctx: '\n<confirmed_aliases>合成别名标记XYZ</confirmed_aliases>')
+        monkeypatch.setattr(PersonaPromptBuilder, '_wiki_corrections_layer',
+                            lambda self, case, ctx: '\n<wiki_corrections>合成Wiki纠正标记ABC</wiki_corrections>')
+
+    _, _, calls, raw = _setup_harness(env, monkeypatch, patches=patches)
+    live = DraftRuntime('draft-test', generator_ref='g-0001')
+    try:
+        live.draft(dict(request_id='c7', input=raw))
+    finally:
+        live.close()
+    all_prompt_text = '\n'.join(calls['writer_systems'] + calls['writer_users'])
+    assert '合成别名标记XYZ' in all_prompt_text, '确认别名层在 direct_v3 中被丢弃'
+    assert '合成Wiki纠正标记ABC' in all_prompt_text, 'Wiki 纠正层在 direct_v3 中被丢弃'
+
+
+def test_build_prompt_direct_call_uses_same_draft_material_branch(env, monkeypatch):
+    source, _, calls, raw = _setup_harness(env, monkeypatch)
+    live = DraftRuntime('draft-test', generator_ref='g-0001')
+    try:
+        gen = live.generator
+        case = dict(source.roles['development'][0])
+        msgs = gen.build_prompt(case, True)
+    finally:
+        live.close()
+    sys_text = '\n'.join(m['content'] for m in msgs if m['role'] == 'system')
+    assert 'own_voice' in sys_text, '独立 build_prompt 未走与正式生成一致的 direct_v3 提示分支'
+
+
+def test_people_quotes_pick_most_recent_five(env, monkeypatch):
+    # lookup('self') returns newest-first (time 20..1)
+    rows = [dict(role='self', time=float(i), text=f'老妈第{i}次') for i in range(20, 0, -1)]
+    def patches():
+        monkeypatch.setattr(_StrategyHistoryCase, 'lookup', lambda self, t, q: rows if t == 'self' else [])
+        monkeypatch.setattr(wiki_library.WikiLibrary, 'self_profile', lambda self, case, **k: dict(records=[]))
+        monkeypatch.setattr(wiki_library.WikiLibrary, 'search', lambda self, case, q, **k: dict(results=[]))
+
+    _, _, calls, raw = _setup_harness(
+        env, monkeypatch, kind='private', context_text=[('最近聊', False), ('说说', False)], patches=patches)
+    live = DraftRuntime('draft-test', generator_ref='g-0001')
+    try:
+        live.draft(dict(request_id='c8', input=raw))
+    finally:
+        live.close()
+    m = re.search(r'<people_context>\n(.*?)\n</people_context>', calls['writer_users'][-1], re.S)
+    assert m, '未注入 people_context'
+    pc = json.loads(m.group(1))
+    q_list = (pc['peers'][0].get('self_address_quotes') or pc['peers'][0].get('kinship_mentions') or [])
+    joined = '\n'.join(q_list)
+    assert '老妈第20次' in joined and '老妈第1次' not in joined, f'未按最近优先选取: {q_list}'
+
+
+def test_strategy_revision_receives_people_context(env, monkeypatch):
+    def patches():
+        monkeypatch.setattr(_StrategyHistoryCase, 'lookup', lambda self, t, q: [])
+        monkeypatch.setattr(wiki_library.WikiLibrary, 'self_profile',
+                            lambda self, case, **k: dict(records=[dict(field='hometown', value='示例家乡')]))
+        monkeypatch.setattr(wiki_library.WikiLibrary, 'search', lambda self, case, q, **k: dict(results=[]))
+
+    seen_rev = []
+    def strategy(system, user):
+        seen_rev.append(json.loads(user))
+        return json.dumps(dict(keep=True, why='保留'), ensure_ascii=False)
+
+    _, _, calls, raw = _setup_harness(
+        env, monkeypatch, default_score=0.02, strategy_hook=strategy, patches=patches)
+    live = DraftRuntime('draft-test', generator_ref='g-0001')
+    try:
+        live.draft(dict(request_id='c9', input=raw))
+    finally:
+        live.close()
+    assert seen_rev, '未触发策略改稿'
+    assert 'people_context' in seen_rev[0], '低分策略改稿没有收到初稿所依赖的 people_context'
+
+
+def test_strict_accepted_bubble_position_must_stay_fixed(env, monkeypatch):
+    def review(n, body, system):
+        checks = []
+        for t in body['replies']:
+            src = body['conversation']['context'][-1]
+            bad = '在哪' in t
+            checks.append(dict(reply=t, evidence=[dict(source=src['source_id'], quote=_synthetic_quote(src['text']))],
+                              analysis='核对', decision='revise' if bad else 'accept', reason='问句退回' if bad else ''))
+        return json.dumps(dict(checks=checks), ensure_ascii=False)
+
+    # Original: ['好滴'(accept), '在哪？'(revise)]. Revised moves 好滴 to index 1 and puts explanation first.
+    _, _, calls, raw = _setup_harness(
+        env, monkeypatch, first_replies=('好滴', '在哪？'),
+        score_map={('好滴', '在哪？'): 0.05, ('补充说明', '好滴'): 0.95, ('好滴',): 0.8},
+        review_hook=review,
+        repair_hook=lambda s, u: json.dumps(dict(replies=['补充说明', '好滴']), ensure_ascii=False),
+    )
+    live = DraftRuntime('draft-test', generator_ref='g-0001')
+    try:
+        result = live.draft(dict(request_id='c10', input=raw))
+    finally:
+        live.close()
+    assert not (result['replies'] == ['补充说明', '好滴'] and result['pipeline'].get('review_repair') == 'revised_accept')
+
+
+def test_group_phrase_trim_to_empty_in_forced_mode_does_not_crash(env, monkeypatch):
+    source, _, calls, raw = _setup_harness(env, monkeypatch, kind='group', first_replies=('哈哈哈',), default_score=0.8)
+    live = DraftRuntime('draft-test', generator_ref='g-0001')
+    try:
+        pipe = live.generator.pipeline
+        class EmptyPhrases:
+            def blocked(self, *a):
+                return []
+            def prompt(self, *a):
+                return nullcontext()
+            def trim(self, replies, blocked):
+                return []
+        pipe.phrases = EmptyPhrases()
+        oc = dict(source.roles['development'][0])
+        out = pipe.generate(oc, forced_reply=True, constraints=None, review_prompt=None)
+    finally:
+        live.close()
+    assert out['pipeline']['decision'] in ('draft', 'silence')
+
+
+def test_kinship_mentions_not_presented_as_assertive_relationship(env, monkeypatch):
+    def patches():
+        monkeypatch.setattr(_StrategyHistoryCase, 'lookup',
+                            lambda self, t, q: [dict(role='self', time=2.0, text='我妈妈去旅行了')] if t == 'self' else [])
+        monkeypatch.setattr(wiki_library.WikiLibrary, 'self_profile', lambda self, case, **k: dict(records=[]))
+        monkeypatch.setattr(wiki_library.WikiLibrary, 'search', lambda self, case, q, **k: dict(results=[]))
+
+    _, _, calls, raw = _setup_harness(
+        env, monkeypatch, kind='private', context_text=[('嗨', False), ('嗯', False)], patches=patches)
+    live = DraftRuntime('draft-test', generator_ref='g-0001')
+    try:
+        live.draft(dict(request_id='k1', input=raw))
+    finally:
+        live.close()
+    full = '\n'.join(calls['writer_users'])
+    m = re.search(r'<people_context>\n(.*?)\n</people_context>', full, re.S)
+    assert m
+    pc = json.loads(m.group(1))
+    peer = pc['peers'][0]
+    assert 'kinship_mentions' in peer and 'self_address_quotes' not in peer
+    assert '判断' in full and '关系以此证据为准' not in full
+
+
+def test_permit_rejection_triggers_zero_llm_requests(env, monkeypatch):
+    source, _, calls, raw = _setup_harness(env, monkeypatch, kind='private')
+    live = DraftRuntime('draft-test', generator_ref='g-0001')
+    try:
+        pipe = live.generator.pipeline
+        oc = dict(source.roles['development'][0])
+        with pytest.raises(Exception):
+            pipe.generate(oc, forced_reply=True, constraints=SimpleNamespace(generation_permit=object()),
+                          review_prompt=None)
+    finally:
+        live.close()
+    assert 'llm' not in calls['order'], f'许可校验拒绝前已发生模型调用: {calls["order"][:5]}'
+
+
+def test_people_real_content_string_passes_as_evidence(env, monkeypatch):
+    # Control counterpart to the two metadata-rejection tests above: quoting real value '示例城市' must allow.
+    def review(n, body, system):
+        checks = []
+        for t in body['replies']:
+            src = body['conversation']['context'][-1]
+            checks.append(dict(reply=t, evidence=[dict(source=src['source_id'], quote=_synthetic_quote(src['text'])),
+                                               dict(source='background:0', quote='示例城市')],
+                              analysis='核对', decision='accept', reason=''))
+        return json.dumps(dict(checks=checks), ensure_ascii=False)
+
+    _, _, calls, raw = _setup_harness(env, monkeypatch, kind='private', first_replies=('好滴',), review_hook=review)
+    live = DraftRuntime('draft-test', generator_ref='g-0001')
+    _install_stub_bg(live)
+    try:
+        result = live.draft(dict(request_id='c5b', input=raw))
+    finally:
+        live.close()
+    assert result['pipeline']['decision'] == 'allow'

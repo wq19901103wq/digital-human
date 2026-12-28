@@ -512,6 +512,20 @@ class ReplyGenerator:
             _logger.warning("风格召回失败，降级为无示例: %s", exc)
             return "(无)"
 
+    def _validate_case_eligibility(self, case: dict[str, Any], constraints=None) -> None:
+        if self._history_sources is None:
+            return
+        self._material_seal.check()
+        self._history_sources.validate(case)
+        permit = constraints.generation_permit if constraints is not None else None
+        if permit is not None:
+            from src.data.judge_isolation import GenerationPermit
+            if not isinstance(permit, GenerationPermit):
+                raise ConfigError('未知生成隔离许可')
+            permit.check(case, self._history_sources.directory, self._prompt_root)
+        if permit is None and self._information_end >= case["input_cutoff"]["timestamp"]:
+            raise HistoryError("生成器静态学习材料晚于本题输入时间，禁止生成或复用")
+
     def build_prompt(self, case: dict[str, Any], forced_reply: bool | None = None, *,
                      constraints: GenerationConstraints | None = None,
                      draft_material=None) -> list[dict[str, str]]:
@@ -521,18 +535,9 @@ class ReplyGenerator:
         options = {} if constraints is None else {'constraints': constraints}
         if constraints is not None:
             self._check_request_sources(constraints)
+        self._validate_case_eligibility(case, constraints)
         if self._history_sources is not None:
             from ..history.sources import prompt_case
-            self._material_seal.check()
-            self._history_sources.validate(case)
-            permit = constraints.generation_permit if constraints is not None else None
-            if permit is not None:
-                from src.data.judge_isolation import GenerationPermit
-                if not isinstance(permit, GenerationPermit):
-                    raise ConfigError('未知生成隔离许可')
-                permit.check(case, self._history_sources.directory, self._prompt_root)
-            if permit is None and self._information_end >= case["input_cutoff"]["timestamp"]:
-                raise HistoryError("生成器静态学习材料晚于本题输入时间，禁止生成或复用")
             from src.data.online import OnlineCase
             rendering = {'online_time': self.pipeline is not None or isinstance(case, OnlineCase)}
             if draft_material is not None:
@@ -549,6 +554,7 @@ class ReplyGenerator:
                     self.pipeline.prepare_materials(case, constraints, None, draft_material, history, time.monotonic())
                 options['focus'] = draft_material['focus']
                 options['example_filter'] = draft_material.get('example_filter')
+            rendering['draft_material'] = draft_material
             messages = self._builder.build_messages(prompt_case(case), self._style_block(case, **options),
                                                     forced_reply, **rendering)
             if self._background is not None:
@@ -573,8 +579,8 @@ class ReplyGenerator:
                     if draft_material.get('people_context'):
                         messages[-1]['content'] += (
                             '\n<people_context>\n' + json.dumps(draft_material['people_context'], ensure_ascii=False) + '\n</people_context>'
-                            '\n<people_rule>people_context 是本人基础资料、当前聊天对象的 wiki 资料及本会话里本人喊过对方的原话证据。'
-                            '关系以此证据为准；对聊天对象本人说话一律用第二人称“你”（例如对方是你妈，对妈本人说“你”，绝不对她说“我妈”）。</people_rule>')
+                            '\n<people_rule>people_context 里有本人基础资料、当前聊天对象的 wiki 资料及 kinship_mentions（本会话中本人提过的亲属相关原话）。'
+                            '先结合上下文判断原话是不是在称呼当前聊天对象（“我妈…”这类谈论第三人的话不代表对方关系），确认关系后对聊天对象本人用第二人称“你”。</people_rule>')
                     messages[-1]['content'] += '\n按 system 中的 output_schema 输出 JSON。'
                 elif draft_material.get('direct_v3'):
                     messages[-1]['content'] += ('\n<materials>\n' + json.dumps(draft_material['materials'], ensure_ascii=False)

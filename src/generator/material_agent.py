@@ -6,6 +6,7 @@ import re
 from urllib.parse import urlsplit
 
 from src import tracing
+from src.infrastructure import cache
 from src.llm import LLMError, LLMRefusal
 from .context.kimi_web import ServiceError
 from .group_strategy import (BudgetExceeded, GroupStrategyEngine, GroupStrategyRunner,
@@ -107,8 +108,16 @@ class MaterialAgent(GroupStrategyEngine):
 
     def ask(self, stage, prompt, payload, valid, deadline):
         turns = [dict(role='system', content=prompt), dict(role='user', content=compact(payload))]
+        def valid_raw(r):
+            if not isinstance(r, str):
+                return False
+            try:
+                return isinstance(json.loads(r), dict)
+            except ValueError:
+                return False
         for _ in range(2):
-            raw = self.send(turns, deadline, stage)
+            with cache.validation(valid_raw):
+                raw = self.send(turns, deadline, stage)
             try:
                 result = json.loads(raw)
             except ValueError:
@@ -691,6 +700,8 @@ class TurnMaterialAgent(AdaptiveMaterialAgent):
                                 if int(k[1:]) in keep_lines}
         if self.cfg.get('direct_v3'):
             value['doc'].pop('brief', None)
+            if self.cfg.get('people_context_data'):
+                value['doc']['people_context'] = self.cfg['people_context_data']
             return value
         value['doc']['brief'] = self.brief
         value['system'] += '\n' + EDIT_FOCUS
