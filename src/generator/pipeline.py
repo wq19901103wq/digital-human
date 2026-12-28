@@ -21,7 +21,8 @@ from .group_strategy import GroupStrategyEngine
 from .private_strategy import PrivateStrategyRunner
 from .reply_policy import (_DIRECT_V3_RUNTIMES, _DIRECT_V3_SECOND_RUNTIME, _FULL_TOP3_RUNTIME, _PEOPLE_WIKI_RUNTIMES,
                            _PRE_TITLE_RUNTIME, _PRE_TOP3_RUNTIME, _RECOVERY_RUNTIME, _RETRIEVAL_RUNTIME,
-                           _REVIEW_REPAIR_RUNTIMES, _RHYTHM_V4_RUNTIMES, _THREE_TURN_RUNTIMES, _VOICE_V5_RUNTIME, resolve)
+                           _REVIEW_REPAIR_RUNTIMES, _RHYTHM_V4_RUNTIMES, _THREE_TURN_RUNTIMES, _VOICE_V5_RUNTIME,
+                           _VOICE_V6_RUNTIME, resolve)
 from .strategy_history import StrategyHistory
 
 _logger = logging.getLogger(__name__)
@@ -91,6 +92,19 @@ DIRECT_REVIEW_PROMPT_V6 = DIRECT_REVIEW_PROMPT_V4.replace(
 )
 
 
+DIRECT_REVIEW_PROMPT_V7 = DIRECT_REVIEW_PROMPT_V4.replace(
+    '4. 换词复述与多余解释（要和有态度的观点反应分清）：若某条气泡只是把对方刚说的判断或截图/OCR文字换个说法重讲一遍、没有本人的态度或反应（例如对方说“有把握拿捏”草稿写“有把握才公开”，截图写“拍下后给视频”草稿写“意思就是拍下才给”），对该条判 revise，reason 以「换词复述」开头。'
+    '若前半句已经自然接住话，后面又多加一条专门解释原因、科普背景或罗列资料细节的气泡，只针对多余的那条解释判 revise，reason 以「多余解释」开头。\n'
+    '明确放行：简短表态（“肯定的”“感觉会补吧”）、吐槽、站队、调侃、复读、惊讶、羡慕等有态度的自然反应都是好接话，不属于换词复述，不要拦。',
+    (
+        '4. 换词复述与白话解释啰嗦（只硬查这两类，语气小词或开场虚词壳本身不作硬拦截理由）：'
+        '(a) 换词复述：气泡把对方刚说的属性、判断或截图/OCR文字换个说法重讲一遍——包括换个说法后再硬接一句空泛评价（如对方说大户/有钱草稿写“那确实肥”；截图写“拍下后给视频”草稿写“得拍下才肯给视频啊”或改成“还得拍下才给视频，这套路有点膈应人”这类仍是重讲截图加一句反感）——判 revise，reason 以「换词复述」开头。'
+        '(b) 多余解释：出现白话解释动作或成语的前缀、自我解释（如“拿这么有名的开刀，就是杀鸡儆猴”里的“拿这么有名的开刀”），或前半句已自然接住话、后面又补解释原因或科普背景的气泡，判 revise，reason 以「多余解释」开头。\n'
+        '明确放行：有独立态度、立场、情绪反应或凝练总结的表达——成语/俗语总结（“杀鸡儆猴”）、简短表态（“肯定的”“肯定的，跑不掉”“感觉会补吧”）、吐槽、站队、调侃、惊讶、情绪或身体反应（“生的不敢吃”“装死也躲不过去”）——都不是换词复述，严禁以“换词复述”“没有新增信息/对话动作”判 revise。'
+    )
+)
+
+
 def _is_json_object(raw):
     if not isinstance(raw, str):
         return False
@@ -130,11 +144,13 @@ class ReplyPipeline:
         self.rhythm_v4 = self.direct_v3 and runtime in _RHYTHM_V4_RUNTIMES
         self.people_wiki = self.rhythm_v4 and runtime in _PEOPLE_WIKI_RUNTIMES
         self.voice_v5 = self.people_wiki and runtime == _VOICE_V5_RUNTIME
-        self.voice_v6 = self.people_wiki and runtime == _RECOVERY_RUNTIME
+        self.voice_v6 = self.people_wiki and runtime == _VOICE_V6_RUNTIME
+        self.voice_v7 = self.people_wiki and runtime == _RECOVERY_RUNTIME
         if self.direct_v3:
-            self.information_prompt = (DIRECT_REVIEW_PROMPT_V6 if self.voice_v6
-                                       else (DIRECT_REVIEW_PROMPT_V5 if self.voice_v5
-                                             else (DIRECT_REVIEW_PROMPT_V4 if self.rhythm_v4 else DIRECT_REVIEW_PROMPT)))
+            self.information_prompt = (DIRECT_REVIEW_PROMPT_V7 if self.voice_v7
+                                       else (DIRECT_REVIEW_PROMPT_V6 if self.voice_v6
+                                             else (DIRECT_REVIEW_PROMPT_V5 if self.voice_v5
+                                                   else (DIRECT_REVIEW_PROMPT_V4 if self.rhythm_v4 else DIRECT_REVIEW_PROMPT))))
         elif self.review_repair:
             self.information_prompt = self.information_prompt.rstrip() + '\n\n' + QUESTION_REVIEW_APPENDIX
         self.direct_group_examples = self.short_group_examples or (
@@ -186,6 +202,7 @@ class ReplyPipeline:
                 parts['people_wiki'] = self.people_wiki
                 parts['voice_v5'] = self.voice_v5
                 parts['voice_v6'] = self.voice_v6
+                parts['voice_v7'] = self.voice_v7
         settings = {**gen._settings, 'llm': {**gen._settings['llm'], 'max_retries': 0}}
 
         def chat(turns, timeout):
@@ -530,6 +547,10 @@ class ReplyPipeline:
             if parts.get('voice_v6'):
                 system += ('改掉三样东西：换词复述属性（改成有本人态度的直接反应）、白话解释前缀/解释尾巴（删掉解释前缀直甩成语或短判断，如删掉“拿这么有名的开刀”留“杀鸡儆猴”）、'
                            '空垫的开场议论虚词壳（如“确实，”“说实话，”这类删掉不影响意思的套话头）和旁观干点评腔。成语和短态度本身不算复述；两句独立短节奏保留两条短气泡，不揉成一条长逗号句；被调侃 AI 时直接接内容，别硬喊“你才AI”。')
+            if parts.get('voice_v7'):
+                system += ('修改口径：只改判 revise 的问题，优先把换词复述改成真正接话的本人短反应或短判断，不要换词重讲后硬加“有点意思/膈应”这类评价；删掉白话解释前缀或解释尾巴（如删掉“拿这么有名的开刀”直留成语）；'
+                           '措辞用朴素日常口语，避开测评腔、绕弯比喻和戏剧加戏词，也可顺手去掉“确实，/说实话，”这类空垫开头。成语和短态度本身不算复述。'
+                           '严格保持 current_replies 的条数不变、判 accept 的气泡逐字原位不动（不要增删气泡，也不要把一条拆成两条），只在原位改措辞；被调侃 AI 时直接接内容，别硬喊“你才AI”。')
         else:
             payload = dict(
                 current_replies=replies,
