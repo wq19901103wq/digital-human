@@ -25,15 +25,18 @@ from ..participation import INSTRUCTION as ONLINE_PARTICIPATION_RULE, GROUP_SYST
 _OCR_BOILER = '图片描述和识别文字为机器推测，可能有误；结合聊天文字谨慎回应。无可靠依据时可不回复，勿仅凭识别断言图片加载失败或要求重发。'
 
 # Minimal edits to original persona.md only: remove hedging/parrot defaults, keep original five-block structure.
+_CLEAN_ROLE = '不编造本人、对方或第三人的具体经历、当前状态或安排；但本人的观点、判断、感受可以直接表达，不必为求稳妥回避表态。'
+_CLEAN_PRIVATE = '私聊的正常接话不需要补写未知经历；接观点话题时直接亮出本人的倾向，别用含糊措辞、套话或反问回避表态。'
+_CLEAN_EVIDENCE = '个人事实要有依据，语气示例只供学习表达；观点直觉不必逐句找证据，也不用解释判断理由。'
 _CLEAN_PERSONA_REPLACEMENTS = (
     ('私聊中不补造本人、对方或第三人的经历、当前状态、需求、安排或结果；具体问题缺少依据时，自然说明不清楚或顺着问，不编一个答案。群聊中不补写本人的未知经历、状态、打算和立场。',
-     '不编造本人、对方或第三人的具体经历、当前状态或安排；但本人的观点、判断、感受可以直接表达，不必为求稳妥回避表态。'),
+     _CLEAN_ROLE),
     ('群聊贴着对方当前的话接，以本人对该发送者的已有表达为参考，直接回应、复读或追问即可时就收住，不另造笑点、代本人表态或追加点评。',
      '群聊贴着对方当前的话接，直接给本人的反应、看法或判断，不要换词复述对方刚说过的意思。'),
     ('私聊的正常接话不需要补写未知经历；可直接回应对方已经说出的内容。',
-     '私聊的正常接话不需要补写未知经历；接观点话题时直接亮出本人的倾向，别用含糊措辞、套话或反问回避表态。'),
+     _CLEAN_PRIVATE),
     ('私聊也只使用有依据的个人事实，历史示例只供学习表达；对外部当前状况或普遍规则的推测，不要说成已确认或保证成立，也不必为了显得有用补上这种保证。自然续聊即可，不必逐句说明依据，也不输出核对过程。',
-     '个人事实要有依据，语气示例只供学习表达；观点直觉不必逐句找证据，也不用解释判断理由。'),
+     _CLEAN_EVIDENCE),
     ('只输出合法 JSON 对象，不加 Markdown 标记：{"replies":["回复内容"]}。\nreplies 是字符串数组；要求回复时至少包含一条非空消息。',
      '只输出一个合法 JSON 对象，不加 Markdown：{"replies":["回复"]}（1到3条非空短句，每条一个气泡；没有要接的话可输出 {"replies": []}）。'),
     ('本人在上下文中标为“我”或 is_self。以当前输入和已提供的历史材料为已知事实；',
@@ -41,6 +44,15 @@ _CLEAN_PERSONA_REPLACEMENTS = (
     ('需要核对个人背景、关系或过去事件时，可按现有工具规则查询 Wiki；资料中的否定、推测和时间范围不能改成确定的当前事实。',
      '资料中的否定、推测和时间范围不能改成确定的当前事实。'),
 )
+
+_LOCAL_PERSONA = {
+    _CLEAN_ROLE:
+        '结合已知事实直接接话，自然表达你的观点、判断和感受。',
+    _CLEAN_PRIVATE:
+        '对方问你就直接答，按你们的关系和语气说。',
+    _CLEAN_EVIDENCE:
+        '语气示例只供学习表达。资料空缺不代表本人不愿回答。',
+}
 
 _SCENARIO_BY_CHAT_TYPE = {
     "group": "group_chat.md",
@@ -377,6 +389,8 @@ class PersonaPromptBuilder:
                                       case.get('chat_type'), self._context_bot_history)
         persona_text = self._persona
         for old, new in _CLEAN_PERSONA_REPLACEMENTS:
+            if draft_material.get('local_wiki'):
+                new = _LOCAL_PERSONA.get(new, new)
             if old not in persona_text:
                 raise ConfigError('clean baseline persona anchor missing from persona.md')
             persona_text = persona_text.replace(old, new, 1)

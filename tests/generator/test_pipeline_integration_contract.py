@@ -117,9 +117,11 @@ def _setup_harness(env, monkeypatch, kind='private', *, first_replies=('好滴',
                     udata = None
             if system.startswith(material_agent.CURRENT_TURN) or (isinstance(udata, dict) and 'targets' in udata):
                 t = (udata.get('targets') or [1])[-1] if isinstance(udata, dict) else 1
-                return json.dumps(dict(target=t, related=[], topic='合成话题', anchors=[], wiki=''),
+                calls['focus_prompt'] = system
+                return json.dumps(dict(target=t, related=[], topic='合成话题', anchors=[], wiki=calls.get('wiki_query', '')),
                                   ensure_ascii=False)
             if isinstance(udata, dict) and 'steps' in udata:
+                calls['search_prompt'] = system
                 return json.dumps(dict(action='enough', why='合成足够'), ensure_ascii=False)
             if isinstance(udata, dict) and 'candidates' in udata:
                 cands = list((udata.get('candidates') or {}).keys())
@@ -885,6 +887,8 @@ def test_people_wiki_self_basic_excludes_residence(env, monkeypatch):
      dict(direct_v3=True, rhythm_v4=True, people_wiki=True, voice_v5=False, voice_v6=False, voice_v7=True, prompt='v7')),
     (reply_policy._RECOVERY_RUNTIME,
      dict(direct_v3=False, rhythm_v4=False, people_wiki=False, voice_v5=False, voice_v6=False, voice_v7=False, prompt='clean')),
+    (reply_policy._LOCAL_WIKI_RUNTIME,
+     dict(direct_v3=False, rhythm_v4=False, people_wiki=False, voice_v5=False, voice_v6=False, voice_v7=False, prompt='bound')),
     (reply_policy._RHYTHM_RUNTIME,
      dict(direct_v3=False, rhythm_v4=False, people_wiki=False, voice_v5=False, voice_v6=False, voice_v7=False, prompt='bound')),
     (reply_policy._BOUND_RUNTIME,
@@ -980,6 +984,7 @@ def test_bound_writer_handles_no_other_speaker_without_target_instruction(env, m
 @pytest.mark.parametrize('runtime,configured,enabled', [
     (reply_policy._RECOVERY_RUNTIME, ('group', 'private'), ()),
     (reply_policy._BOUND_RUNTIME, ('group', 'private'), ()),
+    (reply_policy._RHYTHM_RUNTIME, ('group', 'private'), ('group', 'private')),
     (reply_policy._implementation(), (), ()),
     (reply_policy._implementation(), ('group',), ('group',)),
     (reply_policy._implementation(), ('private',), ('private',)),
@@ -1055,3 +1060,47 @@ def test_repeated_revision_keeps_best_valid_draft(env, monkeypatch, runtime, att
         live.close()
     assert len(calls['revision_systems']) == attempts
     assert json.loads(calls['review_messages'][0][-1]['content'])['replies'] == ['周六去']
+
+
+@pytest.mark.parametrize('kind', ['private', 'group'])
+@pytest.mark.parametrize('runtime,query,keep,lookup', [
+    (reply_policy._RHYTHM_RUNTIME, '本人 residence', True, False),
+    (reply_policy._implementation(), '本人 residence', True, True),
+    (reply_policy._implementation(), '本人 school', False, True),
+    (reply_policy._implementation(), '本人 hometown', False, True),
+    (reply_policy._implementation(), '', False, False),
+])
+def test_local_personal_lookup_through_writer(env, monkeypatch, kind, runtime, query, keep, lookup):
+    from src.generator.context import persona
+    queries = []
+
+    class Library(_StubBackground):
+        def search(self, case, q, top_k=3, project_result=None):
+            queries.append(q)
+            if q == '本人 hometown':
+                return dict(results=[])
+            row = dict(card=dict(facts=[dict(field='residence', value='合成南岸')]))
+            return dict(results=[project_result(row)])
+
+    _, cfg, calls, raw = _setup_harness(
+        env, monkeypatch, kind=kind, runtime_target=runtime, keep_first_candidate=keep,
+        context_text=[({'本人 residence': '你平时住哪边呀', '本人 school': '从哪个学校毕业的',
+                        '本人 hometown': '你老家在哪呀', '': '哈哈哈'}[query], False)])
+    monkeypatch.setattr(_StrategyHistoryCase, 'lookup', lambda *args: [])
+    cfg['reply_pipeline'][kind]['prompts']['search_turn'] = '旧版检索配置'
+    write_json(env.gdir / 'config.json', cfg)
+    calls['wiki_query'] = query
+    live = DraftRuntime('draft-test', generator_ref='g-0001')
+    live.generator._builder._persona = '\n'.join(k for k, _ in persona._CLEAN_PERSONA_REPLACEMENTS)
+    live.generator.pipeline.background = live.generator._background = Library()
+    try:
+        live.draft(dict(request_id='local', input=raw))
+    finally:
+        live.close()
+    assert queries == ([query] if lookup else [])
+    assert ('合成南岸' in calls['writer_users'][0]) == (lookup and keep)
+    legacy = runtime == reply_policy._RHYTHM_RUNTIME
+    assert ('本人资料' in calls['focus_prompt']) == (not legacy)
+    assert ('本地 Wiki' in calls['search_prompt']) == (not legacy)
+    assert ('个人事实要有依据' in calls['writer_systems'][0]) == legacy
+    assert ('他人情况须有依据' in calls['review_messages'][0][0]['content']) == legacy

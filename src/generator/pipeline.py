@@ -21,7 +21,7 @@ from .context import kimi_web
 from .group_strategy import GroupStrategyEngine
 from .private_strategy import PrivateStrategyRunner
 from .reply_policy import (_DIRECT_V3_RUNTIMES, _DIRECT_V3_SECOND_RUNTIME, _FULL_TOP3_RUNTIME, _PEOPLE_WIKI_RUNTIMES,
-                           _BOUND_RUNTIME, _RHYTHM_RUNTIME, _PRE_TITLE_RUNTIME, _PRE_TOP3_RUNTIME, _RECOVERY_RUNTIME, _RETRIEVAL_RUNTIME,
+                           _BOUND_RUNTIME, _LOCAL_WIKI_RUNTIME, _RHYTHM_RUNTIME, _PRE_TITLE_RUNTIME, _PRE_TOP3_RUNTIME, _RECOVERY_RUNTIME, _RETRIEVAL_RUNTIME,
                            _REVIEW_REPAIR_RUNTIMES, _RHYTHM_V4_RUNTIMES, _THREE_TURN_RUNTIMES, _VOICE_V5_RUNTIME,
                            _VOICE_V6_RUNTIME, _VOICE_V7_RUNTIME, resolve)
 from .strategy_history import StrategyHistory
@@ -147,8 +147,12 @@ class ReplyPipeline:
         self.voice_v5 = self.people_wiki and runtime == _VOICE_V5_RUNTIME
         self.voice_v6 = self.people_wiki and runtime == _VOICE_V6_RUNTIME
         self.voice_v7 = self.people_wiki and runtime == _VOICE_V7_RUNTIME
-        self.bound_target = self.review_repair and runtime in (_BOUND_RUNTIME, _RHYTHM_RUNTIME)
+        self.bound_target = self.review_repair and runtime in (_BOUND_RUNTIME, _RHYTHM_RUNTIME, _LOCAL_WIKI_RUNTIME)
         self.orig_clean = self.bound_target or (self.review_repair and not self.direct_v3 and runtime == _RECOVERY_RUNTIME)
+        if self.bound_target and runtime == _LOCAL_WIKI_RUNTIME:
+            self.information_prompt = re.sub(
+                r'(?m)^2\. .*$', '2. 事实只核对与已知信息的矛盾，分清人物、时间、否定和条件。'
+                '没提过、没查到都不构成矛盾。观点、感受、玩笑可以直接说。', self.information_prompt)
         if self.bound_target:
             self.information_prompt += (
                 '\n核对事实时同时看原文的适用对象、例外和时间，日期不明不证明当时已生效。'
@@ -208,7 +212,9 @@ class ReplyPipeline:
                 cfg['direct_v3'] = True
                 parts['orig_clean'] = True
                 cfg['bound_target'] = self.bound_target
-                if self.policy['runtime_sha256'] == _RHYTHM_RUNTIME:
+                if self.policy['runtime_sha256'] == _LOCAL_WIKI_RUNTIME:
+                    cfg['local_wiki'] = parts['local_wiki'] = True
+                if self.policy['runtime_sha256'] in (_RHYTHM_RUNTIME, _LOCAL_WIKI_RUNTIME):
                     parts['message_rhythm'] = cfg['prompts'].get('message_rhythm')
                     cfg['stop_repeated_edits'] = bool(parts['message_rhythm'])
             if self.rhythm_v4:
@@ -624,6 +630,8 @@ class ReplyPipeline:
                 '不新增事实，不连续追问，不顺着认领或默认自己是 AI。只输出 JSON 对象 {"replies":[...]}，'
                 '返回 1 到 3 条非空回复；若怎么改都不自然，可返回 {"replies": []} 放弃。'
             )
+            if parts.get('local_wiki'):
+                system = system.replace('不新增事实', '与已知事实一致')
             if parts.get('message_rhythm'):
                 system += '\n' + parts['message_rhythm']
         seen = {tuple(replies)}
