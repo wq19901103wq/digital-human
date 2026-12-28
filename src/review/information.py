@@ -85,20 +85,24 @@ def review_information(case, replies, client, *, remaining, web_enabled, tool_re
             except (TypeError, ValueError):
                 value = None
             checks = value.get('checks') if isinstance(value, dict) and set(value) == {'checks'} else None
-            if (isinstance(checks, list) and len(checks) == len(replies) and all(
-                    isinstance(row, dict) and set(row) == {'reply', 'evidence', 'analysis', 'decision', 'reason'}
+            def valid_ref(ref):
+                return (isinstance(ref, dict) and set(ref) == {'source', 'quote'}
+                    and isinstance(ref['source'], str) and ref['source'] in sources
+                    and isinstance(ref['quote'], str) and ref['quote'].strip()
+                    and len(ref['quote']) <= 600
+                    and any(ref['quote'] in text for text in sources[ref['source']]))
+
+            def valid_check(row, reply):
+                return (isinstance(row, dict) and set(row) == {'reply', 'evidence', 'analysis', 'decision', 'reason'}
                     and row['reply'] == reply
                     and isinstance(row['analysis'], str) and row['analysis'].strip()
                     and row['decision'] in ('accept', 'revise') and isinstance(row['reason'], str)
                     and (row['decision'] == 'accept') == (not row['reason'].strip())
                     and isinstance(row['evidence'], list) and 1 <= len(row['evidence']) <= 5
-                    and all(isinstance(ref, dict) and set(ref) == {'source', 'quote'}
-                        and isinstance(ref['source'], str) and ref['source'] in sources
-                        and isinstance(ref['quote'], str) and ref['quote'].strip()
-                        and len(ref['quote']) <= 600
-                        and any(ref['quote'] in text for text in sources[ref['source']])
-                        for ref in row['evidence'])
-                    for row, reply in zip(checks, replies))
+                    and all(valid_ref(ref) for ref in row['evidence']))
+
+            if (isinstance(checks, list) and len(checks) == len(replies)
+                    and all(valid_check(row, reply) for row, reply in zip(checks, replies))
                     and sum(len(row['analysis']) for row in checks) <= 1800
                     and sum(len(row['reason']) for row in checks) <= 800):
                 result = dict(analysis='\n'.join(row['analysis'] for row in checks),

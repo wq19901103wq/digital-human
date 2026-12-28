@@ -113,7 +113,8 @@ class MaterialAgent(GroupStrategyEngine):
                 result = json.loads(raw)
             except ValueError:
                 result = None
-            if isinstance(result, dict):
+            is_dict = isinstance(result, dict)
+            if is_dict:
                 reason = isinstance(result.get('why'), str) and result['why'].strip()
                 if (reason or self.recover) and valid(result):
                     if not reason:
@@ -122,7 +123,7 @@ class MaterialAgent(GroupStrategyEngine):
                     tracing.note('material_decision', dict(stage=stage, result=result))
                     return result
             if self.recover:
-                self.issue(stage, 'invalid_action' if isinstance(result, dict) else 'invalid_response', 'unknown')
+                self.issue(stage, 'invalid_action' if is_dict else 'invalid_response', 'unknown')
             detail = dict(response=raw[:600]) if self.distilled else {}
             tracing.note('material_invalid', dict(stage=stage, **detail))
             if self.distilled:
@@ -608,7 +609,7 @@ def turn_text(text):
 
 def is_question_text(text):
     s = (text or '').strip()
-    return bool('?' in s or '？' in s or s.endswith('吗'))
+    return '?' in s or '？' in s or s.endswith('吗')
 
 
 def clean_turn_text(text):
@@ -685,8 +686,9 @@ class TurnMaterialAgent(AdaptiveMaterialAgent):
         value = super().document(row, u, pool, base)
         target = u['binding']['D']['target']
         focus = u['prompt']['focus']
+        keep_lines = {*focus['related'], target['line']}
         value['doc']['chat'] = {k: v for k, v in value['doc']['chat'].items()
-                                if int(k[1:]) in {*focus['related'], target['line']}}
+                                if int(k[1:]) in keep_lines}
         value['doc']['brief'] = self.brief
         value['system'] += '\n' + EDIT_FOCUS
         if self.recover:

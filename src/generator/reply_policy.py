@@ -18,9 +18,11 @@ from .scopes import online_candidate_scope
 # Only this exact extension adds forced historical drafts to the frozen live path.
 _PRE_DRAFT_RUNTIME = '7d1c23a190e409539baae511da3c6be47a6cd2a194b5323b765617135745af33'
 _DRAFT_RUNTIME = 'f2cd957578e22a23503587c2e2e4f71d73f7998a774f0fe7c7670e4a82db78f9'
-_RECOVERY_RUNTIME = '3c71aef93639ac91aa383dfa81a620d50dce9685462f60bc687748ab92860f9c'
+_RECOVERY_RUNTIME = 'efe112187a90b880d611fdd3452f47a2cd009fd271bff10b4ce3ebd075f69d8b'
 _PRE_QUALITY_RUNTIME = '2698e4607afd05aa2758f9a5fea6b976d416ae498ea399c81e5b8902deb2ebb6'
-_THREE_TURN_RUNTIMES = (_RECOVERY_RUNTIME, _PRE_QUALITY_RUNTIME)
+_QUALITY_QUESTION_RUNTIME = '3c71aef93639ac91aa383dfa81a620d50dce9685462f60bc687748ab92860f9c'
+_THREE_TURN_RUNTIMES = (_RECOVERY_RUNTIME, _QUALITY_QUESTION_RUNTIME, _PRE_QUALITY_RUNTIME)
+_REVIEW_REPAIR_RUNTIMES = (_RECOVERY_RUNTIME, _QUALITY_QUESTION_RUNTIME)
 _FULL_TOP3_RUNTIME = '1322dea6fd0cdb73c9b0953efdc24d7e87bc6e490a7f13273c17f38a0bf34eff'
 _PRE_TOP3_RUNTIME = 'd8c5812646578c9477b239a193c40adb61545051172261bddd9388ad2dcdafd8'
 _PRE_TITLE_RUNTIME = 'ff7fab1817be3be1d5cd8f61e24b8d92ffe588cae7e26d432d2e44122058a24d'
@@ -35,6 +37,15 @@ _AGENT_RUNTIME = '88c8df11d234a0beacecfbdff8cc300449b528add89928ec4cff4ef296b91a
 _QUERY_RUNTIME = '76cea609325a10f5163b2c3bed2168fd7c782f0b752467236dbad031de9d746a'
 _TRACE_RUNTIME = '5ef90ab2dde39172b2b8bbca94f7323c1c2727df09ab150e083292a96ae9de56'
 _RETRIEVAL_RUNTIME = '212ff5ce4c7e731828401eee404c525529231432f74d5cf81bbecc8459a31280'
+
+_LOGIC_MODES = ('focused-v2', 'adaptive-v1', 'adaptive-v2', 'adaptive-v3', 'adaptive-v4')
+_MATERIAL_MODES = ('focused-v1', *_LOGIC_MODES)
+_MATERIAL_FALLBACKS = (
+    (_RECOVERY_RUNTIME, 'adaptive-v4', _DISTILLED_RUNTIME),
+    (_DISTILLED_RUNTIME, 'adaptive-v3', _TURN_RUNTIME),
+    (_TURN_RUNTIME, 'adaptive-v2', _ADAPTIVE_RUNTIME),
+    (_ADAPTIVE_RUNTIME, 'adaptive-v1', _LOGIC_RUNTIME),
+)
 
 
 def _implementation():
@@ -57,11 +68,12 @@ def _environment(settings, config):
     llm = settings['llm']
     models = config['llm']
     base = [models.get(k) for k in ('group', 'private')] if 'group' in models or 'private' in models else [models]
-    models = [*base, config.get('draft_edit', {}).get('model'),
-              config.get('retriever', {}).get('reranker'),
-              *(config['reply_pipeline'].get(k, {}).get(field)
-                for k in ('private', 'group') for field in ('model', 'material_model'))]
-    endpoints = {model.get('base_url_env', llm['base_url_env']) for model in models if model}
+    extras = [config.get('draft_edit', {}).get('model'), config.get('retriever', {}).get('reranker')]
+    for kind in ('private', 'group'):
+        for field in ('model', 'material_model'):
+            extras.append(config['reply_pipeline'].get(kind, {}).get(field))
+    present = [m for m in (*base, *extras) if m]
+    endpoints = {m.get('base_url_env', llm['base_url_env']) for m in present}
     if 'DH_C280_URL' in endpoints:
         raise ConfigError('不能用实验代理作为新流水线的基础模型')
     return digest(dict(endpoints={k: os.environ.get(k, '').rstrip('/') for k in endpoints},
@@ -115,7 +127,7 @@ def resolve(config, settings, *, initializing=False):
     from .context.wiki_tools import _WEB_POLICIES, SENDER_HISTORY_POLICY
     policy = config['reply_pipeline']
     runtime, environment = _implementation(), _environment(settings, config)
-    logic = policy.get('material_agent') in ('focused-v2', 'adaptive-v1', 'adaptive-v2', 'adaptive-v3', 'adaptive-v4')
+    logic = policy.get('material_agent') in _LOGIC_MODES
     switches = config.get('retriever', {})
     if logic != ('context_logic' in switches) or (logic and (
             set(switches) - {'enabled', 'context_logic', 'example_instruction'} or policy['edit_chats'])):
@@ -123,28 +135,24 @@ def resolve(config, settings, *, initializing=False):
     frozen = policy.get('runtime_sha256')
     if runtime == _RECOVERY_RUNTIME and frozen in (
             _PRE_ACCESS_RUNTIME, _EDIT_REVIEW_RUNTIME, _PRE_RETRY_RUNTIME, _PRE_TITLE_RUNTIME, _PRE_TOP3_RUNTIME,
-            _FULL_TOP3_RUNTIME, _PRE_QUALITY_RUNTIME):
+            _FULL_TOP3_RUNTIME, _QUALITY_QUESTION_RUNTIME, _PRE_QUALITY_RUNTIME):
         runtime = frozen
-    for current, mode, previous in (
-            (_RECOVERY_RUNTIME, 'adaptive-v4', _DISTILLED_RUNTIME),
-            (_DISTILLED_RUNTIME, 'adaptive-v3', _TURN_RUNTIME),
-            (_TURN_RUNTIME, 'adaptive-v2', _ADAPTIVE_RUNTIME),
-            (_ADAPTIVE_RUNTIME, 'adaptive-v1', _LOGIC_RUNTIME)):
+    for current, mode, previous in _MATERIAL_FALLBACKS:
         if runtime == current and frozen and frozen != current and policy.get('material_agent') != mode:
             runtime = previous
-    if runtime == _LOGIC_RUNTIME and not logic and policy.get('runtime_sha256') in (
+    if runtime == _LOGIC_RUNTIME and not logic and frozen in (
             _PRE_DRAFT_RUNTIME, _DRAFT_RUNTIME, _RETRIEVAL_RUNTIME, _QUERY_RUNTIME, _AGENT_RUNTIME):
         runtime = _AGENT_RUNTIME
     if 'material_agent' in policy:
-        if (policy['material_agent'] not in ('focused-v1', 'focused-v2', 'adaptive-v1', 'adaptive-v2', 'adaptive-v3', 'adaptive-v4') or policy.get('retrieval_provider') != kimi_web.PROVIDER
+        if (policy['material_agent'] not in _MATERIAL_MODES or policy.get('retrieval_provider') != kimi_web.PROVIDER
                 or not all('prompts' in policy.get(kind, {}) for kind in ('group', 'private'))):
             raise ConfigError('资料获取策略需要群私共用的检索配置')
-        if not initializing and policy.get('runtime_sha256') != runtime:
+        if not initializing and frozen != runtime:
             raise ConfigError('资料获取策略与冻结版本不一致')
-    elif runtime == _AGENT_RUNTIME and policy.get('runtime_sha256') in (
+    elif runtime == _AGENT_RUNTIME and frozen in (
             _PRE_DRAFT_RUNTIME, _DRAFT_RUNTIME, _RETRIEVAL_RUNTIME, _QUERY_RUNTIME):
         runtime = _QUERY_RUNTIME
-    if runtime == _QUERY_RUNTIME and policy.get('runtime_sha256') in (
+    if runtime == _QUERY_RUNTIME and frozen in (
             _PRE_DRAFT_RUNTIME, _DRAFT_RUNTIME, _RETRIEVAL_RUNTIME):
         # The first Kimi pipeline keeps its legacy URL handling at replay time.
         runtime = _RETRIEVAL_RUNTIME
@@ -154,8 +162,8 @@ def resolve(config, settings, *, initializing=False):
     if initializing:
         policy.update(runtime_sha256=runtime, environment_sha256=environment)
     if 'retrieval_provider' in policy:
-        if policy['retrieval_provider'] != kimi_web.PROVIDER or not any(
-                'prompts' in policy.get(kind, {}) for kind in ('group', 'private')):
+        if policy['retrieval_provider'] != kimi_web.PROVIDER or (
+                'material_agent' not in policy and not any('prompts' in policy.get(kind, {}) for kind in ('group', 'private'))):
             raise ConfigError('联网检索需要支持的后端及资料策略')
     elif runtime == _RETRIEVAL_RUNTIME and policy.get('runtime_sha256') in (_PRE_DRAFT_RUNTIME, _DRAFT_RUNTIME):
         # Old versions keep the same prompts and never call the new web provider.
@@ -169,7 +177,6 @@ def resolve(config, settings, *, initializing=False):
             or policy.get('environment_sha256') != environment
             or not {'max_shots_per_case', 'shots_char_budget'} <= config.keys()):
         raise ConfigError('回复流水线版本、运行代码或模型设置与冻结配置不一致')
-    switches = config.get('retriever', {})
     online_candidate_scope(switches)
     if (config.get('context_projection') or not switches.get('enabled', True)
             or config.get('background', {}).get('policy') in _WEB_POLICIES):
@@ -186,9 +193,10 @@ def resolve(config, settings, *, initializing=False):
         if not account or account != memory['account'] or not config.get('self_name'):
             raise ConfigError('策略需要绑定本人身份及同一账号')
         backend = configured(memory['index_path'], memory['model_path'])
+        assets = backend.identity()['assets']
         if initializing:
-            policy['memory'] = memory = dict(memory, assets=backend.identity()['assets'])
-        if backend.identity()['assets'] != memory['assets']:
+            policy['memory'] = memory = dict(memory, assets=assets)
+        if assets != memory['assets']:
             raise ConfigError('策略记忆模型或索引不符')
     phrases = GroupPhrases(policy['phrases']) if 'phrases' in policy else None
     guard = pointwise.bound(policy['judge'])

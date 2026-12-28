@@ -19,7 +19,7 @@ from .context import kimi_web
 from .group_strategy import GroupStrategyEngine
 from .private_strategy import PrivateStrategyRunner
 from .reply_policy import (_FULL_TOP3_RUNTIME, _PRE_TITLE_RUNTIME, _PRE_TOP3_RUNTIME,
-                           _RECOVERY_RUNTIME, _RETRIEVAL_RUNTIME, _THREE_TURN_RUNTIMES, resolve)
+                           _RETRIEVAL_RUNTIME, _REVIEW_REPAIR_RUNTIMES, _THREE_TURN_RUNTIMES, resolve)
 from .strategy_history import StrategyHistory
 
 _logger = logging.getLogger(__name__)
@@ -56,17 +56,19 @@ class ReplyPipeline:
         self.background = generator._background
         self.name = config.get('self_name')
         self.logic = None
-        self.recover = self.policy.get('material_agent') == 'adaptive-v4'
-        self.short_group_examples = self.recover and self.policy['runtime_sha256'] in _THREE_TURN_RUNTIMES
-        self.review_repair = self.recover and self.policy['runtime_sha256'] == _RECOVERY_RUNTIME
+        mode = self.policy.get('material_agent')
+        runtime = self.policy['runtime_sha256']
+        self.recover = mode == 'adaptive-v4'
+        self.short_group_examples = self.recover and runtime in _THREE_TURN_RUNTIMES
+        self.review_repair = self.recover and runtime in _REVIEW_REPAIR_RUNTIMES
         if self.review_repair:
             self.information_prompt = self.information_prompt.rstrip() + '\n\n' + QUESTION_REVIEW_APPENDIX
         self.direct_group_examples = self.short_group_examples or (
-            self.recover and self.policy['runtime_sha256'] == _FULL_TOP3_RUNTIME)
-        self.distilled = self.recover or self.policy.get('material_agent') == 'adaptive-v3'
-        self.aligned = self.distilled or self.policy.get('material_agent') == 'adaptive-v2'
-        self.adaptive = self.aligned or self.policy.get('material_agent') == 'adaptive-v1'
-        if self.adaptive or self.policy.get('material_agent') == 'focused-v2':
+            self.recover and runtime == _FULL_TOP3_RUNTIME)
+        self.distilled = self.recover or mode == 'adaptive-v3'
+        self.aligned = self.distilled or mode == 'adaptive-v2'
+        self.adaptive = self.aligned or mode == 'adaptive-v1'
+        if self.adaptive or mode == 'focused-v2':
             from .fewshot.context_logic import ContextLogic
             self.logic = ContextLogic(generator._retriever.pool, config['retriever']['context_logic'], self.backend)
         self.bind_sources()
@@ -109,7 +111,7 @@ class ReplyPipeline:
                 raise ConfigError('资料获取提示未通过检查')
             gen._check_request_sources(constraints)
             model = cfg['model']
-            if self.review_repair and getattr(agent, 'model_stage', None) in ('focus', 'investigate', 'filter', 'brief'):
+            if self.review_repair and agent.model_stage in ('focus', 'investigate', 'filter', 'brief'):
                 model = cfg.get('material_model', model)
             return ChatClient(settings, dict(model, timeout_seconds=timeout)).chat(turns, json_mode=True)
 
@@ -127,7 +129,6 @@ class ReplyPipeline:
         row = _visible(case)
         budget = cfg.get('wall_budget_seconds', 300)
         deadline = start + budget if budget else None
-        engine = TurnMaterialAgent if self.aligned else AdaptiveMaterialAgent if self.adaptive else MaterialAgent
         if self.recover:
             from .material_agent import ReviewableMaterialAgent
             from .reply_policy import _EDIT_REVIEW_RUNTIME, _PRE_ACCESS_RUNTIME
@@ -138,6 +139,12 @@ class ReplyPipeline:
             engine = ReviewableMaterialAgent
         elif self.distilled:
             engine = DistilledMaterialAgent
+        elif self.aligned:
+            engine = TurnMaterialAgent
+        elif self.adaptive:
+            engine = AdaptiveMaterialAgent
+        else:
+            engine = MaterialAgent
         agent = engine(cfg, chat_fn=chat, mem_search=history,
                        wiki_search=wiki if self.background is not None else None,
                        search_fn=kimi_web.search, browse_fn=kimi_web.browse)
@@ -151,7 +158,7 @@ class ReplyPipeline:
         if self.aligned:
             parts['materials']['brief'] = agent.brief
             if self.review_repair:
-                parts['materials']['last_self_question'] = getattr(agent, 'last_self_question', '')
+                parts['materials']['last_self_question'] = agent.last_self_question
             parts['example_filter'] = lambda *args: agent.choose_examples(*args, deadline=deadline)
         return agent, plan, pool, deadline
 
@@ -281,8 +288,10 @@ class ReplyPipeline:
 
         evidence = [*base.get('evidence', []), *evidence]
         client = gen._llm[kind]
-        clean_retry = self.recover and self.policy['runtime_sha256'] in (
+        runtime = self.policy['runtime_sha256']
+        clean_retry = self.recover and runtime in (
             _PRE_TITLE_RUNTIME, _PRE_TOP3_RUNTIME, _FULL_TOP3_RUNTIME, *_THREE_TURN_RUNTIMES)
+        score_timeout = self.policy.get(kind, {}).get('score_timeout_seconds', 150)
 
         def run_review(draft):
             return review_information(row, draft, client, remaining=0, web_enabled=False,
@@ -291,7 +300,7 @@ class ReplyPipeline:
                                       chat=lambda turns: request(client, turns))
 
         def postprocess_new(items):
-            valid = gen._validate(dict(replies=items), False) if isinstance(items, list) else None
+            valid = gen._validate(dict(replies=items), False)
             if not valid or not valid['replies']:
                 return []
             out = valid['replies']
@@ -301,7 +310,6 @@ class ReplyPipeline:
 
         check = run_review(replies)
         if check['decision'] != 'accept' and self.review_repair:
-            score_timeout = self.policy.get(kind, {}).get('score_timeout_seconds', 150)
             replies, check, repair_status = self.repair_after_review(
                 row, replies, check, client, request, run_review, parts, postprocess_new,
                 lambda d: score(row, d, score_timeout))
@@ -309,7 +317,7 @@ class ReplyPipeline:
             info['review_repair_draft'] = list(replies)
         if check['decision'] != 'accept':
             return finish('block', stage='information')
-        value = score(row, replies, self.policy.get(kind, {}).get('score_timeout_seconds', 150))
+        value = score(row, replies, score_timeout)
         if value is None:
             raise RuntimeError('冻结的单稿审核不可用')
         return finish(scores[tuple(replies)]['decision'], stage='pointwise', score=value)
@@ -342,7 +350,7 @@ class ReplyPipeline:
             raw = request(client, [dict(role='system', content=system),
                                    dict(role='user', content=json.dumps(payload, ensure_ascii=False))])
             parsed = gen._parse(raw)
-            revised = postprocess(parsed.get('replies')) if isinstance(parsed, dict) else []
+            revised = postprocess((parsed or {}).get('replies'))
             if not revised:
                 give_up = '改稿返回为空或格式无效'
             elif tuple(revised) in seen:
@@ -358,7 +366,8 @@ class ReplyPipeline:
             revised = []
 
         threshold = self.guard.threshold
-        info_ok = []
+        best_info = None
+        best_rank = None
         candidates = ([('revised', 'recheck', 'revised_accept', revised)] if revised else []) + (
             [('keep_accepted', 'recheck_accepted', 'accepted_only', accepted)] if accepted else [])
         for action, recheck_action, status, candidate in candidates:
@@ -379,12 +388,15 @@ class ReplyPipeline:
                                               score=value, threshold=threshold, passed=passed))
             if passed:
                 return candidate, recheck, status
-            info_ok.append((candidate, recheck, status, value))
+            rank = (value is not None, value or 0.0)
+            if best_info is None or rank > best_rank:
+                best_rank = rank
+                best_info = (candidate, recheck, status, value)
 
-        if info_ok:
-            best = max(info_ok, key=lambda item: (item[3] is not None, item[3] or 0.0))
-            tracing.note('review_repair', dict(action='forward_to_pointwise', replies=best[0],
-                                              score=best[3], reason='取信息核对通过的最高分候选交单稿审核记录'))
-            return best[0], best[1], best[2]
+        if best_info is not None:
+            candidate, recheck, status, value = best_info
+            tracing.note('review_repair', dict(action='forward_to_pointwise', replies=candidate,
+                                              score=value, reason='取信息核对通过的最高分候选交单稿审核记录'))
+            return candidate, recheck, status
         tracing.note('review_repair', dict(action='block', replies=replies, reason=check['reason']))
         return replies, check, 'block'
