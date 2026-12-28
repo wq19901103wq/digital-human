@@ -5,6 +5,8 @@
 """
 from __future__ import annotations
 
+from datetime import datetime, timezone
+import json
 import math
 import re
 from pathlib import Path
@@ -19,6 +21,22 @@ from .timeline import INSTRUCTION as MESSAGE_TIME_RULE, prefix as time_prefix
 from ..participation import INSTRUCTION as ONLINE_PARTICIPATION_RULE, GROUP_SYSTEM_POLICY, GROUP_CURRENT_LAST_POLICY, GROUP_KNOWLEDGE_POLICY, group_instruction, group_scenario
 
 # 场景文件选择映射：case 的 chat_type → 场景文件（无则不加叠加层）
+_OCR_BOILER = '图片描述和识别文字为机器推测，可能有误；结合聊天文字谨慎回应。无可靠依据时可不回复，勿仅凭识别断言图片加载失败或要求重发。'
+
+# Minimal edits to original persona.md only: remove hedging/parrot defaults, keep original five-block structure.
+_CLEAN_PERSONA_REPLACEMENTS = (
+    ('私聊中不补造本人、对方或第三人的经历、当前状态、需求、安排或结果；具体问题缺少依据时，自然说明不清楚或顺着问，不编一个答案。群聊中不补写本人的未知经历、状态、打算和立场。',
+     '不编造本人、对方或第三人的具体经历、当前状态或安排；但本人的观点、判断、感受可以直接表达，不必为求稳妥回避表态。'),
+    ('群聊贴着对方当前的话接，以本人对该发送者的已有表达为参考，直接回应、复读或追问即可时就收住，不另造笑点、代本人表态或追加点评。',
+     '群聊贴着对方当前的话接，直接给本人的反应、看法或判断；成语俗语能自然点到本质就直接用，不要先用白话解释一遍，也不要换词复述对方刚说过的意思。'),
+    ('私聊的正常接话不需要补写未知经历；可直接回应对方已经说出的内容。',
+     '私聊的正常接话不需要补写未知经历；接观点话题时直接亮出本人的倾向，别用含糊措辞、套话或反问回避表态。'),
+    ('私聊也只使用有依据的个人事实，历史示例只供学习表达；对外部当前状况或普遍规则的推测，不要说成已确认或保证成立，也不必为了显得有用补上这种保证。自然续聊即可，不必逐句说明依据，也不输出核对过程。',
+     '个人事实要有依据，语气示例只供学习表达；观点直觉不必逐句找证据，也不用解释判断理由。'),
+    ('只输出合法 JSON 对象，不加 Markdown 标记：{"replies":["回复内容"]}。\nreplies 是字符串数组；要求回复时至少包含一条非空消息。',
+     '只输出一个合法 JSON 对象，不加 Markdown：{"replies":["回复"]}（1到3条非空短句，每条一个气泡；没有要接的话可输出 {"replies": []}）。'),
+)
+
 _SCENARIO_BY_CHAT_TYPE = {
     "group": "group_chat.md",
     "private": "friend.md",
@@ -320,6 +338,78 @@ class PersonaPromptBuilder:
             return f"\n<scenario_rules>\n{text}{feedback}\n</scenario_rules>\n"
         return ""
 
+    @staticmethod
+    def _plain_examples_text(style_block: str) -> str:
+        """Render selected examples as plain lines separated by --- (no per-message XML tags)."""
+        if not style_block or '<example' not in style_block:
+            return ''
+        from xml.etree import ElementTree as ET
+        root = ET.fromstring(style_block)
+        blocks = []
+        for ex in root.findall('example'):
+            lines = []
+            for m in ex.findall('./context/message'):
+                who = '本人' if m.get('identity') == '本人' else (m.get('sender') or '对方')
+                lines.append(f'{who}：{m.text or ""}')
+            resp = [m.text or '' for m in ex.findall('./response/message')]
+            if resp:
+                lines.append('本人当时回复：' + resp[0])
+                lines.extend(resp[1:])
+            if lines:
+                blocks.append('\n'.join(lines))
+        if not blocks:
+            return ''
+        return '以下是本人过去的接话示例（不同示例之间用 --- 分隔）：\n' + '\n\n---\n\n'.join(blocks)
+
+    def _build_orig_clean_messages(self, case: dict[str, Any], style_block: str,
+                                   draft_material: dict[str, Any]) -> list[dict[str, str]]:
+        """Lean 2-message layout: one unified rules system + one data/context/style user. No scenario/V4-V7 patches."""
+        context = project_bot_history(case.get('context', []), case.get('unread'),
+                                      case.get('chat_type'), self._context_bot_history)
+        persona_text = self._persona
+        for old, new in _CLEAN_PERSONA_REPLACEMENTS:
+            if old not in persona_text:
+                raise ConfigError('clean baseline persona anchor missing from persona.md')
+            persona_text = persona_text.replace(old, new, 1)
+        name = self.identity.name if self.identity is not None else ''
+        id_line = (f'<identity>你是{name}，[本人]是你本人、[其他人]是聊天对象。</identity>\n' if name
+                   else '<identity>[本人]是你本人、[其他人]是聊天对象。</identity>\n')
+        system = id_line + persona_text.strip()
+
+        ctx_recent = context[-8:]
+
+        def _stamp(m):
+            return (datetime.fromtimestamp(m['timestamp'], timezone.utc).strftime('%m-%d %H:%M')
+                    if m.get('timestamp') else '--')
+
+        def _line(m, prior):
+            cleaned = dict(m, text=str(m.get('text', '')).replace(_OCR_BOILER, '图片识别：'))
+            if self.identity is not None:
+                qp = self._context_quote if case.get('chat_type') == 'group' else None
+                return self.identity.line(cleaned, prior, quote_policy=qp)
+            return self._history_line(cleaned)
+
+        history = '\n'.join(f'[{_stamp(m)}] ' + _line(m, ctx_recent[:i]) for i, m in enumerate(ctx_recent))
+        raw_u = str(case.get('unread') or (ctx_recent[-1].get('text', '') if ctx_recent else '')).replace(_OCR_BOILER, '图片识别：')
+        unread = (f'[{_stamp(ctx_recent[-1])}] ' + raw_u) if ctx_recent else raw_u
+
+        user_parts = [f'<history>\n{history}\n</history>']
+        examples_text = self._plain_examples_text(style_block)
+        if examples_text:
+            user_parts.append(examples_text)
+        user_parts.append(f'<unread>\n{unread}\n</unread>')
+        materials = draft_material.get('materials') or {}
+        data_obj = {'records': materials.get('records') or []}
+        tgt = materials.get('target') or {}
+        tgt_msg = str(tgt.get('message') or '').strip()
+        if tgt_msg and tgt_msg != raw_u.strip():
+            data_obj['target'] = {k: tgt[k] for k in ('speaker', 'message') if k in tgt}
+        user_parts.append('<materials>\n' + json.dumps(data_obj, ensure_ascii=False) + '\n</materials>')
+        if draft_material.get('address_hint'):
+            user_parts.append('<address_hint>\n' + str(draft_material['address_hint']) + '\n</address_hint>')
+        draft_material.update(system=system, references=examples_text or '')
+        return [{"role": "system", "content": system}, {"role": "user", "content": '\n'.join(user_parts)}]
+
     def build_messages(
         self,
         case: dict[str, Any],
@@ -332,6 +422,8 @@ class PersonaPromptBuilder:
     ) -> list[dict[str, str]]:
         if self._context_bot_history is not None and source_context is not None:
             raise ConfigError('context_bot_history cannot override source_context')
+        if draft_material and draft_material.get('orig_clean') and source_context is None:
+            return self._build_orig_clean_messages(case, style_block, draft_material)
         context = project_bot_history(case.get('context', []), case.get('unread'),
                                       case.get('chat_type'), self._context_bot_history)
         history = "\n".join((time_prefix(m) if online_time else '') + self._history_line(m)

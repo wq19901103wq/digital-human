@@ -26,6 +26,23 @@ _logger = logging.getLogger("digital_human.generator")
 _JSON_RE = re.compile(r"\{.*\}", re.DOTALL)
 
 
+def _check_orig_clean_prompt(messages, case):
+    """U17 gate on writer instruction system (messages[0]): no chat/context sentences or time-label spam."""
+    sys_instruction = str(messages[0].get('content', '')) if messages else ''
+    shingles = {sys_instruction[i:i + 12] for i in range(max(0, len(sys_instruction) - 11))
+                if any('\u4e00' <= ch <= '\u9fff' for ch in sys_instruction[i:i + 12])}
+    for item in (case.get('context') or []):
+        txt = str(item.get('text', '') or '')
+        for j in range(max(0, len(txt) - 11)):
+            if txt[j:j + 12] in shingles:
+                raise ConfigError('orig_clean prompt 含当前对话原句片段（U17 泄漏门禁拦截）')
+    user_joined = '\n'.join(str(m.get('content', '')) for m in messages if m.get('role') == 'user')
+    if '首次观察时间' in user_joined or '发送时间未知' in user_joined:
+        raise ConfigError('orig_clean prompt 仍含冗余“首次观察时间”前缀')
+    if '<scenario_rules>' in user_joined or '<message ' in user_joined:
+        raise ConfigError('orig_clean prompt 仍含场景补丁块或逐句 XML 包裹')
+
+
 @dataclass(frozen=True)
 class GenerationConstraints:
     """Per-request exclusions and source checks; retrieval must not fall back."""
@@ -557,6 +574,9 @@ class ReplyGenerator:
             rendering['draft_material'] = draft_material
             messages = self._builder.build_messages(prompt_case(case), self._style_block(case, **options),
                                                     forced_reply, **rendering)
+            if draft_material and draft_material.get('orig_clean'):
+                _check_orig_clean_prompt(messages, case)
+                return messages
             if self._background is not None:
                 client = self._llm['group' if case.get('chat_type') == 'group' else 'private']
                 tools = (draft_material or {}).get('tools', {})

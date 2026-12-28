@@ -56,7 +56,7 @@ def _synthetic_quote(text):
 def _setup_harness(env, monkeypatch, kind='private', *, first_replies=('好滴',),
                    score_map=None, default_score=0.8, review_hook=None,
                    repair_hook=None, strategy_hook=None, keep_first_candidate=False,
-                   context_text=None, patches=None):
+                   context_text=None, patches=None, runtime_target=None):
     source, config = setup_version(env, monkeypatch, kind, multi=True, web=True)
     policy = config['reply_pipeline']
     policy.update(material_agent='adaptive-v4', judge=dict(policy['judge'], threshold=0.1))
@@ -69,7 +69,9 @@ def _setup_harness(env, monkeypatch, kind='private', *, first_replies=('好滴',
     policy.pop('environment_sha256', None)
     config['retriever'] = dict(enabled=True, context_logic={})
     config = reply_policy.freeze(config)
-    assert config['reply_pipeline']['runtime_sha256'] == reply_policy._RECOVERY_RUNTIME
+    runtime_target = runtime_target or reply_policy._VOICE_V7_RUNTIME
+    config['reply_pipeline']['runtime_sha256'] = runtime_target
+    assert config['reply_pipeline']['runtime_sha256'] == runtime_target
     write_json(env.gdir / 'config.json', config)
 
     case = source.roles['development'][0]
@@ -737,46 +739,106 @@ def test_people_wiki_filters_out_pure_attribute_cards(env, monkeypatch):
     assert len(cards) == 1 and cards[0]['facts'][0]['kind'] == 'relation', f'纯属性卡未被过滤: {cards}'
 
 
-def test_voice_v7_feature_rules_reach_writer_reviewer_and_repair(env, monkeypatch):
+def test_orig_clean_baseline_uses_original_persona_and_lean_inputs(env, monkeypatch):
+    from src.generator.context import persona as persona_mod
+
     seen_review_systems = []
+    captured_writer_msgs = []
 
     def review(n, body, system):
         seen_review_systems.append(system)
-        src = body['conversation']['context'][-1]
-        if n == 1:
-            return json.dumps(dict(checks=[
-                dict(reply=t, evidence=[dict(source=src['source_id'], quote=_synthetic_quote(src['text']))],
-                     analysis='白话解释前缀', decision='revise', reason='多余解释：拿这么有名的开刀是白话解释前缀')
-                for t in body['replies']]), ensure_ascii=False)
         return None
 
-    _, _, calls, raw = _setup_harness(
-        env, monkeypatch, kind='private', context_text=[('杀鸡儆猴', False), ('大户呗', False)],
-        first_replies=('拿这么有名的开刀，就是杀鸡儆猴',), review_hook=review,
-        repair_hook=lambda system, user: json.dumps(dict(replies=['杀鸡儆猴']), ensure_ascii=False))
+    boiler = persona_mod._OCR_BOILER
+    ctx_texts = [(f'合成日常闲聊内容第{i}句用来填充测试上下文窗口', i % 3 == 0) for i in range(40)]
+    ctx_texts.insert(5, ('[图片]\n' + boiler + '描述：一张猫咪照片', False))
+    source, config, calls, raw = _setup_harness(
+        env, monkeypatch, kind='private', context_text=ctx_texts, first_replies=('哈哈行',), review_hook=review,
+        runtime_target=reply_policy._RECOVERY_RUNTIME)
+    # Synthetic persona carrying the original anchor sentences so orig_clean applies its 5 minimal edits.
+    anchors_blob = '<role>\n' + persona_mod._CLEAN_PERSONA_REPLACEMENTS[0][0] + '\n</role>\n<conversation_action>\n'
+    anchors_blob += persona_mod._CLEAN_PERSONA_REPLACEMENTS[1][0] + '\n' + persona_mod._CLEAN_PERSONA_REPLACEMENTS[2][0] + '\n</conversation_action>\n'
+    anchors_blob += '<known_consistency>\n' + persona_mod._CLEAN_PERSONA_REPLACEMENTS[3][0] + '\n</known_consistency>\n<output_schema>\n'
+    anchors_blob += persona_mod._CLEAN_PERSONA_REPLACEMENTS[4][0] + '\n</output_schema>\n<!--合成锚点骨架标记-->'
     live = DraftRuntime('draft-test', generator_ref='g-0001')
+    live.generator._builder._persona = anchors_blob
+    monkeypatch.setattr(_StrategyHistoryCase, 'lookup', lambda self, t, q: [
+        dict(text='老妈，这个视频太好笑了'), dict(text='我妈昨天去跳舞了'),
+        dict(text='哈哈，老妈说的对'), dict(text='老妈她今天不想出门'),
+        dict(text='老妈你辛苦了'), dict(text='老妈，晚上吃啥'),
+    ] if t == 'self' else [])
     try:
-        result = live.draft(dict(request_id='v5-1', input=raw))
+        builder_cls = type(live.generator._builder)
+        orig_bm = builder_cls.build_messages
+
+        def capture_bm(self, case, style_block, forced_reply, **kw):
+            msgs = orig_bm(self, case, style_block, forced_reply, **kw)
+            if msgs and any('<history>' in str(m.get('content', '')) for m in msgs) and not captured_writer_msgs:
+                captured_writer_msgs.append(msgs)
+            return msgs
+
+        monkeypatch.setattr(builder_cls, 'build_messages', capture_bm)
+        result = live.draft(dict(request_id='clean-1', input=raw))
     finally:
         live.close()
-    wsys = calls['writer_systems'][0]
-    from src.generator.context import persona
-    for needle in ('确实，', '说实话，', '别为了显得有态度，给复述硬接一句评价', '杀鸡儆猴', '拿这么有名的开刀', '产品测评腔', '真人表达更精炼'):
-        assert needle in wsys, f'writer prompt missing feature rule: {needle}'
-    assert '任何时候都不要写“确实”' not in wsys and '本人从来不用“确实”' not in wsys
-    assert '本人从来不用“确实”' in persona.DIRECT_VOICE_RULES_V5
-    assert '空泛的议论/捧场虚词壳' in persona.DIRECT_VOICE_RULES_V6
-    assert seen_review_systems and '杀鸡儆猴' in seen_review_systems[0]
-    assert '那确实肥' in seen_review_systems[0] and '拿这么有名的开刀' in seen_review_systems[0]
-    assert '整体在接话，不算复述' in seen_review_systems[0]
-    assert '语气小词或开场虚词壳本身不作硬拦截理由' in seen_review_systems[0]
-    assert '严禁以“换词复述”“没有新增信息/对话动作”判 revise' in seen_review_systems[0]
-    assert '注明删虚词壳' not in seen_review_systems[0]
-    rs = calls['repair_systems'][0]
-    assert calls['repair_systems'] and '严格保持 current_replies 的条数不变' in rs and '不要增删气泡' in rs
-    assert '只在原位改措辞' in rs and '把一条拆成两条' in rs
-    assert '保留或拆成两条短气泡' not in rs
+
     assert result['pipeline']['decision'] == 'allow'
+    assert captured_writer_msgs
+    wmsgs = captured_writer_msgs[0]
+    assert len(wmsgs) == 2 and wmsgs[0]['role'] == 'system' and wmsgs[1]['role'] == 'user'
+    wsys, wuser = wmsgs[0]['content'], wmsgs[1]['content']
+    # Minimal edits applied on persona skeleton; zero V4-V7 / scenario / duplicate identity blocks.
+    assert '<conversation_action>' in wsys and '合成锚点骨架标记' in wsys and '<message ' not in wuser
+    assert '不编造本人' in wsys and '成语俗语能自然点到本质就直接用' in wsys and '别用含糊措辞、套话或反问回避表态' in wsys
+    assert '自然说明不清楚或顺着问' not in wsys and '代本人表态' not in wsys and '要求回复时至少包含一条非空消息' not in wsys
+    assert '<own_voice>' not in wsys and '<rhythm>' not in wsys and '<scenario_rules>' not in wuser and wuser.count('<identity>') == 0
+    for leak in ('杀鸡儆猴', '那确实肥', '拿这么有名的开刀', '公告送达都上了'):
+        assert leak not in wsys and leak not in seen_review_systems[0]
+    # Review uses original INFORMATION_PROMPT abstract rule 3.
+    assert seen_review_systems and '换词交还对方' in seen_review_systems[0] and '只硬查这两类' not in seen_review_systems[0]
+    # Lean history (last 16), short stamps, no boilerplate.
+    assert '首次观察时间' not in wuser and '发送时间未知' not in wuser and boiler not in wuser
+    h_block = wuser.split('<history>\n', 1)[1].split('\n</history>', 1)[0]
+    assert len(h_block.splitlines()) == 8 and re.match(r'^\[\d{2}-\d{2} \d{2}:\d{2}\] ', h_block.splitlines()[0])
+    # Plain examples without per-message XML tags; materials pure records without brief/topic.
+    assert '<message ' not in wuser and 'consumed_self_replies' not in wuser and '<style_examples' not in wuser
+    assert calls['brief_calls'] == 0 and '"brief"' not in wuser and '"topic"' not in wuser and '<materials>' in wuser
+    # Minimal private-chat direct-address hint: at most 3 vocative-start quotes, zero wiki/self_basic, no third-person narration.
+    assert '<people_context>' not in wuser and '"wiki_cards"' not in wuser and '"self_basic"' not in wuser
+    ah = wuser.split('<address_hint>\n', 1)[1].split('\n</address_hint>', 1)[0]
+    ah_items = [line[2:] for line in ah.splitlines() if line.startswith('- ')]
+    assert len(ah_items) == 3 and all(pipeline.ReplyPipeline._DIRECT_ADDRESS_RE.match(x) for x in ah_items)
+    assert '我妈昨天去跳舞了' not in ah and '老妈她今天不想出门' not in ah
+
+
+def test_plain_examples_text_renders_lines_and_separator_without_xml():
+    from src.generator.context.persona import PersonaPromptBuilder
+    xml = ('<style_examples><purpose>长规则</purpose><example id="e1"><context>'
+           '<message sender="甲" identity="其他人">最近忙啥呢</message></context><response>'
+           '<message identity="本人">忙加班</message><message identity="本人">你呢</message></response></example>'
+           '<example id="e2"><context><message sender="乙" identity="其他人">吃饭了没</message></context>'
+           '<response><message identity="本人">吃过了</message></response></example></style_examples>')
+    out = PersonaPromptBuilder._plain_examples_text(xml)
+    assert '最近忙啥呢' in out and '甲：最近忙啥呢' in out
+    assert '本人当时回复：忙加班\n你呢' in out and '\n\n---\n\n' in out and '乙：吃饭了没' in out
+    assert '<message' not in out and '<example' not in out and 'purpose' not in out
+
+
+def test_orig_clean_leakage_gate_blocks_case_sentence_and_time_spam():
+    from src.generator.generator import _check_orig_clean_prompt
+    from src.infrastructure.config import ConfigError
+
+    ctx_sentence = '这是一句用来验证泄漏门禁的十四字以上上下文原话'
+    case = dict(context=[dict(text=ctx_sentence)])
+    clean_msgs = [dict(role='system', content='通用写稿规则，不含任何聊天原句。'),
+                  dict(role='user', content='[12-27 09:00] 张三: 你好')]
+    _check_orig_clean_prompt(clean_msgs, case)
+    with pytest.raises(ConfigError):
+        _check_orig_clean_prompt([dict(role='system', content='规则里塞了例句：' + ctx_sentence),
+                                 dict(role='user', content='[12-27 09:00] 张三: 你好')], case)
+    with pytest.raises(ConfigError):
+        _check_orig_clean_prompt([dict(role='system', content='通用规则'),
+                                 dict(role='user', content='[首次观察时间；发送时间未知 2026-12-27] 张三: 你好')], case)
 
 
 def test_people_wiki_self_basic_excludes_residence(env, monkeypatch):
@@ -820,8 +882,10 @@ def test_people_wiki_self_basic_excludes_residence(env, monkeypatch):
      dict(direct_v3=True, rhythm_v4=True, people_wiki=True, voice_v5=True, voice_v6=False, voice_v7=False, prompt='v5')),
     (reply_policy._VOICE_V6_RUNTIME,
      dict(direct_v3=True, rhythm_v4=True, people_wiki=True, voice_v5=False, voice_v6=True, voice_v7=False, prompt='v6')),
-    (reply_policy._RECOVERY_RUNTIME,
+    (reply_policy._VOICE_V7_RUNTIME,
      dict(direct_v3=True, rhythm_v4=True, people_wiki=True, voice_v5=False, voice_v6=False, voice_v7=True, prompt='v7')),
+    (reply_policy._RECOVERY_RUNTIME,
+     dict(direct_v3=False, rhythm_v4=False, people_wiki=False, voice_v5=False, voice_v6=False, voice_v7=False, prompt='clean')),
 ])
 def test_reply_pipeline_runtime_flag_isolation(monkeypatch, runtime, expected):
     class DummyLogic:
@@ -845,6 +909,9 @@ def test_reply_pipeline_runtime_flag_isolation(monkeypatch, runtime, expected):
                    'v7': pipeline.DIRECT_REVIEW_PROMPT_V7}.get(expected['prompt'])
     if want_prompt is not None:
         assert rp.information_prompt == want_prompt
+    elif expected['prompt'] == 'clean':
+        assert '换词交还对方' in rp.information_prompt
+        assert all(x not in rp.information_prompt for x in ('杀鸡儆猴', '那确实肥', '拿这么有名的开刀'))
     else:
         assert rp.information_prompt not in (pipeline.DIRECT_REVIEW_PROMPT_V4, pipeline.DIRECT_REVIEW_PROMPT_V5,
                                              pipeline.DIRECT_REVIEW_PROMPT_V6, pipeline.DIRECT_REVIEW_PROMPT_V7)

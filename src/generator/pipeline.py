@@ -4,6 +4,7 @@ from __future__ import annotations
 import copy
 import json
 import logging
+import re
 import time
 from functools import cache
 from contextlib import nullcontext
@@ -22,7 +23,7 @@ from .private_strategy import PrivateStrategyRunner
 from .reply_policy import (_DIRECT_V3_RUNTIMES, _DIRECT_V3_SECOND_RUNTIME, _FULL_TOP3_RUNTIME, _PEOPLE_WIKI_RUNTIMES,
                            _PRE_TITLE_RUNTIME, _PRE_TOP3_RUNTIME, _RECOVERY_RUNTIME, _RETRIEVAL_RUNTIME,
                            _REVIEW_REPAIR_RUNTIMES, _RHYTHM_V4_RUNTIMES, _THREE_TURN_RUNTIMES, _VOICE_V5_RUNTIME,
-                           _VOICE_V6_RUNTIME, resolve)
+                           _VOICE_V6_RUNTIME, _VOICE_V7_RUNTIME, resolve)
 from .strategy_history import StrategyHistory
 
 _logger = logging.getLogger(__name__)
@@ -142,10 +143,11 @@ class ReplyPipeline:
         self.review_repair = self.recover and runtime in _REVIEW_REPAIR_RUNTIMES
         self.direct_v3 = self.review_repair and runtime in _DIRECT_V3_RUNTIMES
         self.rhythm_v4 = self.direct_v3 and runtime in _RHYTHM_V4_RUNTIMES
-        self.people_wiki = self.rhythm_v4 and runtime in _PEOPLE_WIKI_RUNTIMES
+        self.people_wiki = runtime in _PEOPLE_WIKI_RUNTIMES
         self.voice_v5 = self.people_wiki and runtime == _VOICE_V5_RUNTIME
         self.voice_v6 = self.people_wiki and runtime == _VOICE_V6_RUNTIME
-        self.voice_v7 = self.people_wiki and runtime == _RECOVERY_RUNTIME
+        self.voice_v7 = self.people_wiki and runtime == _VOICE_V7_RUNTIME
+        self.orig_clean = self.review_repair and not self.direct_v3 and runtime == _RECOVERY_RUNTIME
         if self.direct_v3:
             self.information_prompt = (DIRECT_REVIEW_PROMPT_V7 if self.voice_v7
                                        else (DIRECT_REVIEW_PROMPT_V6 if self.voice_v6
@@ -197,6 +199,9 @@ class ReplyPipeline:
             if self.direct_v3:
                 cfg['direct_v3'] = True
                 parts['direct_v3'] = True
+            elif self.orig_clean:
+                cfg['direct_v3'] = True
+                parts['orig_clean'] = True
             if self.rhythm_v4:
                 parts['rhythm_v4'] = True
                 parts['people_wiki'] = self.people_wiki
@@ -255,8 +260,13 @@ class ReplyPipeline:
         if self.adaptive:
             parts['materials']['completion'] = agent.retrieval['completion']
         if self.aligned:
-            if not self.direct_v3:
+            if not self.direct_v3 and not self.orig_clean:
                 parts['materials']['brief'] = agent.brief
+            if self.orig_clean:
+                t0 = parts['materials']['target']
+                parts['materials'] = dict(
+                    target={k: t0[k] for k in ('speaker', 'message') if k in t0},
+                    records=parts['materials']['records'])
             if self.review_repair:
                 parts['materials']['last_self_question'] = agent.last_self_question
             if self.direct_v3:
@@ -266,7 +276,36 @@ class ReplyPipeline:
         if self.people_wiki:
             self._inject_people_context(case, plan['binding']['D']['target'], history, parts)
             agent.cfg['people_context_data'] = parts.get('people_context')
+        if self.orig_clean:
+            self._inject_clean_address_hint(case, history, parts)
         return agent, plan, pool, deadline
+
+    _DIRECT_ADDRESS_RE = re.compile(
+        r'^(?:哈哈[，,]?|嘿嘿[，,]?|哎[呀，,]?|诶[，,]?)?(?:老妈|妈妈|老爸|老婆|老公|媳妇|亲爱的|宝贝)'
+        r'(?:[，,：:、~～\s!！]|(?=[你我这今又还快点真]))')
+
+    def _inject_clean_address_hint(self, case, history, parts):
+        """Private chat only: up to 3 newest direct-address vocative quotes from THIS chat by self."""
+        if case.get('chat_type') != 'private':
+            return
+        quotes = []
+        try:
+            rows = history().lookup('self', '老妈 妈妈 老爸 老婆 老公 媳妇 亲爱的 宝贝') or []
+            for r in rows:  # lookup('self') is newest-first
+                txt = str(r.get('text', '')).strip()
+                if txt and len(txt) <= 60 and self._DIRECT_ADDRESS_RE.match(txt) and txt not in quotes:
+                    quotes.append(txt)
+                    if len(quotes) >= 3:
+                        break
+        except Exception as exc:
+            tracing.note('address_hint_error', dict(error=type(exc).__name__))
+            raise
+        quotes.reverse()
+        if quotes:
+            parts['address_hint'] = (
+                '你在这个私聊里以前直接这样称呼过对方（只帮你判断关系，别把这些原话写进回复）：\n'
+                + '\n'.join(f'- {q}' for q in quotes))
+        tracing.note('address_hint', dict(count=len(quotes)))
 
     def _inject_people_context(self, case, target, history, parts):
         ctx = dict(self_basic=[], peers=[])
@@ -475,10 +514,10 @@ class ReplyPipeline:
                 return review_information(row, draft, client, remaining=0, web_enabled=False,
                                           tool_results=evidence, prompt=self.information_prompt,
                                           people_material=(parts.get('people_material') or ()) if getattr(self, 'people_wiki', False) else (),
-                                          clean_retry=clean_retry, strict_json=self.direct_v3,
+                                          clean_retry=clean_retry, strict_json=(self.direct_v3 or self.orig_clean),
                                           chat=lambda turns: request(client, turns))
             except DraftRejected:
-                if not self.direct_v3:
+                if not (self.direct_v3 or self.orig_clean):
                     raise
                 tracing.note('information_review_invalid', dict(replies=list(draft), reason='信息核对两次输出格式无效，安全拦截'))
                 return dict(analysis='', decision='revise', reason='信息核对格式无效，安全拦截', checks=[],
