@@ -18,7 +18,7 @@ from src.review import DraftRejected, INFORMATION_PROMPT, review_information
 from .context import kimi_web
 from .group_strategy import GroupStrategyEngine
 from .private_strategy import PrivateStrategyRunner
-from .reply_policy import (_DIRECT_V3_RUNTIMES, _FULL_TOP3_RUNTIME, _PRE_TITLE_RUNTIME, _PRE_TOP3_RUNTIME,
+from .reply_policy import (_DIRECT_V3_RUNTIMES, _FULL_TOP3_RUNTIME, _PRE_TITLE_RUNTIME, _PRE_TOP3_RUNTIME, _RECOVERY_RUNTIME,
                            _RETRIEVAL_RUNTIME, _REVIEW_REPAIR_RUNTIMES, _THREE_TURN_RUNTIMES, resolve)
 from .strategy_history import StrategyHistory
 
@@ -55,6 +55,14 @@ DIRECT_REVIEW_PROMPT = (
 )
 
 
+DIRECT_REVIEW_PROMPT_V4 = DIRECT_REVIEW_PROMPT.replace(
+    '明确放行：简短表态（“肯定的”“感觉会补吧”）、吐槽、站队、调侃、复读、惊讶、羡慕等自然反应都是好接话，严禁以“换词复述”“没有新增信息/对话动作”判 revise。',
+    '4. 换词复述与多余解释（要和有态度的观点反应分清）：若某条气泡只是把对方刚说的判断或截图/OCR文字换个说法重讲一遍、没有本人的态度或反应（例如对方说“有把握拿捏”草稿写“有把握才公开”，截图写“拍下后给视频”草稿写“意思就是拍下才给”），对该条判 revise，reason 以「换词复述」开头。'
+    '若前半句已经自然接住话，后面又多加一条专门解释原因、科普背景或罗列资料细节的气泡，只针对多余的那条解释判 revise，reason 以「多余解释」开头。\n'
+    '明确放行：简短表态（“肯定的”“感觉会补吧”）、吐槽、站队、调侃、复读、惊讶、羡慕等有态度的自然反应都是好接话，不属于换词复述，不要拦。'
+)
+
+
 def _visible(case):
     # In particular, never serialize the answer, source span or evaluation labels.
     fields = ('sender', 'text', 'is_self', 'timestamp', 'time_basis', 'reply_source')
@@ -82,8 +90,9 @@ class ReplyPipeline:
         self.short_group_examples = self.recover and runtime in _THREE_TURN_RUNTIMES
         self.review_repair = self.recover and runtime in _REVIEW_REPAIR_RUNTIMES
         self.direct_v3 = self.review_repair and runtime in _DIRECT_V3_RUNTIMES
+        self.rhythm_v4 = self.direct_v3 and runtime == _RECOVERY_RUNTIME
         if self.direct_v3:
-            self.information_prompt = DIRECT_REVIEW_PROMPT
+            self.information_prompt = DIRECT_REVIEW_PROMPT_V4 if self.rhythm_v4 else DIRECT_REVIEW_PROMPT
         elif self.review_repair:
             self.information_prompt = self.information_prompt.rstrip() + '\n\n' + QUESTION_REVIEW_APPENDIX
         self.direct_group_examples = self.short_group_examples or (
@@ -130,6 +139,8 @@ class ReplyPipeline:
             if self.direct_v3:
                 cfg['direct_v3'] = True
                 parts['direct_v3'] = True
+            if self.rhythm_v4:
+                parts['rhythm_v4'] = True
         settings = {**gen._settings, 'llm': {**gen._settings['llm'], 'max_retries': 0}}
 
         def chat(turns, timeout):
@@ -387,6 +398,8 @@ class ReplyPipeline:
                 '依据 records 原资料和上下文原话，不编造硬事实；last_self_question 若尚未被对方回答则不要再追问。'
                 '改不好宁可返回 {"replies": []}。只输出一个 JSON 对象 {"replies":["..."]}。'
             )
+            if parts.get('rhythm_v4'):
+                system += '重点删掉换词复述和多余的解释尾巴，把它改成一句本人脱口而出、带自己态度的短话。'
         else:
             payload = dict(
                 current_replies=replies,

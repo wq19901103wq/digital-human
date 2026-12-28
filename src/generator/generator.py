@@ -562,7 +562,15 @@ class ReplyGenerator:
                 if background['content'] or not getattr(self.pipeline, 'adaptive', False):
                     messages.insert(1, background)
             if draft_material and 'materials' in draft_material:
-                if draft_material.get('direct_v3'):
+                if draft_material.get('rhythm_v4'):
+                    m0 = draft_material['materials']
+                    t0 = m0.get('target') or {}
+                    mat = dict(target={k: t0[k] for k in ('line', 'speaker', 'message') if k in t0},
+                               records=m0.get('records') or [])
+                    messages[-1]['content'] += (
+                        '\n<material_note>资料只帮你听懂对方在聊什么；除非对方直接在问事实，不要把资料里的数字和细节写进回复。</material_note>'
+                        '\n<materials>\n' + json.dumps(mat, ensure_ascii=False) + '\n</materials>\n按 system 中的 output_schema 输出 JSON。')
+                elif draft_material.get('direct_v3'):
                     messages[-1]['content'] += ('\n<materials>\n' + json.dumps(draft_material['materials'], ensure_ascii=False)
                                                 + '\n</materials>\n按 system 中的 output_schema 输出 JSON。')
                 else:
