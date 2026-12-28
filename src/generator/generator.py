@@ -569,7 +569,13 @@ class ReplyGenerator:
                                records=m0.get('records') or [])
                     messages[-1]['content'] += (
                         '\n<material_note>资料只帮你听懂对方在聊什么；除非对方直接在问事实，不要把资料里的数字和细节写进回复。</material_note>'
-                        '\n<materials>\n' + json.dumps(mat, ensure_ascii=False) + '\n</materials>\n按 system 中的 output_schema 输出 JSON。')
+                        '\n<materials>\n' + json.dumps(mat, ensure_ascii=False) + '\n</materials>')
+                    if draft_material.get('people_context'):
+                        messages[-1]['content'] += (
+                            '\n<people_context>\n' + json.dumps(draft_material['people_context'], ensure_ascii=False) + '\n</people_context>'
+                            '\n<people_rule>people_context 是本人基础资料、当前聊天对象的 wiki 资料及本会话里本人喊过对方的原话证据。'
+                            '关系以此证据为准；对聊天对象本人说话一律用第二人称“你”（例如对方是你妈，对妈本人说“你”，绝不对她说“我妈”）。</people_rule>')
+                    messages[-1]['content'] += '\n按 system 中的 output_schema 输出 JSON。'
                 elif draft_material.get('direct_v3'):
                     messages[-1]['content'] += ('\n<materials>\n' + json.dumps(draft_material['materials'], ensure_ascii=False)
                                                 + '\n</materials>\n按 system 中的 output_schema 输出 JSON。')

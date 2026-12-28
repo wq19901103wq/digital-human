@@ -18,7 +18,8 @@ from src.review import DraftRejected, INFORMATION_PROMPT, review_information
 from .context import kimi_web
 from .group_strategy import GroupStrategyEngine
 from .private_strategy import PrivateStrategyRunner
-from .reply_policy import (_DIRECT_V3_RUNTIMES, _FULL_TOP3_RUNTIME, _PRE_TITLE_RUNTIME, _PRE_TOP3_RUNTIME, _RECOVERY_RUNTIME,
+from .reply_policy import (_DIRECT_V3_RUNTIMES, _DIRECT_V3_SECOND_RUNTIME, _FULL_TOP3_RUNTIME, _PRE_TITLE_RUNTIME,
+                           _PRE_TOP3_RUNTIME, _RECOVERY_RUNTIME,
                            _RETRIEVAL_RUNTIME, _REVIEW_REPAIR_RUNTIMES, _THREE_TURN_RUNTIMES, resolve)
 from .strategy_history import StrategyHistory
 
@@ -90,7 +91,8 @@ class ReplyPipeline:
         self.short_group_examples = self.recover and runtime in _THREE_TURN_RUNTIMES
         self.review_repair = self.recover and runtime in _REVIEW_REPAIR_RUNTIMES
         self.direct_v3 = self.review_repair and runtime in _DIRECT_V3_RUNTIMES
-        self.rhythm_v4 = self.direct_v3 and runtime == _RECOVERY_RUNTIME
+        self.rhythm_v4 = self.direct_v3 and runtime in (_RECOVERY_RUNTIME, _DIRECT_V3_SECOND_RUNTIME)
+        self.people_wiki = self.rhythm_v4 and runtime == _RECOVERY_RUNTIME
         if self.direct_v3:
             self.information_prompt = DIRECT_REVIEW_PROMPT_V4 if self.rhythm_v4 else DIRECT_REVIEW_PROMPT
         elif self.review_repair:
@@ -141,6 +143,7 @@ class ReplyPipeline:
                 parts['direct_v3'] = True
             if self.rhythm_v4:
                 parts['rhythm_v4'] = True
+                parts['people_wiki'] = self.people_wiki
         settings = {**gen._settings, 'llm': {**gen._settings['llm'], 'max_retries': 0}}
 
         def chat(turns, timeout):
@@ -201,7 +204,63 @@ class ReplyPipeline:
                 parts['materials'].pop('last_self_question', None)
                 parts['last_self_question'] = agent.last_self_question
             parts['example_filter'] = lambda *args: agent.choose_examples(*args, deadline=deadline)
+        if self.people_wiki:
+            self._inject_people_context(case, plan['binding']['D']['target'], history, parts)
         return agent, plan, pool, deadline
+
+    def _inject_people_context(self, case, target, history, parts):
+        ctx = dict(self_basic=[], peers=[])
+        material = []
+        errors = []
+        try:
+            prof = self.background.library.self_profile(case)
+            facts = [{k: f[k] for k in ('field', 'value', 'time_scope') if f.get(k)}
+                     for f in (prof.get('records') or [])[:6]]
+            ctx['self_basic'] = facts
+        except Exception as exc:
+            errors.append('self_profile:' + type(exc).__name__)
+        peer_names = []
+        for cand in ([target.get('speaker'), case.get('chat_name')] if case.get('chat_type') == 'private' else [target.get('speaker')]):
+            if isinstance(cand, str) and cand.strip() and cand.strip() not in peer_names:
+                peer_names.append(cand.strip())
+        kinship_q = '老妈 妈妈 老妈子 老爸 爸妈 爹地 妈咪 岳父 岳母 公公 婆婆 外公 外婆 爷爷 奶奶 姥爷 姥姥 姑姑 姨姨 舅舅 叔叔 伯伯 婶婶 嫂子 老婆 老公'
+        quotes = []
+        if case.get('chat_type') == 'private':
+            try:
+                rows = history().lookup('self', kinship_q)
+                seen_q = set()
+                for r in reversed(rows or []):
+                    txt = str(r.get('text', '')).strip()
+                    if txt and len(txt) <= 80 and txt not in seen_q:
+                        seen_q.add(txt)
+                        quotes.append(txt)
+                        if len(quotes) >= 5:
+                            break
+                quotes.reverse()
+            except Exception as exc:
+                errors.append('self_quotes:' + type(exc).__name__)
+        for name in peer_names[:2]:
+            cards = []
+            try:
+                res = self.background.search(case, name, top_k=4, project_result=lambda item: item['card'])
+                used = 0
+                for c in (res.get('results') or []):
+                    s = json.dumps(c, ensure_ascii=False)
+                    if cards and used + len(s) > 1800:
+                        continue
+                    cards.append(c)
+                    used += len(s)
+            except Exception as exc:
+                errors.append('wiki:' + name + ':' + type(exc).__name__)
+            peer_entry = dict(name=name, wiki_cards=cards,
+                              self_address_quotes=(quotes if case.get('chat_type') == 'private' else []))
+            ctx['peers'].append(peer_entry)
+        material.append(dict(kind='self_profile', facts=ctx['self_basic']))
+        for p in ctx['peers']:
+            material.append(dict(kind='peer_context', **p))
+        parts['people_context'] = ctx
+        parts['people_material'] = material
+        tracing.note('people_context', dict(context=ctx, errors=errors))
 
     def generate(self, case, *, forced_reply, constraints, review_prompt):
         if forced_reply and isinstance(case, OnlineCase):
@@ -338,6 +397,7 @@ class ReplyPipeline:
             try:
                 return review_information(row, draft, client, remaining=0, web_enabled=False,
                                           tool_results=evidence, prompt=self.information_prompt,
+                                          people_material=(parts.get('people_material') or ()) if getattr(self, 'people_wiki', False) else (),
                                           clean_retry=clean_retry, strict_json=self.direct_v3,
                                           chat=lambda turns: request(client, turns))
             except DraftRejected:
@@ -387,6 +447,7 @@ class ReplyPipeline:
                 target=material.get('target'),
                 records=material.get('records', []),
                 last_self_question=parts.get('last_self_question', ''),
+                **(dict(people_context=parts.get('people_context')) if parts.get('people_context') else {}),
                 context=[dict(source_id=f'context:{i}', sender=m.get('sender'), is_self=m.get('is_self'),
                               reply_source=m.get('reply_source') or 'unknown', text=m['text'])
                          for i, m in enumerate(row['context'])],
