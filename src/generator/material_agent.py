@@ -1,6 +1,8 @@
 """Target-first material gathering for the opt-in shared reply strategy."""
 from __future__ import annotations
 
+from datetime import datetime
+from zoneinfo import ZoneInfo
 import json
 import re
 from urllib.parse import urlsplit
@@ -70,7 +72,8 @@ def focused_memory(history, tool, query, anchors, *, split=False, strict=False):
     messages = [m for m in history.messages if m.text.strip() and (tool != 'self' or m.is_self)
                 and not (split and tool == 'history' and m.is_self)]
     if not messages:
-        return [], dict(eligible_messages=0, reason='no_history')
+        reason = 'no_history' if getattr(history, 'chat_id', True) else 'unbound_chat'
+        return [], dict(eligible_messages=0, reason=reason)
     texts = [m.text.strip() for m in messages]
     scores, coverage = history.owner.backend.score(query, texts, complete=True)
     ranked = []
@@ -299,7 +302,8 @@ class MaterialAgent(GroupStrategyEngine):
                         proposal = {}
                     kind = check_proposal(proposal, v)
                     if self.recover and kind in ('format', 'unverified'):
-                        self.issue('revision', 'invalid_response', 'unknown')
+                        cause = 'unverified_evidence' if self.cfg.get('bound_target') and kind == 'unverified' else 'invalid_response'
+                        self.issue('revision', cause, 'internal' if cause == 'unverified_evidence' else 'unknown')
                     if self.distilled and kind == 'pair' and v['doc']['records']:
                         kind = self.check_edit(v['doc'], payload['previous'], proposal, deadline)
                     elif self.aligned and kind == 'pair' and proposal['source'] not in v['doc']['records']:
@@ -407,6 +411,11 @@ class AdaptiveMaterialAgent(MaterialAgent):
         related = [m for m in chat_list if m['line'] in focus['related']]
         query = '\n'.join(m['text'] for m in [*related, target])
         ctx = dict(target=target, topic=focus['topic'], related=related, at=wall(row['input_cutoff']['timestamp']))
+        bound = self.cfg.get('bound_target')
+        if bound:
+            cutoff = datetime.fromtimestamp(row['input_cutoff']['timestamp'], ZoneInfo('Asia/Shanghai'))
+            ctx['at'] = cutoff.strftime('%Y-%m-%d %H:%M UTC+8')
+            self.documents = {}
         pool, pages, steps, seen = {}, {}, [], set()
         kept, status = [], 'no_target'
         pending, anchors = [], []
@@ -516,7 +525,19 @@ class AdaptiveMaterialAgent(MaterialAgent):
                 elif action == 'web':
                     _, items = self.lookup(dict(tool=action, query=q), index, row, until)
                     urls = {d['url'] for d in pages.values()}
+                    later = []
                     for item in items:
+                        if bound:
+                            date = str(item.get('date') or '').strip()
+                            try:
+                                published = datetime.fromisoformat(date.replace('/', '-').replace('Z', '+00:00'))
+                            except ValueError:
+                                published = None
+                            if published and published.tzinfo is None:
+                                published = published.replace(tzinfo=cutoff.tzinfo)
+                            if published and published > cutoff:
+                                later.append(dict(title=item['title'], date=date))
+                                continue
                         if item['url'] in urls:
                             continue
                         urls.add(item['url'])
@@ -525,13 +546,17 @@ class AdaptiveMaterialAgent(MaterialAgent):
                         data = dict(title=item['title'], url=item['url'], date=item.get('date', ''),
                                     excerpt=item['snippet'], origin='snippet')
                         batch[key] = dict(source='web', data=data)
+                    if later:
+                        tracing.note('material_after_cutoff', dict(index=index, excluded=later))
                     if items and not batch:
-                        outcome = 'duplicates'
+                        outcome = 'after_cutoff' if len(later) == len(items) else 'duplicates'
                 else:
                     item = pages[q]
                     outcome, body = self._browse(item['url'], until)
                     tracing.note('material_browse', dict(title=item['title'], site=urlsplit(item['url']).hostname,
                                  result_id=q, has_query=bool(urlsplit(item['url']).query), status=outcome, chars=len(body)))
+                    if bound and body:
+                        self.documents[item['url']] = body
                     for i, text in enumerate(_passages(body), 1):
                         batch[f'P{index}.{i}'] = dict(source='web', browsed=True,
                             data=dict(pool[q]['data'], origin='body', excerpt=text))
@@ -699,6 +724,9 @@ class TurnMaterialAgent(AdaptiveMaterialAgent):
         value['doc']['chat'] = {k: v for k, v in value['doc']['chat'].items()
                                 if int(k[1:]) in keep_lines}
         if self.cfg.get('direct_v3'):
+            if self.cfg.get('bound_target'):
+                value['system'] += ('\n只接 topics 指向的当前发言。'
+                                    '网页 evidence 必须逐字引自对应 excerpt，不能引标题。')
             value['doc'].pop('brief', None)
             if self.cfg.get('people_context_data'):
                 value['doc']['people_context'] = self.cfg['people_context_data']
@@ -754,10 +782,13 @@ class DistilledMaterialAgent(TurnMaterialAgent):
     def handoff(self, ctx, pool, deadline):
         # A formatting retry here cannot issue a new lookup or change the target.
         choices = {}
+        urls = {}
         for key, record in pool.items():
             data = record['data']
             if record['source'] == 'web':
                 source = data
+                if self.cfg.get('bound_target'):
+                    urls[key] = source['url']
                 data = dict(excerpt=source['excerpt'], date=source['date'], origin=source['origin'])
                 if self.cfg.get('source_context'):
                     data.update(title=source['title'], site=urlsplit(source['url']).hostname)
@@ -777,6 +808,13 @@ class DistilledMaterialAgent(TurnMaterialAgent):
                                    choices[key]['excerpt'] == choices[other].get('excerpt') for other in kept):
                     if key not in kept:
                         kept.append(key)
+        attached = set()
+        for key in kept:
+            url = urls.get(key)
+            if url and url not in attached and url in self.documents:
+                choices[key]['document'] = self.documents[url]
+                attached.add(url)
+                tracing.note('material_document', dict(selected=key, chars=len(self.documents[url])))
         evidence = {k: choices[k] for k in kept}
         if self.cfg.get('direct_v3'):
             self.brief = ''
@@ -808,7 +846,8 @@ class DistilledMaterialAgent(TurnMaterialAgent):
         record = doc['records'].get(proposal['source'])
         if record and 'excerpt' in record and proposal['evidence'] not in record['excerpt']:
             if self.recover:
-                self.issue('revision', 'invalid_response', 'unknown')
+                cause = 'quote_outside_excerpt' if self.cfg.get('bound_target') else 'invalid_response'
+                self.issue('revision', cause, 'internal' if self.cfg.get('bound_target') else 'unknown')
             return 'unverified'
         if self.recover and not self.cfg.get('legacy_edit_review'):
             return 'pair'

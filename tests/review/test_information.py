@@ -138,3 +138,16 @@ def test_strict_json_structure_failure_uses_clean_retry_without_bad_assistant():
         review_information(case, ['已到', '好'], Mock(), remaining=0, web_enabled=False,
                            chat=chat, clean_retry=True, strict_json=True)
     assert len(calls) == 2 and all(t['role'] != 'assistant' for t in calls[1])
+
+
+@pytest.mark.parametrize('target,expected_calls', [(None, 1), ('context:0', 2)])
+def test_web_title_alone_is_not_evidence_for_bound_target(target, expected_calls):
+    result = dict(title='开放通知', excerpt='周一开放', document='周一开放，分馆除外')
+    case = dict(context=[dict(text='分馆呢')], target=target)
+    client = Mock()
+    client.chat.side_effect = [json.dumps(dict(checks=[check('分馆除外', 'tool:0', quote)]))
+                               for quote in ('开放通知', '分馆除外')]
+    reviewed = review_information(case, ['分馆除外'], client, remaining=0, web_enabled=False,
+                                  tool_results=[dict(name='web', result=result)], strict_json=True)
+    assert client.chat.call_count == expected_calls
+    assert reviewed['decision'] == 'accept'

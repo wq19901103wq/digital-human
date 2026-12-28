@@ -167,3 +167,28 @@ def test_observed_sender_resolution_uses_only_unique_prior_identity(tmp_path):
                      "is_self,is_revoked,message_type) values (1,'other','同伴','其他人',1699988000,0,0,'text')")
     assert history.for_case(case).sender_history()['records'] == []
     assert history.for_case(dict(fields, history_excluded_chat_ids=[chat])).sender_history()['records'] == []
+
+
+@pytest.mark.parametrize('dedup, offsets', [(True, [75]), (False, [75, 60])])
+def test_recaptured_batch_cannot_turn_a_bot_send_into_self_history(tmp_path, dedup, offsets):
+    path = tmp_path / 'capture.sqlite'
+    _database(path)
+    chat = 'group:acct:room'
+    source = _source(chat)
+    original = 1699992000
+    with sqlite3.connect(path) as db:
+        db.execute('update messages set observed_at=create_time')
+        db.execute('insert into messages(chatroom_id,wxid,sender_display_name,content,create_time,is_self,'
+                   "is_revoked,message_type,observed_at,created_at) values(1,'other','甲','缺时间',null,1,0,'text',?,?)",
+                   (original, original))
+        db.execute('update messages set create_time=?,observed_at=? where id=2', (original-1, original-1))
+        for i, delay in [(2, 60), (3, 60), (1, 60), (3, 75)]:
+            db.execute('''insert into messages(chatroom_id,wxid,sender_display_name,content,create_time,
+                        is_self,is_revoked,message_type,observed_at,created_at)
+                        select chatroom_id,wxid,sender_display_name,content,?,is_self,0,'text',?,?
+                        from messages where id=?''', (original+delay, original+delay, original+delay, i))
+    live = OnlineCase(_case(), SimpleNamespace(sources=source), chat, [], False)
+    sent = SentReplyIndex([dict(source_chat_id='raw-room', timestamp=original, text='机器人代发内容')])
+    history = StrategyHistory(source, 'acct', database=path, sent_index=sent, dedup_observations=dedup).for_case(live)
+    assert [m['time'] for m in history.lookup('self', '机器人代发内容')] == [original+d for d in offsets]
+    assert len(history.lookup('self', '跟进')) == 2  # No send evidence for the adjacent human repeat.

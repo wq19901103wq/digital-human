@@ -885,6 +885,8 @@ def test_people_wiki_self_basic_excludes_residence(env, monkeypatch):
      dict(direct_v3=True, rhythm_v4=True, people_wiki=True, voice_v5=False, voice_v6=False, voice_v7=True, prompt='v7')),
     (reply_policy._RECOVERY_RUNTIME,
      dict(direct_v3=False, rhythm_v4=False, people_wiki=False, voice_v5=False, voice_v6=False, voice_v7=False, prompt='clean')),
+    (reply_policy._BOUND_RUNTIME,
+     dict(direct_v3=False, rhythm_v4=False, people_wiki=False, voice_v5=False, voice_v6=False, voice_v7=False, prompt='bound')),
 ])
 def test_reply_pipeline_runtime_flag_isolation(monkeypatch, runtime, expected):
     class DummyLogic:
@@ -902,15 +904,71 @@ def test_reply_pipeline_runtime_flag_isolation(monkeypatch, runtime, expected):
     assert (rp.direct_v3, rp.rhythm_v4, rp.people_wiki, rp.voice_v5, rp.voice_v6, rp.voice_v7) == (
         expected['direct_v3'], expected['rhythm_v4'], expected['people_wiki'],
         expected['voice_v5'], expected['voice_v6'], expected['voice_v7'])
+    assert rp.bound_target == (expected['prompt'] == 'bound')
+    assert rp.orig_clean == (expected['prompt'] in ('bound', 'clean'))
     assert rp.short_group_examples == (runtime in reply_policy._THREE_TURN_RUNTIMES)
     want_prompt = {'v1': pipeline.DIRECT_REVIEW_PROMPT, 'v4': pipeline.DIRECT_REVIEW_PROMPT_V4,
                    'v5': pipeline.DIRECT_REVIEW_PROMPT_V5, 'v6': pipeline.DIRECT_REVIEW_PROMPT_V6,
                    'v7': pipeline.DIRECT_REVIEW_PROMPT_V7}.get(expected['prompt'])
     if want_prompt is not None:
         assert rp.information_prompt == want_prompt
-    elif expected['prompt'] == 'clean':
+    elif expected['prompt'] in ('clean', 'bound'):
+        assert ('网页引用须来自正文或摘要' in rp.information_prompt) == (expected['prompt'] == 'bound')
         assert '换词交还对方' in rp.information_prompt
         assert all(x not in rp.information_prompt for x in ('杀鸡儆猴', '那确实肥', '拿这么有名的开刀', '是不肯让步还是重罚'))
     else:
         assert rp.information_prompt not in (pipeline.DIRECT_REVIEW_PROMPT_V4, pipeline.DIRECT_REVIEW_PROMPT_V5,
                                              pipeline.DIRECT_REVIEW_PROMPT_V6, pipeline.DIRECT_REVIEW_PROMPT_V7)
+
+
+@pytest.mark.parametrize('kind', ['group', 'private'])
+def test_current_target_reaches_writer_and_review_once(env, monkeypatch, kind):
+    from src.generator.context import persona
+
+    photo = '[图片]\n' + persona._OCR_BOILER + '描述：紫色折纸风筝'
+    _, _, calls, raw = _setup_harness(
+        env, monkeypatch, kind=kind, runtime_target=reply_policy._implementation(),
+        context_text=[('周末出门吗', False), (photo, False), ('我的上一句', True)])
+    raw["kind"] = "observed"
+    monkeypatch.setattr("src.data.online.time.time", lambda: 1700000500)
+    for i, row in enumerate(raw['context']):
+        row.update(timestamp=1700000000 + i * 60, time_basis='first_observed')
+    live = DraftRuntime('draft-test', generator_ref='g-0001')
+    live.generator._builder._persona = '\n'.join(a for a, _ in persona._CLEAN_PERSONA_REPLACEMENTS)
+    try:
+        live.draft(dict(request_id='bound', input=raw))
+    finally:
+        live.close()
+    user = calls['writer_users'][0]
+    unread = user.split('<unread>')[1].split('</unread>')[0]
+    assert '紫色折纸风筝' in unread and '我的上一句' not in unread
+    assert '11-15 06:14' in unread and '观察' in unread and 'UTC+8' in user
+    assert user.count('紫色折纸风筝') == 1 and persona._OCR_BOILER not in user
+    assert '"replies"' in user.split('</materials>')[-1]
+    review = json.loads(calls['review_messages'][0][-1]['content'])
+    assert review['conversation']['target'] == 'context:1'
+
+
+def test_example_uses_display_name_without_account_prefix():
+    from src.generator.context.persona import PersonaPromptBuilder
+
+    xml = ('<style_examples><example><context><message sender="甲">123456789@openim:\n'
+           '想试试</message></context><response><message>支持</message></response></example></style_examples>')
+    for value in (xml, xml.replace('123456789', 'team_a-99')):
+        assert '甲：想试试' in PersonaPromptBuilder._plain_examples_text(value)
+
+
+def test_bound_writer_handles_no_other_speaker_without_target_instruction(env, monkeypatch):
+    from src.generator.context import persona
+
+    _, _, calls, raw = _setup_harness(
+        env, monkeypatch, runtime_target=reply_policy._implementation(), context_text=[('我的上一句', True)])
+    live = DraftRuntime('draft-test', generator_ref='g-0001')
+    live.generator._builder._persona = '\n'.join(a for a, _ in persona._CLEAN_PERSONA_REPLACEMENTS)
+    try:
+        live.draft(dict(request_id='self-tail', input=raw))
+    finally:
+        live.close()
+    assert '我的上一句' not in calls['writer_users'][0].split('<unread>')[1].split('</unread>')[0]
+    assert '只接 unread' not in calls['writer_systems'][0]
+    assert 'conversation.target' not in calls['review_messages'][0][0]['content']

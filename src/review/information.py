@@ -57,7 +57,10 @@ def review_information(case, replies, client, *, remaining, web_enabled, tool_re
                 continue
         source_id = f'tool:{i}'
         results.append(dict(call, source_id=source_id))
-        sources[source_id] = list(texts(result))
+        if case.get('target') and call.get('name') == 'web' and isinstance(result, dict):
+            sources[source_id] = list(texts([result.get('excerpt'), result.get('document')]))
+        else:
+            sources[source_id] = list(texts(result))
     if history_notice:
         prompt += '\n' + history_notice
     def content_texts(value):
@@ -90,7 +93,8 @@ def review_information(case, replies, client, *, remaining, web_enabled, tool_re
         '这些背景可用于理解昵称、熟人玩笑和已有事实，不必再盘问来源或要求复述；'
         'evidence 也可引用其中的 background:N source_id 和逐字原文。' if people else '')
     turns = [dict(role='system', content=prompt), dict(role='user', content=json.dumps(dict(
-        conversation=dict(chat_type=case.get('chat_type'), context=context),
+        conversation=dict(chat_type=case.get('chat_type'), context=context,
+                          **(dict(target=case['target']) if case.get('target') else {})),
         **(dict(speaker_identity=speaker_identity) if speaker_identity else {}),
         **(dict(people_background=people) if people else {}),
         **(dict(self_profile=self_profile) if self_profile else {}),

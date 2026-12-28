@@ -17,6 +17,36 @@ def _connect_ro(path):
     return sqlite3.connect(Path(path).resolve().as_uri() + '?mode=ro', uri=True)
 
 
+def _recaptured_sends(messages, annotated, captures):
+    """Use adjacent bubbles as evidence, never as additional exclusion targets."""
+    def key(i):
+        m = messages[i]
+        return captures[m.message_id][0], m.is_self, m.sender, m.text, (m.event or {}).get('sender_id')
+
+    confirmed, repeated = {}, set()
+    for i, (m, row) in enumerate(zip(messages, annotated)):
+        if not m.is_self:
+            continue
+        if row.get('reply_source') == 'confirmed_bot':
+            confirmed[key(i)] = i
+            continue
+        j = confirmed.get(key(i))
+        observed = captures[m.message_id][1]
+        if j is None or not observed or not 0 < m.timestamp - messages[j].timestamp <= 600:
+            continue
+        for step in (-1, 1):
+            if j + step < 0 or i + step >= len(messages):
+                continue
+            adjacent = messages[i + step]
+            if (captures[adjacent.message_id] == captures[m.message_id]
+                    and adjacent.text != m.text and key(i + step) == key(j + step)):
+                repeated.add(m.message_id)
+                break
+    if repeated:
+        tracing.note('history_recapture', dict(count=len(repeated)))
+    return repeated
+
+
 class _ScopedMemory(SearchMemory):
     """SearchMemory adapter over the already filtered messages for one case."""
 
@@ -40,7 +70,8 @@ class _ScopedMemory(SearchMemory):
 
 class StrategyHistory:
     def __init__(self, sources, account, *, database=None, aliases=None, sent_index=None,
-                 backend=None):
+                 backend=None, dedup_observations=False):
+        self.dedup_observations = dedup_observations
         self.sources = sources
         self.account = str(account)
         self.database = database
@@ -70,6 +101,7 @@ class _StrategyHistoryCase:
         # recorded input times may come from another clock. Don't return
         # visible bubbles as independent evidence in either provider.
         visible = {(m['is_self'], m['text'].strip()) for m in context}
+        self.captures = {}
         if online and owner.database is not None:
             self.messages = self._online()
         else:
@@ -78,8 +110,9 @@ class _StrategyHistoryCase:
         if owner.sent_index is not None:
             rows = [dict(is_self=m.is_self, text=m.text, timestamp=m.timestamp) for m in self.messages]
             owner.sent_index.annotate(case['source_chat_id'], rows)
+            repeated = _recaptured_sends(self.messages, rows, self.captures) if self.captures else ()
             self.messages = [m for m, row in zip(self.messages, rows)
-                             if row.get('reply_source') != 'confirmed_bot']
+                             if row.get('reply_source') != 'confirmed_bot' and m.message_id not in repeated]
         self._memory = None
 
     def _archive(self):
@@ -103,7 +136,7 @@ class _StrategyHistoryCase:
         db = _connect_ro(self.owner.database)
         try:
             rows = db.execute(
-                f"select m.id,m.wxid,m.sender_display_name,m.content,m.create_time,m.is_self "
+                f"select m.id,m.wxid,m.sender_display_name,m.content,m.create_time,m.is_self,m.observed_at,c.id "
                 f"from messages m join chatrooms c on m.chatroom_id=c.id "
                 f"where c.chatroom_id in ({marks}) and coalesce(m.is_revoked,0)=0 "
                 f"and m.message_type='text' and m.create_time>=1600000000 "
@@ -112,10 +145,12 @@ class _StrategyHistoryCase:
         finally:
             db.close()
         from src.data.history.sources import Message
+        if self.owner.dedup_observations and self.owner.sent_index:
+            self.captures = {'m' + str(r[0]): (r[7], r[6]) for r in rows}
         return [Message(sender or '对方', content or '', bool(is_self), create_time,
                         'm' + str(mid), self.case.get('chat_type'), self.case.get('chat_name'),
                         source, None if is_self else {'sender_id': wxid})
-                for mid, wxid, sender, content, create_time, is_self in rows
+                for mid, wxid, sender, content, create_time, is_self, _, _ in rows
                 if isinstance(create_time, (int, float)) and math.isfinite(create_time)
                 and 'm' + str(mid) not in self.blocked]
 

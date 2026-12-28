@@ -6,6 +6,7 @@
 from __future__ import annotations
 
 from datetime import datetime, timezone
+from zoneinfo import ZoneInfo
 import json
 import math
 import re
@@ -343,19 +344,23 @@ class PersonaPromptBuilder:
         return ""
 
     @staticmethod
-    def _plain_examples_text(style_block: str) -> str:
+    def _plain_examples_text(style_block: str, *, strip_account=True) -> str:
         """Render selected examples as plain lines separated by --- (no per-message XML tags)."""
         if not style_block or '<example' not in style_block:
             return ''
         from xml.etree import ElementTree as ET
         root = ET.fromstring(style_block)
+        def content(node):
+            text = node.text or ''
+            return re.sub(r'^\s*[A-Za-z0-9_.-]+@openim\s*[:：]\s*', '', text) if strip_account else text
+
         blocks = []
         for ex in root.findall('example'):
             lines = []
             for m in ex.findall('./context/message'):
                 who = '本人' if m.get('identity') == '本人' else (m.get('sender') or '对方')
-                lines.append(f'{who}：{m.text or ""}')
-            resp = [m.text or '' for m in ex.findall('./response/message')]
+                lines.append(f'{who}：{content(m)}')
+            resp = [content(m) for m in ex.findall('./response/message')]
             if resp:
                 lines.append('本人当时回复：')
                 lines.extend(f'本人：{r}' for r in resp)
@@ -382,9 +387,14 @@ class PersonaPromptBuilder:
 
         ctx_recent = context[-8:]
 
+        bound = 'target_line' in draft_material
+        target_line = draft_material.get('target_line')
+        zone = ZoneInfo('Asia/Shanghai') if bound else timezone.utc
+
         def _stamp(m):
-            return (datetime.fromtimestamp(m['timestamp'], timezone.utc).strftime('%m-%d %H:%M')
-                    if m.get('timestamp') else '--')
+            stamp = (datetime.fromtimestamp(m['timestamp'], zone).strftime('%m-%d %H:%M')
+                     if m.get('timestamp') else '--')
+            return stamp + (' 观察' if bound and m.get('time_basis') == 'first_observed' else '')
 
         def _line(m, prior):
             cleaned = dict(m, text=str(m.get('text', '')).replace(_OCR_BOILER, '图片识别：'))
@@ -393,12 +403,27 @@ class PersonaPromptBuilder:
                 return self.identity.line(cleaned, prior, quote_policy=qp)
             return self._history_line(cleaned)
 
-        history = '\n'.join(f'[{_stamp(m)}] ' + _line(m, ctx_recent[:i]) for i, m in enumerate(ctx_recent))
-        raw_u = str(case.get('unread') or (ctx_recent[-1].get('text', '') if ctx_recent else '')).replace(_OCR_BOILER, '图片识别：')
-        unread = (f'[{_stamp(ctx_recent[-1])}] ' + raw_u) if ctx_recent else raw_u
+        if bound:
+            system += ('\n只接 unread 指向的发言。' if target_line else '\n当前没有新的对方发言。')
+            system += '图片识别可能有误。引用资料注意适用范围和例外。' + source_instruction(ctx_recent)
+        history_lines = []
+        unread = ''
+        if target_line:
+            target = context[target_line - 1]
+            unread = f'[{_stamp(target)}] ' + _line(target, context[max(0, target_line - 9):target_line - 1])
+        for i, m in enumerate(ctx_recent):
+            line = f'[{_stamp(m)}] ' + _line(m, ctx_recent[:i])
+            if target_line == len(context) - len(ctx_recent) + i + 1:
+                line = '[待回复内容见 unread]'
+            history_lines.append(line)
+        history = '\n'.join(history_lines)
+        if not bound:
+            raw_u = str(case.get('unread') or (ctx_recent[-1].get('text', '') if ctx_recent else '')).replace(_OCR_BOILER, '图片识别：')
+            unread = (f'[{_stamp(ctx_recent[-1])}] ' + raw_u) if ctx_recent else raw_u
 
-        user_parts = [f'<history>\n{history}\n</history>']
-        examples_text = self._plain_examples_text(style_block)
+        user_parts = ['时间为上海时间 UTC+8，观察指首次看到，并非发送时刻。'] if bound else []
+        user_parts.append(f'<history>\n{history}\n</history>')
+        examples_text = self._plain_examples_text(style_block, strip_account=bound)
         if examples_text:
             user_parts.append(examples_text)
         user_parts.append(f'<unread>\n{unread}\n</unread>')
@@ -406,11 +431,13 @@ class PersonaPromptBuilder:
         data_obj = {'records': materials.get('records') or []}
         tgt = materials.get('target') or {}
         tgt_msg = str(tgt.get('message') or '').strip()
-        if tgt_msg and tgt_msg != raw_u.strip():
+        if not bound and tgt_msg and tgt_msg != raw_u.strip():
             data_obj['target'] = {k: tgt[k] for k in ('speaker', 'message') if k in tgt}
         user_parts.append('<materials>\n' + json.dumps(data_obj, ensure_ascii=False) + '\n</materials>')
         if draft_material.get('address_hint'):
             user_parts.append('<address_hint>\n' + str(draft_material['address_hint']) + '\n</address_hint>')
+        if bound:
+            user_parts.append('只输出 JSON 对象 {"replies":["…"]}，每条消息是一个数组元素，不直接输出正文。无回复用 {"replies":[]}。')
         draft_material.update(system=system, references=examples_text or '')
         return [{"role": "system", "content": system}, {"role": "user", "content": '\n'.join(user_parts)}]
 

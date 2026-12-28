@@ -524,3 +524,32 @@ def test_source_attribution_survives_selection_and_revision(kind, source_context
     doc = engine.document(row, plan, pool, ['收到'])['doc']
     assert doc['records'] == {'R1': expected}
     assert engine.check_edit(doc, [], dict(source='R1', evidence=title), None) == 'unverified'
+
+
+@pytest.mark.parametrize('later', ['2023/11/16', '2023-11-15T08:00:00', '2023-11-14T23:00:00Z'])
+def test_bound_web_scope_and_citation_survive_handoff(later):
+    from src.generator.group_strategy import chat_rows
+
+    row = make_row()
+    actions = iter([dict(action='web', query='公开方案'), dict(action='browse', query='W1'),
+                    dict(action='enough'), dict(primary='P4.1', extra='P4.2')])
+
+    def chat(turns, _):
+        body = json.loads(turns[1]['content'])
+        if 'candidates' in body:
+            assert all(item.get('title') != '未来公告' for item in body['candidates'].values())
+        return json.dumps(dict(next(actions), why='合成依据'))
+
+    def search(*_):
+        return [dict(title='通知标题', url='https://example.org/current', snippet='本周开放申请。', date='2023-11-15'),
+                dict(title='未来公告', url='https://example.org/future', snippet='新版规则改变。', date=later)]
+
+    engine = agent.ReviewableMaterialAgent(make_cfg(direct_v3=True, quality_fixes=True, bound_target=True, source_context=True),
+        chat_fn=chat, search_fn=search, mem_search=lambda: memory([], []),
+        browse_fn=lambda *_: '本周申请全面开放。\n申请条件见下文。\n试点分部另行安排。')
+    plan, pool = engine.prepare(row, dict(make_t_body(), focus=focus()), chat_rows(row), None, 0)
+    assert str(pool).count('试点分部另行安排') == 1 and '未来公告' not in str(pool)
+    doc = engine.document(row, plan, pool, ['初稿'])['doc']
+    assert '试点分部另行安排' in str(engine.evidence)
+    assert engine.check_edit(doc, [], dict(source='R1', evidence='通知标题'), None) == 'unverified'
+    assert engine.retrieval['issues'][-1]['cause'] == 'quote_outside_excerpt'

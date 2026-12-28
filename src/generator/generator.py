@@ -771,10 +771,12 @@ class ReplyGenerator:
             _logger.warning("生成结果无效，重试一次: %s…", raw[:80])
             retry_turns = messages
             if getattr(self.pipeline, 'review_repair', False):
-                retry_turns = [*messages, dict(role='assistant', content=raw), dict(
-                    role='user',
-                    content='上次输出不是合法的回复 JSON。按 system 中 output_schema 只输出一个合法 JSON 对象，'
-                            'replies 为非空字符串数组，不要直接输出回复正文裸文本。')]
+                instruction = ('上次输出不是合法的回复 JSON。按 system 中 output_schema 只输出一个合法 JSON 对象，'
+                               'replies 为非空字符串数组，不要直接输出回复正文裸文本。')
+                if getattr(self.pipeline, 'bound_target', False):
+                    instruction = ('按 output_schema 修正上次输出的结构和条数，仅输出合法 JSON 对象。'
+                                   '已有的有效回复保留原文，每条消息是 replies 中的一个字符串。')
+                retry_turns = [*messages, dict(role='assistant', content=raw), dict(role='user', content=instruction)]
             raw = request(retry_turns)
             parsed = self._validate(self._parse(raw), forced_reply)
             tracing.note("validation", {"attempt": 2, "valid": parsed is not None, "parsed": parsed, "raw": raw})

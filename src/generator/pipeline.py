@@ -21,7 +21,7 @@ from .context import kimi_web
 from .group_strategy import GroupStrategyEngine
 from .private_strategy import PrivateStrategyRunner
 from .reply_policy import (_DIRECT_V3_RUNTIMES, _DIRECT_V3_SECOND_RUNTIME, _FULL_TOP3_RUNTIME, _PEOPLE_WIKI_RUNTIMES,
-                           _PRE_TITLE_RUNTIME, _PRE_TOP3_RUNTIME, _RECOVERY_RUNTIME, _RETRIEVAL_RUNTIME,
+                           _BOUND_RUNTIME, _PRE_TITLE_RUNTIME, _PRE_TOP3_RUNTIME, _RECOVERY_RUNTIME, _RETRIEVAL_RUNTIME,
                            _REVIEW_REPAIR_RUNTIMES, _RHYTHM_V4_RUNTIMES, _THREE_TURN_RUNTIMES, _VOICE_V5_RUNTIME,
                            _VOICE_V6_RUNTIME, _VOICE_V7_RUNTIME, resolve)
 from .strategy_history import StrategyHistory
@@ -147,7 +147,12 @@ class ReplyPipeline:
         self.voice_v5 = self.people_wiki and runtime == _VOICE_V5_RUNTIME
         self.voice_v6 = self.people_wiki and runtime == _VOICE_V6_RUNTIME
         self.voice_v7 = self.people_wiki and runtime == _VOICE_V7_RUNTIME
-        self.orig_clean = self.review_repair and not self.direct_v3 and runtime == _RECOVERY_RUNTIME
+        self.bound_target = self.review_repair and runtime == _BOUND_RUNTIME
+        self.orig_clean = self.bound_target or (self.review_repair and not self.direct_v3 and runtime == _RECOVERY_RUNTIME)
+        if self.bound_target:
+            self.information_prompt += (
+                '\n核对事实时同时看原文的适用对象、例外和时间，日期不明不证明当时已生效。'
+                '网页引用须来自正文或摘要。观点、玩笑和自然追问无需另找事实证明。')
         if self.direct_v3:
             self.information_prompt = (DIRECT_REVIEW_PROMPT_V7 if self.voice_v7
                                        else (DIRECT_REVIEW_PROMPT_V6 if self.voice_v6
@@ -170,7 +175,7 @@ class ReplyPipeline:
         if self.backend is not None:
             self.history = StrategyHistory(self.generator._history_sources,
                 self.policy['memory']['account'], database=database, aliases=aliases,
-                sent_index=sent_index, backend=self.backend)
+                sent_index=sent_index, backend=self.backend, dedup_observations=self.bound_target)
 
     def base_tools(self, case):
         @cache
@@ -202,6 +207,7 @@ class ReplyPipeline:
             elif self.orig_clean:
                 cfg['direct_v3'] = True
                 parts['orig_clean'] = True
+                cfg['bound_target'] = self.bound_target
             if self.rhythm_v4:
                 parts['rhythm_v4'] = True
                 parts['people_wiki'] = self.people_wiki
@@ -264,6 +270,8 @@ class ReplyPipeline:
                 parts['materials']['brief'] = agent.brief
             if self.orig_clean:
                 t0 = parts['materials']['target']
+                if self.bound_target:
+                    parts['target_line'] = t0['line'] if not lines[t0['line'] - 1]['is_self'] else None
                 parts['materials'] = dict(
                     target={k: t0[k] for k in ('speaker', 'message') if k in t0},
                     records=parts['materials']['records'])
@@ -396,6 +404,8 @@ class ReplyPipeline:
         with hints:
             base = gen._generate_base(case, forced_reply, constraints, review_prompt, draft_material=parts)
         row = _visible(case)
+        if parts.get('target_line'):
+            row['target'] = f"context:{parts['target_line'] - 1}"
         replies = base['replies']
         info = dict(route='base')
 
@@ -509,10 +519,14 @@ class ReplyPipeline:
             _PRE_TITLE_RUNTIME, _PRE_TOP3_RUNTIME, _FULL_TOP3_RUNTIME, *_THREE_TURN_RUNTIMES)
         score_timeout = self.policy.get(kind, {}).get('score_timeout_seconds', 150)
 
+        review_rules = self.information_prompt
+        if row.get('target'):
+            review_rules += '\nconversation.target 是当前回复对象的消息编号。'
+
         def run_review(draft):
             try:
                 return review_information(row, draft, client, remaining=0, web_enabled=False,
-                                          tool_results=evidence, prompt=self.information_prompt,
+                                          tool_results=evidence, prompt=review_rules,
                                           people_material=(parts.get('people_material') or ()) if getattr(self, 'people_wiki', False) else (),
                                           clean_retry=clean_retry, strict_json=(self.direct_v3 or self.orig_clean),
                                           chat=lambda turns: request(client, turns))
@@ -597,6 +611,7 @@ class ReplyPipeline:
                         for c in checks],
                 target=material.get('target'),
                 brief=material.get('brief', ''),
+                **(dict(records=material.get('records', [])) if getattr(self, 'bound_target', False) else {}),
                 context=[dict(source_id=f'context:{i}', sender=m.get('sender'), is_self=m.get('is_self'), text=m['text'])
                          for i, m in enumerate(row['context'])],
             )
