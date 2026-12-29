@@ -21,7 +21,7 @@ from .context import kimi_web
 from .group_strategy import GroupStrategyEngine
 from .private_strategy import PrivateStrategyRunner
 from .reply_policy import (_DIRECT_V3_RUNTIMES, _DIRECT_V3_SECOND_RUNTIME, _FULL_TOP3_RUNTIME, _PEOPLE_WIKI_RUNTIMES,
-                           _BOUND_RUNTIME, _LOCAL_WIKI_RUNTIMES, _NAMED_WIKI_RUNTIME, _RHYTHM_RUNTIME, _PRE_TITLE_RUNTIME, _PRE_TOP3_RUNTIME, _RECOVERY_RUNTIME, _RETRIEVAL_RUNTIME,
+                           _BOUND_RUNTIME, _LOCAL_WIKI_RUNTIMES, _NAMED_WIKI_RUNTIMES, _RHYTHM_RUNTIME, _PRE_TITLE_RUNTIME, _PRE_TOP3_RUNTIME, _RECOVERY_RUNTIME, _RETRIEVAL_RUNTIME,
                            _REVIEW_REPAIR_RUNTIMES, _RHYTHM_V4_RUNTIMES, _THREE_TURN_RUNTIMES, _VOICE_V5_RUNTIME,
                            _VOICE_V6_RUNTIME, _VOICE_V7_RUNTIME, resolve)
 from .strategy_history import StrategyHistory
@@ -129,6 +129,11 @@ class ReplyPipeline:
         self.policy = copy.deepcopy(config['reply_pipeline'])
         self.guard, self.backend, self.phrases = resolve(config, generator._settings)
         self.binding = dict(schema=1, sha256=digest(self.policy), judge=self.guard.judge)
+        self.first_draft = None
+        if 'first_draft' in self.policy:
+            from .codex_writer import Writer
+            self.first_draft = Writer(self.policy['first_draft'])
+            self.binding['first_draft'] = self.policy['first_draft']
         self.web = self.policy.get('retrieval_provider') == kimi_web.PROVIDER
         if self.web:
             self.binding['retrieval_provider'] = kimi_web.PROVIDER
@@ -214,7 +219,7 @@ class ReplyPipeline:
                 cfg['bound_target'] = self.bound_target
                 if self.policy['runtime_sha256'] in _LOCAL_WIKI_RUNTIMES:
                     cfg['local_wiki'] = parts['local_wiki'] = True
-                    cfg['named_lookup'] = self.policy['runtime_sha256'] == _NAMED_WIKI_RUNTIME
+                    cfg['named_lookup'] = self.policy['runtime_sha256'] in _NAMED_WIKI_RUNTIMES
                 if self.policy['runtime_sha256'] in (_RHYTHM_RUNTIME, *_LOCAL_WIKI_RUNTIMES):
                     parts['message_rhythm'] = cfg['prompts'].get('message_rhythm')
                     cfg['stop_repeated_edits'] = bool(parts['message_rhythm'])
@@ -458,7 +463,10 @@ class ReplyPipeline:
                 scores[key] = result
             return scores[key]['score']
 
-        if self.logic is not None:
+        if self.first_draft is not None:
+            info.update(route='single_draft', writer=self.first_draft.model_name)
+            evidence = [dict(name=item['source'], result=item['data']) for item in pool.values()]
+        elif self.logic is not None:
             agent.score_fn = score
             replies, selection = agent.revise(row, plan, pool, replies, deadline)
             info.update(selection)
@@ -561,7 +569,7 @@ class ReplyPipeline:
             info['review_format_failed'] = True
             info['failed_stage'] = 'information_review_format'
             return finish('block', stage='information')
-        if check['decision'] != 'accept' and self.review_repair:
+        if check['decision'] != 'accept' and self.review_repair and self.first_draft is None:
             replies, check, repair_status = self.repair_after_review(
                 row, replies, check, client, request, run_review, parts, postprocess_new,
                 lambda d: score(row, d, score_timeout))

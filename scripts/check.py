@@ -400,11 +400,12 @@ def main(argv=None):
     fewshot.add_argument('--sent-replies', help='已确认发送记录 JSON，与原运行绑定一致')
     fewshot.add_argument('--example-ids', nargs='+', required=True)
     fewshot.add_argument('--trace-dir', required=True)
-    transport = sub.add_parser('codex-transport', help='HTTP Judge 传输检查；仅 --live 发公共探针')
+    transport = sub.add_parser('codex-transport', help='Codex 传输检查；--live 或 --live-writer 发公共探针')
     transport_mode = transport.add_mutually_exclusive_group()
     transport_mode.add_argument('--live', action='store_true')
     transport_mode.add_argument('--rate-limits', action='store_true',
                                 help='只读账号限流窗口，不发模型请求，不证明生产恢复')
+    transport_mode.add_argument('--live-writer', action='store_true', help='用写稿客户端发送一条无聊天数据的公开探针')
     transport.add_argument('--model', default='gpt-5.6-luna')
     transport.add_argument('--timeout-seconds', type=float, default=180)
     generation = sub.add_parser('llm-transport', help='生成连接诊断；HEAD 不带密钥，--live 每模型/路径仅发一次公共探针')
@@ -573,14 +574,17 @@ def main(argv=None):
         report.value.update(evaluation_started=False, model_requests_prohibited=True)
     elif args.mode == 'codex-transport':
         from src.judge import codex_transport
-        if args.rate_limits:
+        if args.live_writer:
+            from src.generator import codex_writer
+            report.run('codex_writer', lambda: codex_writer.probe(args.model, args.timeout_seconds))
+        elif args.rate_limits:
             report.run('codex_account_rate_limits', lambda: codex_transport.read_rate_limits(
                 timeout_seconds=args.timeout_seconds))
         else:
             report.run('codex_http_transport', lambda: codex_transport.probe(args.model,
                 timeout_seconds=args.timeout_seconds) if args.live else
                 codex_transport.provider_config({'layers': []}))
-        report.value.update(evaluation_started=False, model_requests_prohibited=not args.live,
+        report.value.update(evaluation_started=False, model_requests_prohibited=not (args.live or args.live_writer),
                             project_case_count=0)
     elif args.mode == 'llm-transport':
         from src.iteration import generation_transport

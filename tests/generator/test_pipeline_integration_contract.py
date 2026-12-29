@@ -887,6 +887,8 @@ def test_people_wiki_self_basic_excludes_residence(env, monkeypatch):
      dict(direct_v3=True, rhythm_v4=True, people_wiki=True, voice_v5=False, voice_v6=False, voice_v7=True, prompt='v7')),
     (reply_policy._RECOVERY_RUNTIME,
      dict(direct_v3=False, rhythm_v4=False, people_wiki=False, voice_v5=False, voice_v6=False, voice_v7=False, prompt='clean')),
+    (reply_policy._WRITER_RUNTIME,
+     dict(direct_v3=False, rhythm_v4=False, people_wiki=False, voice_v5=False, voice_v6=False, voice_v7=False, prompt='bound')),
     (reply_policy._NAMED_WIKI_RUNTIME,
      dict(direct_v3=False, rhythm_v4=False, people_wiki=False, voice_v5=False, voice_v6=False, voice_v7=False, prompt='bound')),
     (reply_policy._LOCAL_WIKI_RUNTIME,
@@ -1112,3 +1114,65 @@ def test_local_personal_lookup_through_writer(env, monkeypatch, kind, runtime, q
     assert ('本地 Wiki' in calls['search_prompt']) == (not legacy)
     assert ('个人事实要有依据' in calls['writer_systems'][0]) == legacy
     assert ('他人情况须有依据' in calls['review_messages'][0][0]['content']) == legacy
+
+@pytest.mark.parametrize('kind', ['private', 'group'])
+@pytest.mark.parametrize('outcome', ['allow', 'block', 'silence', 'information', 'error'])
+def test_single_codex_writer_in_live_pipeline(env, monkeypatch, kind, outcome):
+    from src.generator import codex_writer
+    from src.generator.context import persona
+
+    def review(_, body, system):
+        if outcome == 'information':
+            return json.dumps(
+                dict(
+                    checks=[
+                        dict(
+                            reply='三点到',
+                            evidence=[],
+                            analysis='与原话冲突',
+                            decision='revise',
+                            reason='与原话冲突',
+                        )
+                    ]
+                ),
+                ensure_ascii=False,
+            )
+
+    _, config, calls, raw = _setup_harness(
+        env, monkeypatch, kind, review_hook=review, default_score=0.01 if outcome == 'block' else 0.8
+    )
+    policy = config['reply_pipeline']
+    policy.pop('runtime_sha256')
+    policy['first_draft'] = codex_writer.profile('test-writer')
+    requests = []
+    monkeypatch.setattr(codex_writer, 'provider', lambda: {})
+
+    def respond(self, prompt):
+        requests.append(prompt)
+        if outcome == 'error':
+            raise LLMError('synthetic writer unavailable')
+        return json.dumps({'replies': [] if outcome == 'silence' else ['三点到']}, ensure_ascii=False)
+
+    monkeypatch.setattr(codex_writer.Writer, '_request', respond)
+    write_json(env.gdir / 'config.json', reply_policy.freeze(config))
+    live = DraftRuntime('draft-test', generator_ref='g-0001')
+    live.generator._builder._persona = '\n'.join(k for k, _ in persona._CLEAN_PERSONA_REPLACEMENTS)
+    try:
+        assert live.binding['reply_pipeline']['first_draft']['model'] == 'test-writer'
+        if outcome == 'error':
+            with pytest.raises(LLMError, match='synthetic writer unavailable'):
+                live.draft(dict(request_id='single', input=raw))
+        else:
+            result = live.draft(dict(request_id='single', input=raw))
+            assert result['pipeline']['decision'] == ('block' if outcome == 'information' else outcome)
+            assert result['replies'] == (['三点到'] if outcome == 'allow' else [])
+    finally:
+        live.close()
+    assert len(requests) == 1 and not calls['writer_systems']
+    messages = json.loads(requests[0].split('\n', 1)[1])['messages']
+    assert [m['role'] for m in messages] == ['system', 'user']
+    assert messages[0]['content'].endswith('只输出合法 JSON，不要输出任何其他文字。')
+    assert '<unread>' in messages[1]['content'] and '<materials>' in messages[1]['content']
+    assert not calls['revision_systems'] and not calls['repair_systems']
+    assert bool(calls['review_messages']) == (outcome not in ('error', 'silence'))
+    assert calls['pointwise_drafts'] == ([('三点到',)] if outcome in ('allow', 'block') else [])

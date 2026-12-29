@@ -26,6 +26,7 @@ def main():
     freeze.add_argument('--base', required=True)
     changes = freeze.add_mutually_exclusive_group(required=True)
     changes.add_argument('--overrides', help='生成器行为配置 JSON 对象')
+    changes.add_argument('--with-codex-writer', metavar='MODEL', help='只用指定模型写首稿，保留信息核对和单稿审核')
     changes.add_argument('--with-reviewed-fallback', action='store_true',
                          help='为分步交接版增加异常监控，辅助步骤失败后已有草稿仍须送审')
     changes.add_argument('--with-distilled-materials', action='store_true',
@@ -185,6 +186,14 @@ def main():
         config = {key: value for key, value in base['config'].items()
                   if key not in {'data_version', 'persona_sha256', 'behavior_sha256', 'assets',
                                  'baseline_id', 'adopted_from_run', 'adopted_via'}}
+        if args.with_codex_writer:
+            from src.generator.codex_writer import profile
+            from src.generator.reply_policy import resolve
+            from src.infrastructure.config import load_settings
+            resolve(config, load_settings())
+            policy = dict(config['reply_pipeline'], first_draft=profile(args.with_codex_writer))
+            policy.pop('runtime_sha256')
+            config['reply_pipeline'] = policy
         if args.from_instance_pipeline:
             from src.generator.reply_policy import from_instance
             overrides = {'reply_pipeline': from_instance(base)}
@@ -238,6 +247,12 @@ def main():
             config['reply_pipeline'] = policy
         ref = versions.create_generator_version(experiment._merge(config, overrides),
             base['config']['data_version'], source_dir=base['dir'])
+        if args.with_codex_writer:
+            from src.infrastructure.storage import read_json, write_once_json
+            live = versions.PRIVATE / 'live-review'
+            profile_path = live / (base['id'] + '.json')
+            if profile_path.is_file():
+                write_once_json(live / (ref + '.json'), read_json(profile_path))
         print(json.dumps(dict(base=args.base, generator=ref), ensure_ascii=False))
     elif args.command == "submit":
         overrides = json.loads(args.overrides) if args.overrides else None

@@ -26,7 +26,9 @@ _VOICE_V6_RUNTIME = 'fda286333a17b32ad8fb04047fff9646c2316c6ded3d02eb78825e7e343
 _VOICE_V7_RUNTIME = '608ad3f5488ab6a30aef5871da4582ee216e218a7792735927bb04bd7c66423e'
 _LOCAL_WIKI_RUNTIME = '1924fc7eed9a00774762e7d38dad5f7476cd5684096e92ca05c318a42cef40ba'
 _NAMED_WIKI_RUNTIME = '55b85a76fff090e251333ab2bdbaeb6bdabe410dec2553d1afed1fdc197fd9b6'
-_LOCAL_WIKI_RUNTIMES = (_LOCAL_WIKI_RUNTIME, _NAMED_WIKI_RUNTIME)
+_WRITER_RUNTIME = 'e232e42092c4a8b8d2d2e725a5013a3f16063366bb5d7b4fb652f839b86ad1f9'
+_NAMED_WIKI_RUNTIMES = (_NAMED_WIKI_RUNTIME, _WRITER_RUNTIME)
+_LOCAL_WIKI_RUNTIMES = (_LOCAL_WIKI_RUNTIME, *_NAMED_WIKI_RUNTIMES)
 _RHYTHM_RUNTIME = '419cbdeae907f927514932a78a92d680b50ed1a22745c8058d0c6716e489bbba'
 _BOUND_RUNTIME = 'bee93a680f72b57b3f477de79b2c1ec363c1e8f831f03e491adf0fb506292235'
 _RECOVERY_RUNTIME = 'ba2b9b2330f3599f3175bde5e82b467ab8161178327ec8b5d9928f9a40644340'
@@ -55,6 +57,7 @@ _RETRIEVAL_RUNTIME = '212ff5ce4c7e731828401eee404c525529231432f74d5cf81bbecc8459
 _LOGIC_MODES = ('focused-v2', 'adaptive-v1', 'adaptive-v2', 'adaptive-v3', 'adaptive-v4')
 _MATERIAL_MODES = ('focused-v1', *_LOGIC_MODES)
 _MATERIAL_FALLBACKS = (
+    (_WRITER_RUNTIME, 'adaptive-v4', _DISTILLED_RUNTIME),
     (_NAMED_WIKI_RUNTIME, 'adaptive-v4', _DISTILLED_RUNTIME),
     (_LOCAL_WIKI_RUNTIME, 'adaptive-v4', _DISTILLED_RUNTIME),
     (_RHYTHM_RUNTIME, 'adaptive-v4', _DISTILLED_RUNTIME),
@@ -73,13 +76,13 @@ _MATERIAL_FALLBACKS = (
 def _implementation():
     # Keep the binding local to generation. Changes to dashboards, evidence
     # validation or the evaluation harness do not invalidate a generator.
-    files = ('generator.py', 'pipeline.py', 'group_strategy.py', 'material_agent.py', 'private_strategy.py',
+    files = ('generator.py', 'codex_writer.py', 'pipeline.py', 'group_strategy.py', 'material_agent.py', 'private_strategy.py',
              'group_phrases.py', 'strategy_history.py', 'participation.py', 'context/persona.py',
              'context/identity.py', 'context/timeline.py', 'context/reply_source.py',
              'context/wiki_tools.py', 'context/kimi_web.py', 'fewshot/rank.py', 'fewshot/rendering.py',
              'fewshot/learned_selection.py', 'fewshot/reranker.py', 'fewshot/context_logic.py', 'fewshot/session.py')
     paths = [ROOT / 'src/generator' / name for name in files]
-    paths += [ROOT / name for name in ('src/llm.py', 'src/review/pointwise.py',
+    paths += [ROOT / name for name in ('src/llm.py', 'src/judge/codex_transport.py', 'src/review/pointwise.py',
               'src/review/information.py', 'src/share/memory/memory_search.py',
               'src/share/memory/memory_dense.py', 'src/share/memory/wiki_library.py',
               'prompts/review/online_information_review.md')]
@@ -155,6 +158,8 @@ def resolve(config, settings, *, initializing=False):
             set(switches) - {'enabled', 'context_logic', 'example_instruction'} or policy['edit_chats'])):
         raise ConfigError('单话题资料获取与逻辑 JEV 需要独立的示例排序配置')
     frozen = policy.get('runtime_sha256')
+    if runtime == _WRITER_RUNTIME and frozen in (_NAMED_WIKI_RUNTIME, _LOCAL_WIKI_RUNTIME):
+        runtime = frozen
     if runtime == _NAMED_WIKI_RUNTIME and frozen == _LOCAL_WIKI_RUNTIME:
         runtime = frozen
     elif runtime in _LOCAL_WIKI_RUNTIMES and frozen == _RHYTHM_RUNTIME:
@@ -194,6 +199,13 @@ def resolve(config, settings, *, initializing=False):
     if runtime == _TRACE_RUNTIME:
         # Only trace additional lookup metadata. No change to inputs, outputs or selection.
         runtime = _RETRIEVAL_RUNTIME
+    if 'first_draft' in policy:
+        from .codex_writer import profile
+        writer = policy['first_draft']
+        if (runtime != _WRITER_RUNTIME or policy.get('material_agent') != 'adaptive-v4'
+                or not isinstance(writer, dict) or not isinstance(writer.get('model'), str)
+                or not writer['model'].strip() or writer != profile(writer['model'])):
+            raise ConfigError('首稿模型需要兼容的单稿流水线与已冻结的写稿客户端')
     if initializing:
         policy.update(runtime_sha256=runtime, environment_sha256=environment)
     if 'retrieval_provider' in policy:
@@ -207,7 +219,7 @@ def resolve(config, settings, *, initializing=False):
         runtime = _PRE_DRAFT_RUNTIME
     if (policy.get('schema') != 1 or set(policy) - {'schema', 'judge', 'edit_chats', 'memory',
             'group', 'private', 'phrases', 'private_history', 'sender_history',
-            'runtime_sha256', 'environment_sha256', 'retrieval_provider', 'material_agent'}
+            'runtime_sha256', 'environment_sha256', 'retrieval_provider', 'material_agent', 'first_draft'}
             or policy.get('runtime_sha256') != runtime
             or policy.get('environment_sha256') != environment
             or not {'max_shots_per_case', 'shots_char_budget'} <= config.keys()):

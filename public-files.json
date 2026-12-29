@@ -399,6 +399,7 @@
     "src/digital_human/tracing.py",
     "src/generator/__init__.py",
     "src/generator/background.py",
+    "src/generator/codex_writer.py",
     "src/generator/context/__init__.py",
     "src/generator/context/background.py",
     "src/generator/context/bot_history.py",

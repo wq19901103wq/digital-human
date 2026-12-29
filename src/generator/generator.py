@@ -653,7 +653,9 @@ class ReplyGenerator:
         if review_prompt is not None and review_prompt(copy.deepcopy(messages)) is not True:
             raise ConfigError('draft prompt review was not approved')
         self._check_request_sources(constraints)
-        client = self._llm["group" if case.get("chat_type") == "group" else "private"]
+        client = getattr(self.pipeline, 'first_draft', None)
+        if client is None:
+            client = self._llm["group" if case.get("chat_type") == "group" else "private"]
         identity = cache.client_identity(client)
         started = time.perf_counter()
         key = {"client": identity, "messages": messages, "forced_reply": forced_reply,

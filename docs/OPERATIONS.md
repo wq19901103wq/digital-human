@@ -90,6 +90,15 @@ python scripts/check.py --output /path/to/new-report.json codex-transport \
   --live --model gpt-5.6-luna --timeout-seconds 180
 ```
 
+群聊和私聊共用单稿写稿模型时，把 0.177.3 版 Codex 可执行文件放在本机 `private/tools/writer-0.177.3`，与原 Judge 客户端分开。先用公开 JSON 测试检查该账户和型号，再从支持本地检索的版本冻结新号。
+
+```bash
+python scripts/check.py codex-transport --live-writer --model MODEL
+python scripts/iterate_branches.py --instance demo freeze-gen --base GEN --with-codex-writer MODEL
+```
+
+`reply_pipeline.first_draft` 记录实际写稿模型。检索、信息核对和单稿审核沿用父版配置，线上阈值随版本复制。只写一稿，跳过选稿和改稿。写稿失败直接报错，空列表按静默处理。冻结不会切换生产指针。
+
 默认静态检查不调用模型；`--live` 只发送一条公共 JSON 探针，分开记录预检和请求时间，
 不读取正式题、不写项目请求缓存、不代表正式实验测速或模型效果。新模型必须另建不可变
 Judge 候选，不能在旧实验中途换模型；正式测速沿用现行数据及评分条件，通过分支入口

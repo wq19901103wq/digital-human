@@ -168,7 +168,7 @@ def judge_executable():
                  if os.access(p, os.X_OK)), 'codex')
 
 
-def _read_metadata(method, timeout_seconds=CONFIG_TIMEOUT_SECONDS):
+def _read_metadata(method, timeout_seconds=CONFIG_TIMEOUT_SECONDS, *, executable=None):
     """Read metadata only; no thread, prompt, tool, or model request is created."""
     if not math.isfinite(timeout_seconds) or timeout_seconds <= 0:
         raise ValueError('Codex metadata timeout must be positive and finite')
@@ -176,7 +176,7 @@ def _read_metadata(method, timeout_seconds=CONFIG_TIMEOUT_SECONDS):
         raise ValueError('Unsupported Codex metadata method')
     with tempfile.TemporaryDirectory(prefix='dh-codex-config-') as directory, \
             tempfile.TemporaryFile() as errors, selectors.DefaultSelector() as selector:
-        process = subprocess.Popen([judge_executable(), 'app-server'], cwd=directory,
+        process = subprocess.Popen([executable or judge_executable(), 'app-server'], cwd=directory,
                                    stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                                    stderr=errors, text=True)
         try:
@@ -251,9 +251,9 @@ def read_rate_limits(timeout_seconds=CONFIG_TIMEOUT_SECONDS):
             'production_recovery_confirmed': False}
 
 
-def provider_config(response, version=CLI_VERSION):
+def provider_config(response, version=CLI_VERSION, *, expected_version=CLI_VERSION):
     """Mirror the pinned built-in provider, preserving managed endpoint overrides."""
-    if version != CLI_VERSION:
+    if version != expected_version:
         raise RuntimeError('HTTP transport requires the reviewed Codex CLI version')
     layers = response.get('layers')
     if not isinstance(layers, list):
