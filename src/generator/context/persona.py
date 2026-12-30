@@ -404,7 +404,8 @@ class PersonaPromptBuilder:
                 raise ConfigError('expected one message_rhythm section in persona.md')
         system = id_line + persona_text.strip()
 
-        ctx_recent = context[-8:]
+        window = 20 if draft_material.get('expanded_context') else 8
+        ctx_recent = context[-window:]
 
         bound = 'target_line' in draft_material
         target_line = draft_material.get('target_line')
@@ -429,7 +430,7 @@ class PersonaPromptBuilder:
         unread = ''
         if target_line:
             target = context[target_line - 1]
-            unread = f'[{_stamp(target)}] ' + _line(target, context[max(0, target_line - 9):target_line - 1])
+            unread = f'[{_stamp(target)}] ' + _line(target, context[max(0, target_line - 1 - window):target_line - 1])
         for i, m in enumerate(ctx_recent):
             line = f'[{_stamp(m)}] ' + _line(m, ctx_recent[:i])
             if target_line == len(context) - len(ctx_recent) + i + 1:

@@ -505,7 +505,7 @@ class ReplyGenerator:
             if is_group and self._example_instruction is not None:
                 from .fewshot.rendering import apply_example_instruction
                 block = apply_example_instruction(block, self._example_instruction)
-            if is_group and self._example_context is not None:
+            if self._example_context is not None and (is_group or (self.pipeline and self.pipeline.expanded_context)):
                 from .fewshot.rendering import (
                     GROUP_EXAMPLE_CONTEXT, mark_latest_example_turn, recent_example_turns)
                 if self._example_context == GROUP_EXAMPLE_CONTEXT:

@@ -1176,3 +1176,39 @@ def test_single_codex_writer_in_live_pipeline(env, monkeypatch, kind, outcome):
     assert not calls['revision_systems'] and not calls['repair_systems']
     assert bool(calls['review_messages']) == (outcome not in ('error', 'silence'))
     assert calls['pointwise_drafts'] == ([('三点到',)] if outcome in ('allow', 'block') else [])
+
+
+@pytest.mark.parametrize('version,limit', [('writer', 8), ('current', 20)])
+@pytest.mark.parametrize('kind', ['private', 'group'])
+def test_writer_history_and_example_turns(env, monkeypatch, version, limit, kind):
+    from src.generator.context import persona
+    from src.generator.fewshot.session import RecallSession
+
+    runtime = reply_policy._WRITER_RUNTIME if version == 'writer' else reply_policy._implementation()
+    _, _, calls, raw = _setup_harness(
+        env, monkeypatch, kind=kind, runtime_target=runtime,
+        context_text=[(f'近况第{i}句', False) for i in range(23)] + [('刚补充过', True)])
+    example = dict(id='sample', context_messages=[
+        dict(sender=name, is_self=name == '我', text=text)
+        for name, text in [('乙', '早先的话'), ('我', '旧话'), ('乙', '头句'), ('乙', '连发'),
+                           ('我', '哪天'), ('乙', '周日'), ('乙', '晚上')]], reply=['好啊', '见面聊'])
+    live = DraftRuntime('draft-test', generator_ref='g-0001')
+    live.generator._builder._persona = '\n'.join(a for a, _ in persona._CLEAN_PERSONA_REPLACEMENTS)
+    monkeypatch.setattr(live.generator.pipeline.logic, 'rank', lambda *args: ([example], []))
+    monkeypatch.setattr(material_agent.ReviewableMaterialAgent, 'choose_examples',
+                        lambda self, context, ranked, rows, count, deadline: rows)
+    monkeypatch.setattr(type(live.generator._retriever), 'render_selected',
+                        lambda self, rows, max_chars: RecallSession.render(rows, max_chars))
+    try:
+        live.draft(dict(request_id='history-window', input=raw))
+    finally:
+        live.close()
+    user = calls['writer_users'][0]
+    history = user.split('<history>\n')[1].split('\n</history>')[0]
+    examples = user.split('</history>')[1].split('<unread>')[0]
+    assert len(history.splitlines()) == limit
+    assert f'近况第{24-limit}句' in history.splitlines()[0]
+    assert '刚补充过' in history and '近况第22句' not in history
+    assert user.count('近况第22句') == 1 and '近况第22句' in user.split('<unread>')[1]
+    assert ('早先的话' in examples) == (version == 'writer' and kind == 'private')
+    assert all(word in examples for word in ('头句', '连发', '哪天', '周日', '晚上', '好啊', '见面聊'))
