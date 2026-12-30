@@ -132,9 +132,62 @@ def _suffix(path, parent_path):
         return [json.loads(line) for line in child if line.strip()]
 
 
+def snapshot_config(directory, config):
+    """Replace data assets only. Model, ranking, prompts and parent version stay frozen."""
+    if directory is None:
+        return config
+    binding = _manifest(directory).get('online_snapshot')
+    if binding is None:
+        return config
+    memory = config['reply_pipeline']['memory']
+    logic = config['retriever']['context_logic']
+    sources.require(binding['account'] == memory['account'] and
+                    binding['encoder'] == {k: memory['assets'][k] for k in ('model', 'tokenizer')},
+                    '检索快照账号或编码器不匹配')
+    files = binding['files']
+    memory = dict(memory, index_path=str(directory / 'memory.pkl'),
+                  assets=dict(memory['assets'], index=files['memory.pkl']))
+    logic = dict(logic, **{key: dict(path=str(directory / name), sha256=files[name])
+                           for key, name in [('bank', 'contexts.npy'), ('ids', 'context-ids.json')]})
+    return dict(config, reply_pipeline=dict(config['reply_pipeline'], memory=memory),
+                retriever=dict(config['retriever'], context_logic=logic))
+
+
+def _load_snapshot(directory, parent, manifest):
+    binding = manifest['online_snapshot']
+    sources.require(type(binding.get('source_id')) is int and binding['source_id'] >= 0,
+                    '检索快照缺少有效的采集消息编号')
+    sources.require(manifest.get('online_only') is True and manifest.get('id') == directory.name
+                    and binding.get('policy') == 'verified_retrieval_snapshot_v1'
+                    and directory.resolve().parent == parent.directory.resolve().parent
+                    and binding.get('parent') == parent.directory.name and directory != parent.directory
+                    and binding['parent_hashes'] == {**parent.hashes, 'manifest.json':
+                        sha256_file(parent.directory / 'manifest.json')}, '检索快照父版本不符')
+    extra = ('search.sqlite', 'data_quality.json')
+    watched = [directory / name for name in ('manifest.json', *extra)]
+    stamps = [sources.stamp(p) for p in watched]
+    effective = sources.load(directory)
+    report = json.loads((directory / 'data_quality.json').read_text())
+    files = binding['files']
+    sources.require(all(files[name] == value for name, value in effective.hashes.items())
+                    and all(sha256_file(directory / name) == files[name] for name in extra)
+                    and report.get('passed') is True and report.get('source_hashes') == effective.hashes
+                    and effective.protocol.get('retrieval_only') is True and not effective.purpose['roles']
+                    and all(chat.startswith(('group:' + binding['account'] + ':',
+                                             'private:' + binding['account'] + ':')) for chat in effective.chats)
+                    and all(parent.protocol.get(k) == effective.protocol.get(k)
+                            for k in ('reply_segmentation', 'max_context', 'unseen_chat_ids',
+                                      'development_start', 'acceptance_start')),
+                    '检索快照来源、验收或隔离条件不符')
+    effective._online_snapshot = binding
+    return _attach_parent(effective, parent, watched, stamps)
+
+
 def load(directory, parent):
     directory = Path(directory)
     manifest = _manifest(directory)
+    if 'online_snapshot' in manifest:
+        return _load_snapshot(directory, parent, manifest)
     binding = manifest.get('online_history', {})
     sources.require(manifest.get('online_only') is True and binding.get('policy') == POLICY
                     and binding.get('parent') == parent.directory.name
@@ -162,6 +215,10 @@ def load(directory, parent):
     sources.require(_suffix(directory / 'messages.jsonl', parent.files[0]) == messages
                     and _suffix(directory / 'fewshot_pool.jsonl', parent.files[2]) == rows
                     and counts == binding.get('counts'), '线上扩展派生材料与来源或发送记录不符')
+    return _attach_parent(effective, parent, watched, stamps)
+
+
+def _attach_parent(effective, parent, watched, stamps):
     original_check = getattr(effective, '_online_original_check', effective.check)
     effective._online_original_check = original_check
 

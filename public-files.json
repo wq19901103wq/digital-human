@@ -913,6 +913,7 @@
     "tests/generator/test_reply_pipeline.py",
     "tests/generator/test_retired_relation_filter.py",
     "tests/generator/test_retrieval_cache.py",
+    "tests/generator/test_retrieval_snapshot.py",
     "tests/generator/test_selection_analysis.py",
     "tests/generator/test_strategy_history.py",
     "tests/generator/test_transition_fingerprints.py",

@@ -1,6 +1,7 @@
 """Explicit-instance draft runtime; no sender, bot, dashboard or pointer writes."""
 from contextlib import ExitStack, nullcontext
 
+from src.data import online_history
 from src.data.history import sources
 from src.data.sent_replies import POLICY as SOURCE_POLICY
 from src.generator.context.reply_source import INSTRUCTION as SOURCE_INSTRUCTION
@@ -30,6 +31,7 @@ class DraftRuntime:
                 '草稿入口尚不支持历史身份投影；禁止静默移除配置')
         data = versions.data_version_dir(config['data_version'])
         online_data = versions.data_version_dir(valid_name(data_ref)) if data_ref is not None else None
+        config = online_history.snapshot_config(online_data, config)
         self._history = ExitStack()
         try:
             self._history.enter_context(online_history_transport())
@@ -58,6 +60,10 @@ class DraftRuntime:
                             'participation_policy': {
                                 'id': POLICY, 'sha256': digest(INSTRUCTION)},
                             'context_time_policy': {'id': TIME_POLICY, 'sha256': digest(TIME_INSTRUCTION)}}
+            snapshot = getattr(self.inputs.sources, '_online_snapshot', None)
+            if snapshot is not None:
+                self.binding['online_snapshot'] = dict(sha256=digest(snapshot), source_id=snapshot['source_id'],
+                                                       search_sha256=snapshot['files']['search.sqlite'])
             if config.get('group_participation') is not None:
                 self.binding['group_participation_policy'] = {
                     'id': config['group_participation'],

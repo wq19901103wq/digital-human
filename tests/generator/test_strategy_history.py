@@ -140,6 +140,29 @@ def test_offline_and_online_have_identical_scoped_history(tmp_path, basis, monke
     assert '真人答案禁止读取' not in str(online.private_context())
 
 
+def test_bound_history_filters_late_confirmed_send_only_in_its_chat(tmp_path):
+    from src.data.online import OnlineInputs, REPLY_SOURCE_POLICY
+
+    chat = 'group:acct:room'
+    source = _source(chat)
+    inputs = OnlineInputs(source, SimpleNamespace(history_sources=source, rows=[]))
+    inputs.bind_sent_replies([], context_policy=REPLY_SOURCE_POLICY)
+    database = tmp_path / 'snapshot.sqlite'
+    _database(database)
+    history = StrategyHistory(source, 'acct', database=database, sent_index=inputs._sent_reply_index,
+                              backend=Backend())
+    case = OnlineCase(_case(), inputs, chat, [], False)
+
+    def own_messages():
+        return [m.text for m in history.for_case(case).messages if m.is_self]
+
+    evidence = dict(source_chat_id='other-room', timestamp=1_699_992_000, text='机器人代发内容')
+    inputs.update_sent_replies([evidence])
+    assert own_messages() == ['蓝色项目我来跟进', '机器人代发内容']
+    inputs.update_sent_replies([dict(evidence, source_chat_id='raw-room')])
+    assert own_messages() == ['蓝色项目我来跟进']
+
+
 def test_excluded_source_chat_returns_no_history(tmp_path):
     chat = 'group:acct:room'
     case = _case(chat)
