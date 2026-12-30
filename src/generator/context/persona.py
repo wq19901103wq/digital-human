@@ -454,6 +454,10 @@ class PersonaPromptBuilder:
         if not bound and tgt_msg and tgt_msg != raw_u.strip():
             data_obj['target'] = {k: tgt[k] for k in ('speaker', 'message') if k in tgt}
         user_parts.append('<materials>\n' + json.dumps(data_obj, ensure_ascii=False) + '\n</materials>')
+        if draft_material.get('people_context'):
+            user_parts.append('这是你和当前回复对象的关系及以往接话，只参考相处方式和口气。以眼前聊天为准，旧事不当作近况。'
+                              '\n<people_context>\n' + json.dumps(draft_material['people_context'], ensure_ascii=False)
+                              + '\n</people_context>')
         if draft_material.get('address_hint'):
             user_parts.append('<address_hint>\n' + str(draft_material['address_hint']) + '\n</address_hint>')
         if bound:

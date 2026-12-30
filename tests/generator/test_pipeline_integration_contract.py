@@ -1212,3 +1212,53 @@ def test_writer_history_and_example_turns(env, monkeypatch, version, limit, kind
     assert user.count('近况第22句') == 1 and '近况第22句' in user.split('<unread>')[1]
     assert ('早先的话' in examples) == (version == 'writer' and kind == 'private')
     assert all(word in examples for word in ('头句', '连发', '哪天', '周日', '晚上', '好啊', '见面聊'))
+
+
+@pytest.mark.parametrize('kind', ['group', 'private'])
+@pytest.mark.parametrize('outcome', ['hit', 'unresolved', 'error', 'disabled'])
+def test_bound_peer_independent_of_fact_filter(env, monkeypatch, kind, outcome):
+    from src.generator.context import persona
+
+    _, _, calls, raw = _setup_harness(
+        env, monkeypatch, kind, runtime_target=reply_policy._WRITER_RUNTIME,
+        context_text=[('上一个话题', False), ('我也去', False), ('我上一条', True)])
+    raw['kind'] = 'observed'
+    raw['context'][1]['sender'] = '小南'
+    monkeypatch.setattr('src.data.online.time.time', lambda: 1700000500)
+    for i, row in enumerate(raw['context']):
+        row.update(timestamp=1700000000 + i * 60, time_basis='first_observed')
+    seen = []
+    cards = [dict(text='老同学', source='sample'), dict(text='我以前回过的话', source='pair')]
+
+    def lookup(case, sender):
+        seen.append((case['chat_type'], sender))
+        if outcome == 'error':
+            raise RuntimeError('broken provider')
+        if outcome == 'unresolved':
+            return dict(status='unknown_speaker')
+        return dict(status='hit', account='sample-account', cards=cards)
+
+    live = DraftRuntime('draft-test', generator_ref='g-0001')
+    live.generator._builder._persona = '\n'.join(k for k, _ in persona._CLEAN_PERSONA_REPLACEMENTS)
+    try:
+        if outcome != 'disabled':
+            live.generator.pipeline.bind_sources(peer_lookup=lookup)
+        result = live.draft(dict(request_id='peer', input=raw))
+    finally:
+        live.close()
+    assert seen == ([] if outcome == 'disabled' else [(kind, '小南')])
+    assert result['pipeline']['decision'] == 'allow'
+    writer = calls['writer_users'][0]
+    review = json.loads(calls['review_messages'][0][-1]['content'])
+    assert review['conversation']['target'] == 'context:1'
+    assert not json.loads(writer.split('<materials>')[1].split('</materials>')[0])['records']
+    assert ('<people_context>' in writer) == ('people_background' in review) == (outcome == 'hit')
+    if outcome == 'hit':
+        peer = json.loads(writer.split('<people_context>')[1].split('</people_context>')[0])['peers'][0]
+        assert peer == dict(name='小南', wiki_cards=cards)
+        assert 'sample-account' not in writer and review['people_background'][0]['wiki_cards'] == cards
+    if outcome != 'disabled':
+        expected = 'unknown_speaker' if outcome == 'unresolved' else outcome
+        assert result['pipeline']['retrieval']['peer_context'] == expected
+    if outcome == 'error':
+        assert result['pipeline']['failed_stage'] == 'lookup'

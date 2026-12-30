@@ -21,7 +21,7 @@ from .context import kimi_web
 from .group_strategy import GroupStrategyEngine
 from .private_strategy import PrivateStrategyRunner
 from .reply_policy import (_DIRECT_V3_RUNTIMES, _DIRECT_V3_SECOND_RUNTIME, _FULL_TOP3_RUNTIME, _PEOPLE_WIKI_RUNTIMES,
-                           _BOUND_RUNTIME, _CONTEXT_WINDOW_RUNTIME, _LOCAL_WIKI_RUNTIMES, _NAMED_WIKI_RUNTIMES, _RHYTHM_RUNTIME, _PRE_TITLE_RUNTIME, _PRE_TOP3_RUNTIME, _RECOVERY_RUNTIME, _RETRIEVAL_RUNTIME,
+                           _BOUND_RUNTIME, _CONTEXT_WINDOW_RUNTIME, _PEER_RUNTIME, _LOCAL_WIKI_RUNTIMES, _NAMED_WIKI_RUNTIMES, _RHYTHM_RUNTIME, _PRE_TITLE_RUNTIME, _PRE_TOP3_RUNTIME, _RECOVERY_RUNTIME, _RETRIEVAL_RUNTIME,
                            _REVIEW_REPAIR_RUNTIMES, _RHYTHM_V4_RUNTIMES, _THREE_TURN_RUNTIMES, _VOICE_V5_RUNTIME,
                            _VOICE_V6_RUNTIME, _VOICE_V7_RUNTIME, resolve)
 from .strategy_history import StrategyHistory
@@ -144,7 +144,7 @@ class ReplyPipeline:
         mode = self.policy.get('material_agent')
         runtime = self.policy['runtime_sha256']
         self.recover = mode == 'adaptive-v4'
-        self.expanded_context = self.recover and runtime == _CONTEXT_WINDOW_RUNTIME
+        self.expanded_context = self.recover and runtime in (_CONTEXT_WINDOW_RUNTIME, _PEER_RUNTIME)
         self.short_group_examples = self.recover and runtime in _THREE_TURN_RUNTIMES
         self.review_repair = self.recover and runtime in _REVIEW_REPAIR_RUNTIMES
         self.direct_v3 = self.review_repair and runtime in _DIRECT_V3_RUNTIMES
@@ -180,7 +180,8 @@ class ReplyPipeline:
             self.logic = ContextLogic(generator._retriever.pool, config['retriever']['context_logic'], self.backend)
         self.bind_sources()
 
-    def bind_sources(self, *, database=None, aliases=None, sent_index=None):
+    def bind_sources(self, *, database=None, aliases=None, sent_index=None, peer_lookup=None):
+        self.peer_lookup = peer_lookup
         self.sent = sent_index
         if self.backend is not None:
             self.history = StrategyHistory(self.generator._history_sources,
@@ -304,6 +305,21 @@ class ReplyPipeline:
             agent.cfg['people_context_data'] = parts.get('people_context')
         if self.orig_clean:
             self._inject_clean_address_hint(case, history, parts)
+            if self.peer_lookup and parts.get('target_line') and case.get('input_kind') == 'observed':
+                speaker = lines[parts['target_line'] - 1]['sender']
+                try:
+                    hit = self.peer_lookup(case, speaker)
+                    if hit['status'] == 'hit':
+                        peer = dict(name=speaker, wiki_cards=hit['cards'])
+                        parts['people_context'] = dict(peers=[peer])
+                        parts['people_material'] = [dict(kind='peer_context', **peer)]
+                except Exception as exc:
+                    _logger.exception('Peer background lookup failed')
+                    hit = dict(status='error', errors=[type(exc).__name__])
+                    agent.retrieval['source_error'] = True
+                agent.retrieval['peer_context'] = hit['status']
+                tracing.note('people_context', dict(speaker=speaker, status=hit['status'], account=hit.get('account'),
+                             context=parts.get('people_context'), errors=hit.get('errors', [])))
         return agent, plan, pool, deadline
 
     _DIRECT_ADDRESS_RE = re.compile(
@@ -548,7 +564,7 @@ class ReplyPipeline:
             try:
                 return review_information(row, draft, client, remaining=0, web_enabled=False,
                                           tool_results=evidence, prompt=review_rules,
-                                          people_material=(parts.get('people_material') or ()) if getattr(self, 'people_wiki', False) else (),
+                                          people_material=parts.get('people_material') or (),
                                           clean_retry=clean_retry, strict_json=(self.direct_v3 or self.orig_clean),
                                           chat=lambda turns: request(client, turns))
             except DraftRejected:
