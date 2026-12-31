@@ -1459,3 +1459,69 @@ def test_peer_scene_uses_selected_subject_instead_of_incidental_overlap(view):
     correct = dict(peer='陶艺课还有名额', me='帮我留个位置', source='same')
     profile['pairs'].append(dict(ts=1, card=correct))
     assert select_peer(hit, case, parts, view='topic-v2')['cards'] == [correct]
+
+@pytest.mark.parametrize('kind,view,expected', [
+    ('group', 'topic-v2', []),
+    ('group', 'address-v3', ['小帆', '阿藤']),
+    ('private', 'address-v3', []),
+])
+def test_address_binding_follows_selected_example_and_actual_draft(env, monkeypatch, kind, view, expected):
+    from src.generator.context import persona
+    _, _, calls, raw = _setup_harness(
+        env, monkeypatch, kind, runtime_target=reply_policy._implementation(), peer_view=view,
+        context_text=[('赶上末班车啦', False)], first_replies=('橘子跑得挺快',))
+    raw['kind'] = 'observed'
+    monkeypatch.setattr('src.data.online.time.time', lambda: 1700000500)
+    raw['context'][0].update(sender='小帆', timestamp=1700000000, time_basis='first_observed')
+    terms = [dict(term=t, name=n, source='本会话') for t, n in
+             [('小帆', '帆船'), ('阿藤', '紫藤'), ('橘子', '青橘'), ('石头', '石英')]]
+    def lookup(case, speaker, *, scene):
+        assert speaker == '小帆' and scene
+        return dict(status='hit', account='hidden', profile=dict(addresses=terms if kind=='group' else [],
+                                                                relations=[], pairs=[]))
+    live = DraftRuntime('draft-test', generator_ref='g-0001')
+    builder = live.generator._builder
+    builder._persona = '\n'.join(k for k, _ in persona._CLEAN_PERSONA_REPLACEMENTS)
+    original = builder.build_messages
+    def with_example(case, style, *args, **kwargs):
+        xml = ('<style_examples><example><context><message sender="小帆">散会了</message></context>'
+               '<response><message>阿藤快来</message></response></example></style_examples>')
+        return original(case, xml, *args, **kwargs)
+    monkeypatch.setattr(builder, 'build_messages', with_example)
+    try:
+        live.generator.pipeline.bind_sources(peer_lookup=lookup)
+        live.draft(dict(request_id='address', input=raw))
+    finally:
+        live.close()
+    writer = calls['writer_users'][0]
+    review = json.loads(calls['review_messages'][0][-1]['content'])
+    assert '阿藤快来' in writer and 'hidden' not in writer
+    assert ('示例里的称呼' in writer) == (view == 'address-v3')
+    if expected:
+        ctx = json.loads(writer.split('<people_context>')[1].split('</people_context>')[0])
+        assert ctx['peers'][0]['name'] == '小帆'
+        assert [a['term'] for a in ctx['group_addresses']] == expected
+        assert '橘子' not in writer
+        assert '称呼' in calls['review_messages'][0][0]['content']
+    seen = [a['term'] for a in review.get('people_background', []) if a['kind'] == 'group_address']
+    assert seen == (['橘子'] if expected else [])
+    assert '石头' not in writer and '石头' not in str(review.get('people_background'))
+
+
+def test_address_profile_resolves_even_without_topic_overlap():
+    from src.generator.context.peer import select_peer
+    case = dict(chat_type='group', context=[dict(sender='小帆', text='明天去看展')])
+    parts = dict(target_line=1, focus=dict(topic='看展', related=[]), materials=dict(records=[]))
+    address = dict(term='小帆', name='帆船', source='会话')
+    hit = dict(status='hit', account='person', profile=dict(addresses=[address], relations=[], pairs=[]))
+    assert select_peer(hit, case, parts, view='topic-v2')['status'] == 'empty'
+    assert select_peer(hit, case, parts, view='address-v3')['group_addresses'] == [address]
+    from src.generator.context.peer import peer_material, review_context, style_context
+    parts['address_view'] = True
+    parts['people_context'], parts['people_material'] = peer_material('小帆', dict(cards=[]))
+    style_context(parts, '小帆回来啦')
+    assert 'group_addresses' not in parts['people_context']
+    people, rules = review_context(parts, ['周末去呗'], '原核对')
+    assert rules == '原核对' and len(people) == 1
+    for state in ['unknown_speaker', 'ambiguous', 'outside_scope']:
+        assert select_peer(dict(status=state), case, parts, view='address-v3') == dict(status=state)

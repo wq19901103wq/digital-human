@@ -19,6 +19,14 @@ def select_peer(hit, case, parts, *, view='scene-v1'):
     # A nearby mention can name someone other than the selected sender.
     nearby = '\n'.join(m['text'] for m in messages[max(0, target - 4):target - 1])
     facts = [r['data'].get('text', '') for r in parts['materials']['records'] if r['source'] == 'wiki']
+    if view == 'address-v3':
+        speaker = messages[target - 1]['sender']
+        book = profile['addresses']
+        parts['address_book'] = book
+        addresses = [a for a in book if speaker in (a['term'], a['name'])
+                     or a['term'] in nearby or a['term'] in query]
+        return dict(status='hit', account=hit['account'], cards=profile['relations'],
+                    group_addresses=addresses, selection=dict(target=target, speaker=speaker))
     addresses = [a for a in profile['addresses'] if (a['term'] in nearby or a['term'] in query)
                  and not any(a['term'] + '指' + a['name'] in text for text in facts)]
     cards = [c for c in profile['relations'] if c['text'] not in facts]
@@ -49,6 +57,31 @@ def select_peer(hit, case, parts, *, view='scene-v1'):
                 group_addresses=addresses,
                 selection=dict(target=target, related=focus['related'], pairs=len(profile['pairs']),
                                matched=sorted(matches), selected=chosen and chosen['source']))
+
+
+def style_context(parts, examples):
+    context = parts.get('people_context') or {}
+    if not examples or not parts.get('address_view'):
+        return context, examples
+    # Examples supply lookup terms only. Their speakers never define a local alias.
+    known = context.get('group_addresses', [])
+    extra = [a for a in parts.get('address_book', ()) if a['term'] in examples and a not in known]
+    if extra:
+        context = dict(context, group_addresses=known + extra)
+    return context, '示例里的称呼只对应当时的人。接当前发言时按本次对话和群内称呼认人，别从昵称猜姓氏。\n' + examples
+
+
+def review_context(parts, draft, prompt):
+    people = parts.get('people_material') or []
+    if parts.get('address_view'):
+        people = [p for p in people if p['kind'] != 'group_address']
+        text = '\n'.join(draft)
+        used = [dict(kind='group_address', **a) for a in parts.get('address_book', ()) if a['term'] in text]
+        if used:
+            people.extend(used)
+            prompt += ('\n按本群称呼核对草稿在叫谁。只在确实叫错人时退回。'
+                       '分清引用、谈论第三人和有意的玩笑，称呼未知不算矛盾。')
+    return people, prompt
 
 
 def peer_material(speaker, hit):

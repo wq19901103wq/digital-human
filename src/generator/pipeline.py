@@ -317,6 +317,8 @@ class ReplyPipeline:
         if self.orig_clean:
             self._inject_clean_address_hint(case, history, parts)
             scene = self.policy.get('peer_view')
+            if scene == 'address-v3':
+                parts['address_view'] = True
             if (self.peer_lookup or scene) and parts.get('target_line') and case.get('input_kind') == 'observed':
                 from .context.peer import peer_material, select_peer
                 speaker = lines[parts['target_line'] - 1]['sender']
@@ -580,10 +582,11 @@ class ReplyPipeline:
             review_rules += '\nconversation.target 是当前回复对象的消息编号。'
 
         def run_review(draft):
+            from .context.peer import review_context
+            people, prompt = review_context(parts, draft, review_rules)
             try:
                 return review_information(row, draft, client, remaining=0, web_enabled=False,
-                                          tool_results=evidence, prompt=review_rules,
-                                          people_material=parts.get('people_material') or (),
+                                          tool_results=evidence, prompt=prompt, people_material=people,
                                           clean_retry=clean_retry, strict_json=(self.direct_v3 or self.orig_clean),
                                           chat=lambda turns: request(client, turns))
             except DraftRejected:

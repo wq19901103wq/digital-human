@@ -508,6 +508,7 @@ class PersonaPromptBuilder:
             raw_u = str(case.get('unread') or (ctx_recent[-1].get('text', '') if ctx_recent else '')).replace(_OCR_BOILER, '图片识别：')
             unread = (f'[{_stamp(ctx_recent[-1])}] ' + raw_u) if ctx_recent else raw_u
 
+        from .peer import style_context
         if draft_material.get('priority'):
             rules = [f'你是{name or "本人"}。读完当前聊天，分清发言人、引用对象和你刚说过的话，只接 unread 里的消息。'
                      if target_line else '当前没有新的对方发言。',
@@ -519,10 +520,11 @@ class PersonaPromptBuilder:
             system = '\n'.join(rules)
             compact = draft_material['priority'] == 'priority-v3'
             examples_text = self._plain_examples_text(style_block, budget=len(history) // 2, paired=compact)
+            people, examples_text = style_context(draft_material, examples_text)
             sections = []
             if examples_text:
                 sections.append('过往示例，只参考口气\n' + examples_text)
-            if background := priority_materials(draft_material, compact=compact):
+            if background := priority_materials(dict(draft_material, people_context=people), compact=compact):
                 sections.append('相关背景\n' + background)
             sections.append(f'当前聊天（上海时间，观察指首次看到）\n<history>\n{history}\n</history>')
             if target_line:
@@ -534,7 +536,7 @@ class PersonaPromptBuilder:
         user_parts.append(f'<history>\n{history}\n</history>')
         if adjacent:
             user_parts.append(f'<unread>\n{unread}\n</unread>')
-        examples_text = self._plain_examples_text(style_block, strip_account=bound)
+        people, examples_text = style_context(draft_material, self._plain_examples_text(style_block, strip_account=bound))
         if examples_text:
             user_parts.append(examples_text)
         if not adjacent and not target_last:
@@ -546,9 +548,9 @@ class PersonaPromptBuilder:
         if not bound and tgt_msg and tgt_msg != raw_u.strip():
             data_obj['target'] = {k: tgt[k] for k in ('speaker', 'message') if k in tgt}
         user_parts.append('<materials>\n' + json.dumps(data_obj, ensure_ascii=False) + '\n</materials>')
-        if draft_material.get('people_context'):
+        if people:
             user_parts.append('这是你和当前回复对象的关系及以往接话，只参考相处方式和口气。以眼前聊天为准，旧事不当作近况。'
-                              '\n<people_context>\n' + json.dumps(draft_material['people_context'], ensure_ascii=False)
+                              '\n<people_context>\n' + json.dumps(people, ensure_ascii=False)
                               + '\n</people_context>')
         if draft_material.get('address_hint'):
             user_parts.append('<address_hint>\n' + str(draft_material['address_hint']) + '\n</address_hint>')
