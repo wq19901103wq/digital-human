@@ -310,21 +310,29 @@ class ReplyPipeline:
             agent.cfg['people_context_data'] = parts.get('people_context')
         if self.orig_clean:
             self._inject_clean_address_hint(case, history, parts)
-            if self.peer_lookup and parts.get('target_line') and case.get('input_kind') == 'observed':
+            scene = self.policy.get('peer_view') == 'scene-v1'
+            if (self.peer_lookup or scene) and parts.get('target_line') and case.get('input_kind') == 'observed':
+                from .context.peer import peer_material, select_peer
                 speaker = lines[parts['target_line'] - 1]['sender']
                 try:
-                    hit = self.peer_lookup(case, speaker)
+                    if not self.peer_lookup:
+                        hit = dict(status='missing_profile', errors=['人物索引未绑定'])
+                    elif scene:
+                        hit = select_peer(self.peer_lookup(case, speaker, scene=True), case, parts)
+                    else:
+                        hit = self.peer_lookup(case, speaker)
                     if hit['status'] == 'hit':
-                        peer = dict(name=speaker, wiki_cards=hit['cards'])
-                        parts['people_context'] = dict(peers=[peer])
-                        parts['people_material'] = [dict(kind='peer_context', **peer)]
+                        parts['people_context'], parts['people_material'] = peer_material(speaker, hit)
+                    elif hit['status'] == 'missing_profile':
+                        agent.retrieval['source_error'] = True
                 except Exception as exc:
                     _logger.exception('Peer background lookup failed')
                     hit = dict(status='error', errors=[type(exc).__name__])
                     agent.retrieval['source_error'] = True
                 agent.retrieval['peer_context'] = hit['status']
                 tracing.note('people_context', dict(speaker=speaker, status=hit['status'], account=hit.get('account'),
-                             context=parts.get('people_context'), errors=hit.get('errors', [])))
+                             context=parts.get('people_context'), errors=hit.get('errors', []),
+                             **({'selection': hit['selection']} if 'selection' in hit else {})))
         return agent, plan, pool, deadline
 
     _DIRECT_ADDRESS_RE = re.compile(

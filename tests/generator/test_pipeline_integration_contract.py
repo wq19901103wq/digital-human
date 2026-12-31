@@ -56,7 +56,7 @@ def _synthetic_quote(text):
 def _setup_harness(env, monkeypatch, kind='private', *, first_replies=('好滴',),
                    score_map=None, default_score=0.8, review_hook=None,
                    repair_hook=None, strategy_hook=None, keep_first_candidate=False,
-                   context_text=None, patches=None, runtime_target=None, writer_layout=None):
+                   context_text=None, patches=None, runtime_target=None, writer_layout=None, peer_view=None):
     source, config = setup_version(env, monkeypatch, kind, multi=True, web=True)
     policy = config['reply_pipeline']
     policy.update(material_agent='adaptive-v4', judge=dict(policy['judge'], threshold=0.1))
@@ -70,6 +70,8 @@ def _setup_harness(env, monkeypatch, kind='private', *, first_replies=('好滴',
     config['retriever'] = dict(enabled=True, context_logic={})
     if writer_layout is not None:
         policy['writer_layout'] = writer_layout
+    if peer_view is not None:
+        policy['peer_view'] = peer_view
     config = reply_policy.freeze(config)
     runtime_target = runtime_target or reply_policy._VOICE_V7_RUNTIME
     if runtime_target != reply_policy._implementation():
@@ -1342,3 +1344,64 @@ def test_bound_peer_independent_of_fact_filter(env, monkeypatch, kind, outcome):
         assert result['pipeline']['retrieval']['peer_context'] == expected
     if outcome == 'error':
         assert result['pipeline']['failed_stage'] == 'lookup'
+
+
+@pytest.mark.parametrize('kind', ['group', 'private'])
+@pytest.mark.parametrize('version', ['original', 'scene-v1'])
+def test_peer_scene_selects_one_in_scope_exchange(env, monkeypatch, kind, version):
+    from src.generator.context import persona
+    new = version != 'original'
+    _, _, calls, raw = _setup_harness(
+        env, monkeypatch, kind, runtime_target=reply_policy._implementation() if new else reply_policy._LAYOUT_RUNTIME,
+        writer_layout='target-last-v1', peer_view=version if new else None,
+        context_text=[('桔子说到家了', False), ('我的保温杯忘带了', False), ('昨天青梨也忘了', True)])
+    raw['kind'] = 'observed'
+    raw['context'][1]['sender'] = '小南'
+    monkeypatch.setattr('src.data.online.time.time', lambda: 1700000500)
+    for i, row in enumerate(raw['context']):
+        row.update(timestamp=1700000000 + i * 60, time_basis='first_observed')
+    meeting = dict(peer='几点开会', me='马上', source='other')
+    bottle = dict(peer='保温杯在哪', me='落车上啦', source='sample')
+    address = dict(term='桔子', name='小北', source='group')
+
+    def lookup(case, speaker, *, scene=False):
+        assert speaker == '小南'
+        if not scene:
+            return dict(status='hit', cards=[meeting])
+        profile = dict(addresses=[address, dict(term='青梨', name='小东', source='group')] if kind == 'group' else [],
+                       relations=[], pairs=[dict(ts=1800000000, card=dict(bottle, me='未来')),
+                                            dict(ts=1600000001, card=meeting), dict(ts=1600000000, card=bottle)])
+        return dict(status='hit', account='only-in-trace', profile=profile)
+
+    live = DraftRuntime('draft-test', generator_ref='g-0001')
+    live.generator._builder._persona = '\n'.join(k for k, _ in persona._CLEAN_PERSONA_REPLACEMENTS)
+    try:
+        live.generator.pipeline.bind_sources(peer_lookup=lookup)
+        live.draft(dict(request_id='peer', input=raw))
+    finally:
+        live.close()
+    writer = calls['writer_users'][0]
+    review = json.loads(calls['review_messages'][0][-1]['content'])
+    expected = [bottle] if new else [meeting]
+    context = json.loads(writer.split('<people_context>')[1].split('</people_context>')[0])
+    peer = context['peers'][0]
+    assert peer == dict(name='小南', wiki_cards=expected)
+    assert review['people_background'][0]['wiki_cards'] == expected
+    addresses = [address] if new and kind == 'group' else []
+    assert context.get('group_addresses', []) == addresses
+    assert review['people_background'][1:] == [dict(a, kind='group_address', source_id='background:1')
+                                               for a in addresses]
+    assert 'only-in-trace' not in writer and '未来' not in str(peer)
+
+
+def test_peer_scene_keeps_distinct_facts_and_no_unrelated_pair():
+    from src.generator.context.peer import select_peer
+    shared = dict(source='page', text='以前一起上学')
+    extra = dict(source='page', text='现在同事')
+    profile = dict(relations=[shared, extra], addresses=[],
+                   pairs=[dict(ts=1, card=dict(peer='中午吃啥', me='面', source='food'))])
+    case = dict(context=[dict(text='帮带一下雨伞')], input_cutoff=dict(timestamp=2))
+    parts = dict(target_line=1, focus=dict(related=[]), materials=dict(records=[dict(source='wiki', data=shared)]))
+    result = select_peer(dict(status='hit', account='a', profile=profile), case, parts)
+    assert result['cards'] == [extra]
+    assert result['selection']['selected'] is None

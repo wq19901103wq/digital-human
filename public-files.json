@@ -406,6 +406,7 @@
     "src/generator/context/feature_stack.py",
     "src/generator/context/identity.py",
     "src/generator/context/kimi_web.py",
+    "src/generator/context/peer.py",
     "src/generator/context/persona.py",
     "src/generator/context/personal_hints.py",
     "src/generator/context/reply_source.py",
