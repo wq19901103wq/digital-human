@@ -18,17 +18,19 @@ from test_pipeline_integration_contract import _setup_harness
 
 
 @pytest.mark.parametrize('kind', ['group', 'private'])
-@pytest.mark.parametrize('mode,expected_calls', [(None, 2), ('parallel', 2), ('planned', 0), ('scene', 0)])
+@pytest.mark.parametrize('mode,expected_calls', [(None, 2), ('parallel', 2), ('planned', 0), ('scene', 0), ('grounded', 0)])
 def test_material_routes_preserve_reviews(env, monkeypatch, kind, mode, expected_calls):
     from src.generator.context import persona
     runtime = reply_policy._implementation() if mode else reply_policy._CONTEXT_WINDOW_RUNTIME
     _, cfg, calls, raw = _setup_harness(
         env, monkeypatch, kind, runtime_target=runtime, context_text=[('收到了', False)])
     if mode:
-        cfg['reply_pipeline']['material_plan'] = mode
+        cfg['reply_pipeline']['material_plan'] = 'scene' if mode == 'grounded' else mode
+        if mode == 'grounded':
+            cfg['reply_pipeline'][kind]['prompts']['scene_context'] = '合成接话关系 + intent'
         write_json(env.gdir / 'config.json', cfg)
     calls['lookup_plan'] = dict(history=False, web='')
-    if mode == 'scene':
+    if mode in ('scene', 'grounded'):
         calls['lookup_plan'].update(scene='收尾', intent='确认已知悉')
     stages = []
     ask = agent.MaterialAgent.ask
@@ -48,9 +50,11 @@ def test_material_routes_preserve_reviews(env, monkeypatch, kind, mode, expected
     info = result['pipeline']['retrieval']
     assert sum(item['calls'] for item in info['sources'].values()) == expected_calls
     assert ('search_prompt' in calls) == bool(expected_calls)
-    assert ('history' in calls['focus_prompt']) == (mode in ('planned', 'scene'))
+    assert ('history' in calls['focus_prompt']) == (mode in ('planned', 'scene', 'grounded'))
     assert stages.count('focus') == 1
-    assert ('intent' in calls['focus_prompt']) == (mode == 'scene')
+    assert ('intent' in calls['focus_prompt']) == (mode in ('scene', 'grounded'))
+    assert ('合成接话关系' in calls['focus_prompt']) == (mode == 'grounded')
+    assert (agent.SCENE_CONTEXT in calls['focus_prompt']) == (mode == 'scene')
     assert calls['pointwise_drafts'] and calls['review_messages'] and result['replies']
 
 

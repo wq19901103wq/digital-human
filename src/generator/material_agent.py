@@ -732,7 +732,7 @@ class TurnMaterialAgent(AdaptiveMaterialAgent):
         mode = self.cfg.get('material_plan')
         planned = mode in ('planned', 'scene')
         if mode == 'scene':
-            prompt += SCENE_CONTEXT
+            prompt += self.prompts.get('scene_context', SCENE_CONTEXT)
         if planned:
             prompt += PLAN_SOURCES
         v = self.ask('focus', prompt, data, lambda d: (
