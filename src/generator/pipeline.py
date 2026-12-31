@@ -224,7 +224,8 @@ class ReplyPipeline:
                 if self.expanded_context:
                     parts['expanded_context'] = True
                     cfg['material_plan'] = self.policy.get('material_plan')
-                    cfg['scene_delivery'] = self.policy.get('peer_view') == 'scene-v4'
+                    cfg['scene_delivery'] = self.policy.get('peer_view') in ('scene-v4', 'scene-v5')
+                    cfg['scene_need'] = self.policy.get('peer_view') == 'scene-v5'
                 if self.adjacent_unread:
                     parts['adjacent_unread'] = True
                 layout = self.policy.get('writer_layout')
@@ -318,7 +319,7 @@ class ReplyPipeline:
         if self.orig_clean:
             self._inject_clean_address_hint(case, history, parts)
             scene = self.policy.get('peer_view')
-            if scene in ('address-v3', 'scene-v4'):
+            if scene in ('address-v3', 'scene-v4', 'scene-v5'):
                 parts['address_view'] = True
             if (self.peer_lookup or scene) and parts.get('target_line') and case.get('input_kind') == 'observed':
                 from .context.peer import peer_material, select_peer

@@ -513,6 +513,8 @@ class PersonaPromptBuilder:
         scene_text = ''
         if hint:
             scene_text = '接话参考，以当前原话为准。' + hint['scene'] + '\n用意推测：' + hint['intent']
+            if hint.get('need') and not hint.get('missing'):
+                scene_text += '\n查证问题（看资料是否回答了它）：' + hint['need']
             if hint.get('missing'):
                 scene_text += '\n尚未查明：' + hint['missing']
         if draft_material.get('priority'):

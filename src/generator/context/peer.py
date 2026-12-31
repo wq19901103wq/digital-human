@@ -19,7 +19,7 @@ def select_peer(hit, case, parts, *, view='scene-v1'):
     # A nearby mention can name someone other than the selected sender.
     nearby = '\n'.join(m['text'] for m in messages[max(0, target - 4):target - 1])
     facts = [r['data'].get('text', '') for r in parts['materials']['records'] if r['source'] == 'wiki']
-    delivery = view == 'scene-v4'
+    delivery = view in ('scene-v4', 'scene-v5')
     if view == 'address-v3' or delivery:
         speaker = messages[target - 1]['sender']
         book = profile['addresses']
@@ -38,7 +38,8 @@ def select_peer(hit, case, parts, *, view='scene-v1'):
     if delivery:
         terms = focus.get('peer_terms', [])
         anchors = {t.casefold() for t in terms if isinstance(t, str) and len(t.strip()) >= 2}
-        phrases = _phrases(turn_text(messages[target - 1]['text'])) & _phrases(focus['scene'] + '\n' + focus['intent'])
+        phrases = set() if view == 'scene-v5' else (
+            _phrases(turn_text(messages[target - 1]['text'])) & _phrases(focus['scene'] + '\n' + focus['intent']))
     elif topical:
         phrases = _phrases(turn_text(messages[target - 1]['text'])) & _phrases(focus['topic'])
     else:

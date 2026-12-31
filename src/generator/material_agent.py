@@ -429,6 +429,8 @@ class AdaptiveMaterialAgent(MaterialAgent):
             ctx.update(scene=focus['scene'], intent=focus['intent'])
             if self.cfg.get('scene_delivery'):
                 t_body['scene_hint'] = dict(scene=focus['scene'], intent=focus['intent'])
+                if self.cfg.get('scene_need') and isinstance(focus.get('need'), str) and focus['need'].strip():
+                    ctx['need'] = t_body['scene_hint']['need'] = focus['need'].strip()
         quality_fixes = bool(self.cfg.get('quality_fixes'))
         if self.aligned:
             query = (clean_turn_text(query) or focus['topic']) if quality_fixes else turn_text(query)
@@ -525,7 +527,7 @@ class AdaptiveMaterialAgent(MaterialAgent):
                     if planned:
                         prompt += PLAN_FOLLOWUP
                         if self.cfg.get('scene_delivery'):
-                            prompt += SCENE_EVIDENCE
+                            prompt += CHECK_NEED if self.cfg.get('scene_need') else SCENE_EVIDENCE
                     decision = self.ask('investigate', prompt, dict(**ctx, steps=steps), valid, until)
                 action = decision['action']
                 if action in ('enough', 'gap'):
@@ -648,6 +650,16 @@ class AdaptiveMaterialAgent(MaterialAgent):
                                    topic=focus['topic']), keep=kept)
         return dict(prompt=t_body, binding={'D': binding}), chosen
 
+SCENE_NEED = """
+以 target 发言人为主语，区分后续本人的回应，保留否定和条件。
+need 用一句话写接话真正需要查明的问题，保留具体对象与适用条件。无需查证的闲聊、打趣填空串。
+peer_terms 是在此人以往原话里逐字找的短语数组，选能区分相似互动的口语短词，可列近义说法。
+不写场景概括、姓名或泛泛的时间词。无需找相似互动时留空数组。"""
+
+CHECK_NEED = """
+按 need 核对要查的对象和条件。相邻概念只能当背景，缺直接依据时用 gap，把未解决的具体问题写入 missing，保留有用证据。
+有新线索才继续。称呼已明确就能接的玩笑无需查证因果。同一批资料反复出现就收尾。"""
+
 SCENE_EVIDENCE = """
 先核对聊天真正缺的那条信息。只有相邻概念时换个角度找，有希望的原文可继续读。
 结束时加 missing 字段，用一句话写还没证实的关键点，有缺口用 gap 并保留有用证据，已解决填空串。"""
@@ -752,7 +764,7 @@ class TurnMaterialAgent(AdaptiveMaterialAgent):
         if mode == 'scene':
             prompt += self.prompts.get('scene_context', SCENE_CONTEXT)
             if self.cfg.get('scene_delivery'):
-                prompt += SCENE_PEER
+                prompt += SCENE_NEED if self.cfg.get('scene_need') else SCENE_PEER
         if planned:
             prompt += PLAN_SOURCES
         v = self.ask('focus', prompt, data, lambda d: (

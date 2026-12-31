@@ -175,3 +175,50 @@ def test_scene_delivery_to_writer_and_review(env, monkeypatch, kind, view, ships
     for hint in ('小南说忘了带保温杯', '说自己的疏忽', '不清楚落在哪里'):
         assert (hint in writer) == ships
         assert hint not in str(review)
+
+
+@pytest.mark.parametrize('kind', ['group', 'private'])
+@pytest.mark.parametrize('view,terms,expected', [
+    ('scene-v4', [], '他们上周末来过了'),
+    ('scene-v5', [], None),
+    ('scene-v5', ['登山', '爬山'], '周天去爬山吗'),
+])
+def test_scene_peer_terms_and_question_reach_actual_prompt(env, monkeypatch, kind, view, terms, expected):
+    from src.generator.context import persona
+    _, cfg, calls, raw = _setup_harness(
+        env, monkeypatch, kind, runtime_target=reply_policy._implementation(),
+        context_text=[('下周末来登山要预约吗', False)])
+    cfg['reply_pipeline'].update(material_plan='scene', peer_view=view)
+    write_json(env.gdir / 'config.json', cfg)
+    raw['kind'] = 'observed'
+    raw['context'][0].update(sender='小南', timestamp=1700000000, time_basis='first_observed')
+    monkeypatch.setattr(online.time, 'time', lambda: 1700000500)
+    calls['lookup_plan'] = dict(scene='下周末来登山', intent='追问预约', need='是否要预约',
+                                history=True, web='', peer_terms=terms)
+    calls['topic'] = '登山预约'
+    def lookup(case, speaker, *, scene):
+        return dict(status='hit', account='a', profile=dict(relations=[], addresses=[], pairs=[
+            dict(ts=1699999000, card=dict(peer='他们上周末来过了', me='好的', source='visit')),
+            dict(ts=1699998000, card=dict(peer='周天去爬山吗', me='走啊', source='hike'))]))
+
+    original = agent.MaterialAgent.ask
+    def enough(self, stage, *args):
+        if stage == 'investigate':
+            return dict(action='enough', primary='', extra='', missing='', why='有相关背景')
+        return original(self, stage, *args)
+
+    monkeypatch.setattr(agent.MaterialAgent, 'ask', enough)
+    live = DraftRuntime('draft-test', generator_ref='g-0001')
+    live.generator._builder._persona = '\n'.join(k for k, _ in persona._CLEAN_PERSONA_REPLACEMENTS)
+    try:
+        live.generator.pipeline.bind_sources(peer_lookup=lookup)
+        live.draft(dict(request_id='question', input=raw))
+    finally:
+        live.close()
+    writer = calls['writer_users'][0]
+    review = json.loads(calls['review_messages'][0][-1]['content'])
+    context = json.loads(writer.split('<people_context>')[1].split('</people_context>')[0])
+    cards = context['peers'][0]['wiki_cards']
+    assert cards == review['people_background'][0]['wiki_cards']
+    assert [c['peer'] for c in cards] == ([expected] if expected else [])
+    assert ('是否要预约' in writer) == (view == 'scene-v5')
