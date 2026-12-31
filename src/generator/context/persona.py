@@ -431,10 +431,14 @@ class PersonaPromptBuilder:
         if target_line:
             target = context[target_line - 1]
             unread = f'[{_stamp(target)}] ' + _line(target, context[max(0, target_line - 1 - window):target_line - 1])
+        adjacent = bool(draft_material.get('adjacent_unread')) and bool(target_line)
+        target_last = bool(draft_material.get('target_last')) and bool(target_line)
         for i, m in enumerate(ctx_recent):
             line = f'[{_stamp(m)}] ' + _line(m, ctx_recent[:i])
             if target_line == len(context) - len(ctx_recent) + i + 1:
-                line = '[待回复内容见 unread]'
+                if adjacent:
+                    continue
+                line = unread if target_last else '[待回复内容见 unread]'
             history_lines.append(line)
         history = '\n'.join(history_lines)
         if not bound:
@@ -443,10 +447,13 @@ class PersonaPromptBuilder:
 
         user_parts = ['时间为上海时间 UTC+8，观察指首次看到，并非发送时刻。'] if bound else []
         user_parts.append(f'<history>\n{history}\n</history>')
+        if adjacent:
+            user_parts.append(f'<unread>\n{unread}\n</unread>')
         examples_text = self._plain_examples_text(style_block, strip_account=bound)
         if examples_text:
             user_parts.append(examples_text)
-        user_parts.append(f'<unread>\n{unread}\n</unread>')
+        if not adjacent and not target_last:
+            user_parts.append(f'<unread>\n{unread}\n</unread>')
         materials = draft_material.get('materials') or {}
         data_obj = {'records': materials.get('records') or []}
         tgt = materials.get('target') or {}
@@ -460,6 +467,8 @@ class PersonaPromptBuilder:
                               + '\n</people_context>')
         if draft_material.get('address_hint'):
             user_parts.append('<address_hint>\n' + str(draft_material['address_hint']) + '\n</address_hint>')
+        if target_last:
+            user_parts.append(f'<unread>\n{unread}\n</unread>')
         if bound:
             user_parts.append('只输出 JSON 对象 {"replies":["…"]}，每条消息是一个数组元素，不直接输出正文。无回复用 {"replies":[]}。')
         draft_material.update(system=system, references=examples_text or '')

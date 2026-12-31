@@ -21,9 +21,9 @@ from .context import kimi_web
 from .group_strategy import GroupStrategyEngine
 from .private_strategy import PrivateStrategyRunner
 from .reply_policy import (_DIRECT_V3_RUNTIMES, _DIRECT_V3_SECOND_RUNTIME, _FULL_TOP3_RUNTIME, _PEOPLE_WIKI_RUNTIMES,
-                           _BOUND_RUNTIME, _CONTEXT_WINDOW_RUNTIME, _PEER_RUNTIME, _LOCAL_WIKI_RUNTIMES, _NAMED_WIKI_RUNTIMES, _RHYTHM_RUNTIME, _PRE_TITLE_RUNTIME, _PRE_TOP3_RUNTIME, _RECOVERY_RUNTIME, _RETRIEVAL_RUNTIME,
+                           _BOUND_RUNTIME, _CONTEXT_WINDOW_RUNTIME, _PEER_RUNTIME, _PEER_WINDOW_RUNTIME, _LOCAL_WIKI_RUNTIMES, _NAMED_WIKI_RUNTIMES, _RHYTHM_RUNTIME, _PRE_TITLE_RUNTIME, _PRE_TOP3_RUNTIME, _RECOVERY_RUNTIME, _RETRIEVAL_RUNTIME,
                            _REVIEW_REPAIR_RUNTIMES, _RHYTHM_V4_RUNTIMES, _THREE_TURN_RUNTIMES, _VOICE_V5_RUNTIME,
-                           _VOICE_V6_RUNTIME, _VOICE_V7_RUNTIME, resolve)
+                           _VOICE_V6_RUNTIME, _VOICE_V7_RUNTIME, _HISTORY_UNREAD_RUNTIME, resolve)
 from .strategy_history import StrategyHistory
 
 _logger = logging.getLogger(__name__)
@@ -144,7 +144,7 @@ class ReplyPipeline:
         mode = self.policy.get('material_agent')
         runtime = self.policy['runtime_sha256']
         self.recover = mode == 'adaptive-v4'
-        self.expanded_context = self.recover and runtime in (_CONTEXT_WINDOW_RUNTIME, _PEER_RUNTIME)
+        self.expanded_context = self.recover and runtime in (_CONTEXT_WINDOW_RUNTIME, _PEER_WINDOW_RUNTIME)
         self.short_group_examples = self.recover and runtime in _THREE_TURN_RUNTIMES
         self.review_repair = self.recover and runtime in _REVIEW_REPAIR_RUNTIMES
         self.direct_v3 = self.review_repair and runtime in _DIRECT_V3_RUNTIMES
@@ -155,6 +155,7 @@ class ReplyPipeline:
         self.voice_v7 = self.people_wiki and runtime == _VOICE_V7_RUNTIME
         self.bound_target = self.review_repair and runtime in (_BOUND_RUNTIME, _RHYTHM_RUNTIME, *_LOCAL_WIKI_RUNTIMES)
         self.orig_clean = self.bound_target or (self.review_repair and not self.direct_v3 and runtime == _RECOVERY_RUNTIME)
+        self.adjacent_unread = self.orig_clean and runtime in (_HISTORY_UNREAD_RUNTIME, _PEER_RUNTIME)
         if self.bound_target and runtime in _LOCAL_WIKI_RUNTIMES:
             self.information_prompt = re.sub(
                 r'(?m)^2\. .*$', '2. 事实只核对与已知信息的矛盾，分清人物、时间、否定和条件。'
@@ -220,6 +221,10 @@ class ReplyPipeline:
                 parts['orig_clean'] = True
                 if self.expanded_context:
                     parts['expanded_context'] = True
+                if self.adjacent_unread:
+                    parts['adjacent_unread'] = True
+                if self.policy.get('writer_layout') == 'target-last-v1':
+                    parts['target_last'] = True
                 cfg['bound_target'] = self.bound_target
                 if self.policy['runtime_sha256'] in _LOCAL_WIKI_RUNTIMES:
                     cfg['local_wiki'] = parts['local_wiki'] = True

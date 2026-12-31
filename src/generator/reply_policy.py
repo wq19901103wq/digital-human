@@ -28,8 +28,12 @@ _LOCAL_WIKI_RUNTIME = '1924fc7eed9a00774762e7d38dad5f7476cd5684096e92ca05c318a42
 _NAMED_WIKI_RUNTIME = '55b85a76fff090e251333ab2bdbaeb6bdabe410dec2553d1afed1fdc197fd9b6'
 _WRITER_RUNTIME = 'e232e42092c4a8b8d2d2e725a5013a3f16063366bb5d7b4fb652f839b86ad1f9'
 _CONTEXT_WINDOW_RUNTIME = 'e920cd81e546830f85256fcec39022f78a8909ce72bd67cc2eb88ef410938ea2'
-_PEER_RUNTIME = 'de946dab2c4432b8b7443568ade2e864e893e626f91d0e2221c3e89f593ebab7'
-_WRITER_RUNTIMES = (_WRITER_RUNTIME, _CONTEXT_WINDOW_RUNTIME, _PEER_RUNTIME)
+_HISTORY_UNREAD_RUNTIME = '671573a6fb1c8a834f3936b4a47faa2f8d410a4eb53878a8fe4dd48f414f66c8'
+_PEER_RUNTIME = 'c98e410ff8ca1d0dbd62c603b88b997d7d19cbdfc5a4f9cead53e80c4cfcceca'
+_PEER_WINDOW_RUNTIME = 'de946dab2c4432b8b7443568ade2e864e893e626f91d0e2221c3e89f593ebab7'
+_LAYOUT_RUNTIME = '8f11722add6e88a68194fce671b3da08e70da8ddb8694ec9178d18a57907e626'
+_WRITER_RUNTIMES = (_WRITER_RUNTIME, _CONTEXT_WINDOW_RUNTIME, _HISTORY_UNREAD_RUNTIME, _PEER_RUNTIME,
+                    _PEER_WINDOW_RUNTIME, _LAYOUT_RUNTIME)
 _NAMED_WIKI_RUNTIMES = (_NAMED_WIKI_RUNTIME, *_WRITER_RUNTIMES)
 _LOCAL_WIKI_RUNTIMES = (_LOCAL_WIKI_RUNTIME, *_NAMED_WIKI_RUNTIMES)
 _RHYTHM_RUNTIME = '419cbdeae907f927514932a78a92d680b50ed1a22745c8058d0c6716e489bbba'
@@ -60,7 +64,10 @@ _RETRIEVAL_RUNTIME = '212ff5ce4c7e731828401eee404c525529231432f74d5cf81bbecc8459
 _LOGIC_MODES = ('focused-v2', 'adaptive-v1', 'adaptive-v2', 'adaptive-v3', 'adaptive-v4')
 _MATERIAL_MODES = ('focused-v1', *_LOGIC_MODES)
 _MATERIAL_FALLBACKS = (
+    (_LAYOUT_RUNTIME, 'adaptive-v4', _DISTILLED_RUNTIME),
+    (_PEER_WINDOW_RUNTIME, 'adaptive-v4', _DISTILLED_RUNTIME),
     (_PEER_RUNTIME, 'adaptive-v4', _DISTILLED_RUNTIME),
+    (_HISTORY_UNREAD_RUNTIME, 'adaptive-v4', _DISTILLED_RUNTIME),
     (_CONTEXT_WINDOW_RUNTIME, 'adaptive-v4', _DISTILLED_RUNTIME),
     (_WRITER_RUNTIME, 'adaptive-v4', _DISTILLED_RUNTIME),
     (_NAMED_WIKI_RUNTIME, 'adaptive-v4', _DISTILLED_RUNTIME),
@@ -163,9 +170,13 @@ def resolve(config, settings, *, initializing=False):
             set(switches) - {'enabled', 'context_logic', 'example_instruction'} or policy['edit_chats'])):
         raise ConfigError('单话题资料获取与逻辑 JEV 需要独立的示例排序配置')
     frozen = policy.get('runtime_sha256')
-    if runtime == _PEER_RUNTIME and frozen == _CONTEXT_WINDOW_RUNTIME:
-        runtime = frozen
     if runtime in _WRITER_RUNTIMES and frozen in (_WRITER_RUNTIME, _NAMED_WIKI_RUNTIME, _LOCAL_WIKI_RUNTIME):
+        runtime = frozen
+    if runtime == _LAYOUT_RUNTIME and frozen in _WRITER_RUNTIMES:
+        runtime = frozen
+    if runtime == _PEER_RUNTIME and frozen in (_HISTORY_UNREAD_RUNTIME, _CONTEXT_WINDOW_RUNTIME):
+        runtime = frozen
+    if runtime == _HISTORY_UNREAD_RUNTIME and frozen == _CONTEXT_WINDOW_RUNTIME:
         runtime = frozen
     if runtime == _NAMED_WIKI_RUNTIME and frozen == _LOCAL_WIKI_RUNTIME:
         runtime = frozen
@@ -226,11 +237,14 @@ def resolve(config, settings, *, initializing=False):
         runtime = _PRE_DRAFT_RUNTIME
     if (policy.get('schema') != 1 or set(policy) - {'schema', 'judge', 'edit_chats', 'memory',
             'group', 'private', 'phrases', 'private_history', 'sender_history',
-            'runtime_sha256', 'environment_sha256', 'retrieval_provider', 'material_agent', 'first_draft'}
+            'runtime_sha256', 'environment_sha256', 'retrieval_provider', 'material_agent', 'first_draft', 'writer_layout'}
             or policy.get('runtime_sha256') != runtime
             or policy.get('environment_sha256') != environment
             or not {'max_shots_per_case', 'shots_char_budget'} <= config.keys()):
         raise ConfigError('回复流水线版本、运行代码或模型设置与冻结配置不一致')
+    if 'writer_layout' in policy and (runtime != _LAYOUT_RUNTIME or policy.get('material_agent') != 'adaptive-v4'
+                                      or policy['writer_layout'] != 'target-last-v1'):
+        raise ConfigError('写稿排布与生成器版本不匹配')
     online_candidate_scope(switches)
     if (config.get('context_projection') or not switches.get('enabled', True)
             or config.get('background', {}).get('policy') in _WEB_POLICIES):
