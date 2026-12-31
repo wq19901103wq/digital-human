@@ -1,6 +1,8 @@
 """Target-first material gathering for the opt-in shared reply strategy."""
 from __future__ import annotations
 
+from concurrent.futures import ThreadPoolExecutor
+from contextvars import copy_context
 from datetime import datetime
 from zoneinfo import ZoneInfo
 import json
@@ -421,6 +423,7 @@ class AdaptiveMaterialAgent(MaterialAgent):
         pool, pages, steps, seen = {}, {}, [], set()
         kept, status = [], 'no_target'
         pending, anchors = [], []
+        planned = self.cfg.get('material_plan') == 'planned'
         quality_fixes = bool(self.cfg.get('quality_fixes'))
         if self.aligned:
             query = (clean_turn_text(query) or focus['topic']) if quality_fixes else turn_text(query)
@@ -437,7 +440,8 @@ class AdaptiveMaterialAgent(MaterialAgent):
                     tracing.note('material_lookup', dict(index=0, tool='wiki', query=wiki, hits=0,
                                  status='ungrounded_wiki'))
                     wiki = ''
-            pending = [('history', ''), ('self', '')]
+            if not planned or focus.get('history'):
+                pending = [('history', ''), ('self', '')]
             if wiki and self.wiki_search is not None:
                 pending.append(('wiki', wiki[:120]))
             elif wiki or not quality_fixes:
@@ -445,6 +449,8 @@ class AdaptiveMaterialAgent(MaterialAgent):
                     self.issue('lookup', 'unavailable', 'internal')
                 self.retrieval['sources']['wiki']['errors'] += 1
                 tracing.note('material_lookup', dict(index=0, tool='wiki', query=wiki, hits=0, status='unavailable'))
+            if planned and (web := focus.get('web', '').strip()):
+                pending.append(('web', web))
             ctx['latest'] = chat_list[-1]
             if self.recover:
                 previous = next((m for m in reversed(chat_list[-8:]) if m['is_self']), None)
@@ -483,9 +489,15 @@ class AdaptiveMaterialAgent(MaterialAgent):
         # Leave time for the first draft and its score within the existing wall budget.
         until = deadline - self._rem(deadline) / 3 if deadline is not None else None
         try:
-            while not target['is_self']:
+            prefetched = {}
+            if not target['is_self'] and self.cfg.get('material_plan'):
                 if pending:
-                    if self._rem(until) < 5:
+                    prefetched = self._first_lookups(pending, row, query, anchors, until)
+                elif planned:
+                    status = 'enough'
+            while not target['is_self'] and status != 'enough':
+                if pending:
+                    if not prefetched and self._rem(until) < 5:
                         raise BudgetExceeded('local_lookup')
                     tool, term = pending.pop(0)
                     decision = dict(action=tool, query=term, why='按当前话题预查本地线索，仅供筛选')
@@ -505,12 +517,14 @@ class AdaptiveMaterialAgent(MaterialAgent):
                         if self.recover:
                             prompt += ('\n截图字幕有误或人物不明，且查清会改变接法时，'
                                        '可用可靠的连续原句搜索出处。不要把相同台词当作人物身份的证明。')
+                    if planned:
+                        prompt += PLAN_FOLLOWUP
                     decision = self.ask('investigate', prompt, dict(**ctx, steps=steps), valid, until)
                 action = decision['action']
                 if action in ('enough', 'gap'):
                     status = action
                     if self.distilled:
-                        kept = self.handoff(ctx, pool, until)
+                        kept = self.handoff(ctx, pool, until, pick=decision if planned else None)
                         break
                     kept = list(dict.fromkeys(decision['keep']))
                     if self.aligned:
@@ -523,15 +537,22 @@ class AdaptiveMaterialAgent(MaterialAgent):
                 index = len(steps) + 1
                 counts = self.retrieval['sources'][action]
                 errors, skipped = counts['errors'], counts['skipped']
+                if index in prefetched:
+                    fetched = prefetched[index]
+                    errors = skipped = 0  # first call to each independent source
+                elif action in ('history', 'self'):
+                    fetched = self.memory(query, action, anchors, index if self.aligned else 1)
+                elif action in ('wiki', 'web'):
+                    fetched = self.lookup(dict(tool=action, query=q), index, row, until)
                 if action in ('history', 'self'):
-                    for i, record in enumerate(self.memory(query, action, anchors, index if self.aligned else 1), 1):
+                    for i, record in enumerate(fetched, 1):
                         batch[f'H{index}.{i}'] = dict(source=action, data=record)
                 elif action == 'wiki':
-                    shown, _ = self.lookup(dict(tool=action, query=q), index, row, until)
+                    shown, _ = fetched
                     for i, card in enumerate(shown['results'].values(), 1):
                         batch[f'L{index}.{i}'] = dict(source='wiki', data=card)
                 elif action == 'web':
-                    _, items = self.lookup(dict(tool=action, query=q), index, row, until)
+                    _, items = fetched
                     urls = {d['url'] for d in pages.values()}
                     later = []
                     for item in items:
@@ -615,6 +636,19 @@ class AdaptiveMaterialAgent(MaterialAgent):
                                    topic=focus['topic']), keep=kept)
         return dict(prompt=t_body, binding={'D': binding}), chosen
 
+PLAN_SOURCES = """
+同时规划首轮资料。在 JSON 里增加 history（布尔值）和 web（公开查询或空串）。
+只查能改变接话的内容。对话已够用时 history=false，wiki、web 都留空，直接写稿。
+需要旧话、之前说过的事或上下文缺失时 history=true。人物和经历查本地 wiki。
+时效、规则、出处等公开问题用 web，只写公开实体和事项。独立的查询一次列全。"""
+
+PLAN_FOLLOWUP = """
+本轮同时筛选证据。查到能接话的依据就结束。只为能改变答案的具体缺口追查新线索或读正文。
+同一件事换词、重复命中或无关材料就收尾。结束时输出
+{"action":"enough 或 gap","primary":"最直接的结果编号或空串","extra":"有独立补充才填编号，否则空串","why":"取舍"}。
+按主体、时间、适用条件核对，不拿同名、标题或别人的经历当依据。优先正文，没用的材料不选。"""
+
+
 CURRENT_TURN = """先确定待接的一句话和对象。latest 是最后一条对方发言，优先看它，和上一句来自不同人时尤其不要弄混。
 判断新消息是否改变话头，有实质新发言、追问、图片、玩笑、收尾时接最新的，不要回头替旧观点找论据。
 只在新消息没有改变话头且前面确实有未答的问题时选前一句。可不回复，但不要翻出更早的闲聊。
@@ -686,8 +720,13 @@ class TurnMaterialAgent(AdaptiveMaterialAgent):
             prompt += LOCAL_CONTEXT if self.cfg.get('local_wiki') else TURN_CONTEXT
         if self.recover:
             prompt += '\nanchors 只填能指认具体人物、产品或事件的原文名称，不用发言者称呼、媒介、动作或泛称代替。没有就留空。'
+        planned = self.cfg.get('material_plan') == 'planned'
+        if planned:
+            prompt += PLAN_SOURCES
         v = self.ask('focus', prompt, data, lambda d: (
-            type(d.get('target')) is int and d['target'] in choices
+            (not planned or (isinstance(d.get('history'), bool)
+                             and isinstance(d.get('web'), str) and len(d['web']) <= 240))
+            and type(d.get('target')) is int and d['target'] in choices
             and isinstance(d.get('topic'), str) and d['topic'].strip()
             and isinstance(d.get('related'), list)
             and all(type(i) is int and recent[0]['line'] <= i <= d['target'] for i in d['related'])
@@ -805,7 +844,23 @@ PRESERVE = """仅检查改稿是否丢了前稿中由资料支持、对当前话
 class DistilledMaterialAgent(TurnMaterialAgent):
     distilled = True
 
-    def handoff(self, ctx, pool, deadline):
+    def _first_lookups(self, pending, row, query, anchors, deadline):
+        if self._rem(deadline) < 5:
+            raise BudgetExceeded('local_lookup')
+        # Both history views share one scoped read. Keep result IDs in plan order.
+        results = {}
+        with ThreadPoolExecutor(max_workers=2) as workers:
+            jobs = {i: workers.submit(copy_context().run, self.lookup, dict(tool=tool, query=q),
+                                      i, row, deadline)
+                    for i, (tool, q) in enumerate(pending, 1) if tool in ('wiki', 'web')}
+            for i, (tool, _) in enumerate(pending, 1):
+                if i not in jobs:
+                    results[i] = self.memory(query, tool, anchors, i)
+            for i, job in jobs.items():
+                results[i] = job.result()
+        return results
+
+    def handoff(self, ctx, pool, deadline, *, pick=None):
         # A formatting retry here cannot issue a new lookup or change the target.
         choices = {}
         urls = {}
@@ -826,8 +881,9 @@ class DistilledMaterialAgent(TurnMaterialAgent):
                 return all(isinstance(v.get(k, ''), str) and (not v.get(k) or v[k] in choices)
                            for k in ('primary', 'extra')) and 'primary' in v
 
-            pick = self.ask('filter', self.prompts.get('filter_prompt', PICK_SUPPORT),
-                            dict(**ctx, candidates=choices), valid, deadline)
+            if pick is None or not valid(pick):
+                pick = self.ask('filter', self.prompts.get('filter_prompt', PICK_SUPPORT),
+                                dict(**ctx, candidates=choices), valid, deadline)
             selected = (pick['primary'], pick.get('extra'))
             for key in selected:
                 if key and not any(choices[key].get('excerpt') and

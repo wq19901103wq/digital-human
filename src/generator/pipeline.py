@@ -145,7 +145,8 @@ class ReplyPipeline:
         mode = self.policy.get('material_agent')
         runtime = self.policy['runtime_sha256']
         self.recover = mode == 'adaptive-v4'
-        self.expanded_context = self.recover and runtime in (_CONTEXT_WINDOW_RUNTIME, _PEER_WINDOW_RUNTIME)
+        self.expanded_context = self.recover and (
+            runtime in (_CONTEXT_WINDOW_RUNTIME, _PEER_WINDOW_RUNTIME) or 'material_plan' in self.policy)
         self.short_group_examples = self.recover and runtime in _THREE_TURN_RUNTIMES
         self.review_repair = self.recover and runtime in _REVIEW_REPAIR_RUNTIMES
         self.direct_v3 = self.review_repair and runtime in _DIRECT_V3_RUNTIMES
@@ -222,6 +223,7 @@ class ReplyPipeline:
                 parts['orig_clean'] = True
                 if self.expanded_context:
                     parts['expanded_context'] = True
+                    cfg['material_plan'] = self.policy.get('material_plan')
                 if self.adjacent_unread:
                     parts['adjacent_unread'] = True
                 layout = self.policy.get('writer_layout')

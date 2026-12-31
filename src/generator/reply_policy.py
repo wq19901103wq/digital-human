@@ -36,7 +36,8 @@ _SCENE_RUNTIME = 'e17e3528cb07bf85ca96eb11e4833a57c7c78b447a4913e5783248c6cba111
 _TOPIC_RUNTIME = '6d15777ecfecf03e7516bd322816f47e5ab1e598bbe194c96e9782b02a95753b'
 _PRIORITY_RUNTIME = 'e731e622d075ae5e0e470d22658630c71eab204d66963e82d77fc757ebc2b046'
 _PAIRED_RUNTIME = '2ee07c67100051c75b8accabf84bd79d2c0ba37f8401fcadb8bda0ca710f8de2'
-_LAYOUT_RUNTIMES = (_LAYOUT_RUNTIME, _SCENE_RUNTIME, _TOPIC_RUNTIME, _PRIORITY_RUNTIME, _PAIRED_RUNTIME)
+_PLAN_RUNTIME = '15ffc06b610d8572d3a3d545364215cd5ff8ff63a0772268a31e35baabb1f961'
+_LAYOUT_RUNTIMES = (_PLAN_RUNTIME, _LAYOUT_RUNTIME, _SCENE_RUNTIME, _TOPIC_RUNTIME, _PRIORITY_RUNTIME, _PAIRED_RUNTIME)
 _WRITER_RUNTIMES = (_WRITER_RUNTIME, _CONTEXT_WINDOW_RUNTIME, _HISTORY_UNREAD_RUNTIME, _PEER_RUNTIME,
                     _PEER_WINDOW_RUNTIME, *_LAYOUT_RUNTIMES)
 _NAMED_WIKI_RUNTIMES = (_NAMED_WIKI_RUNTIME, *_WRITER_RUNTIMES)
@@ -247,19 +248,23 @@ def resolve(config, settings, *, initializing=False):
     if (policy.get('schema') != 1 or set(policy) - {'schema', 'judge', 'edit_chats', 'memory',
             'group', 'private', 'phrases', 'private_history', 'sender_history',
             'runtime_sha256', 'environment_sha256', 'retrieval_provider', 'material_agent', 'first_draft',
-            'writer_layout', 'peer_view'}
+            'writer_layout', 'peer_view', 'material_plan'}
             or policy.get('runtime_sha256') != runtime
             or policy.get('environment_sha256') != environment
             or not {'max_shots_per_case', 'shots_char_budget'} <= config.keys()):
         raise ConfigError('回复流水线版本、运行代码或模型设置与冻结配置不一致')
-    views = ('scene-v1', 'topic-v2') if runtime in (_TOPIC_RUNTIME, _PRIORITY_RUNTIME, _PAIRED_RUNTIME) else (
+    if 'material_plan' in policy and (
+            runtime != _PLAN_RUNTIME or policy.get('material_agent') != 'adaptive-v4'
+            or policy['material_plan'] not in ('parallel', 'planned')):
+        raise ConfigError('资料规划方式与生成器版本不匹配')
+    views = ('scene-v1', 'topic-v2') if runtime in (_TOPIC_RUNTIME, _PRIORITY_RUNTIME, _PAIRED_RUNTIME, _PLAN_RUNTIME) else (
         ('scene-v1',) if runtime == _SCENE_RUNTIME else ())
     if 'peer_view' in policy and (policy.get('material_agent') != 'adaptive-v4' or policy['peer_view'] not in views):
         raise ConfigError('人物资料取用方式与生成器版本不匹配')
     layouts = ('target-last-v1',)
-    if runtime in (_PRIORITY_RUNTIME, _PAIRED_RUNTIME):
+    if runtime in (_PRIORITY_RUNTIME, _PAIRED_RUNTIME, _PLAN_RUNTIME):
         layouts += ('priority-v2',)
-    if runtime == _PAIRED_RUNTIME:
+    if runtime in (_PAIRED_RUNTIME, _PLAN_RUNTIME):
         layouts += ('priority-v3',)
     if 'writer_layout' in policy and (runtime not in _LAYOUT_RUNTIMES or policy.get('material_agent') != 'adaptive-v4'
                                       or policy['writer_layout'] not in layouts):

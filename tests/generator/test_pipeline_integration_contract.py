@@ -123,7 +123,7 @@ def _setup_harness(env, monkeypatch, kind='private', *, first_replies=('好滴',
             if system.startswith(material_agent.CURRENT_TURN) or (isinstance(udata, dict) and 'targets' in udata):
                 t = (udata.get('targets') or [1])[-1] if isinstance(udata, dict) else 1
                 calls['focus_prompt'] = system
-                return json.dumps(dict(target=t, related=[], topic=calls.get('topic', '合成话题'), anchors=[], wiki=calls.get('wiki_query', '')),
+                return json.dumps(dict(target=t, related=[], topic=calls.get('topic', '合成话题'), anchors=[], wiki=calls.get('wiki_query', ''), **calls.get('lookup_plan', {})),
                                   ensure_ascii=False)
             if isinstance(udata, dict) and 'steps' in udata:
                 calls['search_prompt'] = system
