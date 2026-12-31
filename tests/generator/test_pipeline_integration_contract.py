@@ -1122,7 +1122,8 @@ def test_local_personal_lookup_through_writer(env, monkeypatch, kind, runtime, q
 
 @pytest.mark.parametrize('kind', ['private', 'group'])
 @pytest.mark.parametrize('outcome', ['allow', 'block', 'silence', 'information', 'error'])
-def test_single_codex_writer_in_live_pipeline(env, monkeypatch, kind, outcome):
+@pytest.mark.parametrize('layout', [None, 'priority-v2', 'priority-v3'])
+def test_single_codex_writer_in_live_pipeline(env, monkeypatch, kind, outcome, layout):
     from src.generator import codex_writer
     from src.generator.context import persona
 
@@ -1149,6 +1150,8 @@ def test_single_codex_writer_in_live_pipeline(env, monkeypatch, kind, outcome):
     policy = config['reply_pipeline']
     policy.pop('runtime_sha256')
     policy['first_draft'] = codex_writer.profile('test-writer')
+    if layout:
+        policy['writer_layout'] = layout
     requests = []
     monkeypatch.setattr(codex_writer, 'provider', lambda: {})
 
@@ -1174,13 +1177,45 @@ def test_single_codex_writer_in_live_pipeline(env, monkeypatch, kind, outcome):
     finally:
         live.close()
     assert len(requests) == 1 and not calls['writer_systems']
-    messages = json.loads(requests[0].split('\n', 1)[1])['messages']
-    assert [m['role'] for m in messages] == ['system', 'user']
-    assert messages[0]['content'].endswith('只输出合法 JSON，不要输出任何其他文字。')
-    assert '<unread>' in messages[1]['content'] and '<materials>' in messages[1]['content']
+    if layout:
+        assert '"messages"' not in requests[0] and '"records"' not in requests[0]
+        assert requests[0].count('replies') == 1 and requests[0].endswith('</unread>')
+        assert requests[0].index('<history>') < requests[0].index('<unread>')
+        assert '<materials>' not in requests[0]
+    else:
+        messages = json.loads(requests[0].split('\n', 1)[1])['messages']
+        assert [m['role'] for m in messages] == ['system', 'user']
+        assert messages[0]['content'].endswith('只输出合法 JSON，不要输出任何其他文字。')
+        assert '<unread>' in messages[1]['content'] and '<materials>' in messages[1]['content']
     assert not calls['revision_systems'] and not calls['repair_systems']
     assert bool(calls['review_messages']) == (outcome not in ('error', 'silence'))
     assert calls['pointwise_drafts'] == ([('三点到',)] if outcome in ('allow', 'block') else [])
+
+
+def test_priority_evidence_preserves_titles_names_quotes_and_complete_replies():
+    from src.generator.context.persona import PersonaPromptBuilder, priority_materials
+    page = dict(source='web', data=dict(title='展览时间', site='example.org', date='2026-02-01',
+                                      excerpt='周末照常开放', document='前言。周末照常开放。附表。'))
+    context = dict(group_addresses=[dict(term='小橘', name='小北')],
+                   peers=[dict(name='小南', wiki_cards=[dict(date='2025-11-06', peer='吃过了？', me='等你呢')])])
+    text = priority_materials(dict(people_context=context, materials=dict(records=[page])))
+    for s in ('展览时间', 'example.org', '2026-02-01', '小橘', '小北', '小南', '2025-11-06', '吃过了？', '等你呢'):
+        assert s in text
+    assert text.count('周末照常开放') == 1 and '"records"' not in text
+    xml = '<style_examples>' + ''.join(
+        f'<example><context><message sender="甲">{"例" * 200}</message><message sender="乙">第{i}句</message>'
+        f'</context><response><message>回答{i}</message></response></example>' for i in range(3)) + '</style_examples>'
+    examples = PersonaPromptBuilder._plain_examples_text(xml, budget=100)
+    assert len(examples) <= 100
+    for i in range(3):
+        assert f'回答{i}' in examples and f'第{i}句' in examples
+    compact = PersonaPromptBuilder._plain_examples_text(xml, budget=21, paired=True)
+    for i in range(3):
+        assert f'乙：第{i}句\n本人回：回答{i}' in compact
+    assert '例' not in compact
+    wiki = dict(source='wiki', data=dict(origin='群资料', text='一起上过学', source='page'))
+    brief = priority_materials(dict(materials=dict(records=[wiki, page, page])), compact=True)
+    assert '一起上过学' in brief and 'text=' not in brief and brief.count('展览时间') == 1
 
 
 @pytest.mark.parametrize('version,limit', [('writer', 8), ('context-window', 20), ('adjacent-unread', 7)])

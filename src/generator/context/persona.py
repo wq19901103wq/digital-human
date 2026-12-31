@@ -193,6 +193,53 @@ def _draft_hints(policy):
     return render
 
 
+def priority_materials(parts, *, compact=False):
+    """Only send the selected passages. The retrieval trace retains full documents and ranking data."""
+    lines = []
+    pages = {}
+    for record in parts['materials']['records']:
+        source, data = record['source'], record['data']
+        if source == 'web':
+            origin = '搜索摘要' if data.get('origin') == 'snippet' else '网页'
+            title = ' · '.join(str(data[k]) for k in ('title', 'site', 'date') if data.get(k))
+            if compact:
+                passages = pages.setdefault(f"{origin}《{title}》", [])
+                if data['excerpt'] not in passages:
+                    passages.append(data['excerpt'])
+            else:
+                lines.append(f"{origin}《{title}》\n{data.get('excerpt') or data.get('document', '')}")
+        elif source in ('history', 'self'):
+            when = data.get('time')
+            if isinstance(when, (int, float)):
+                when = datetime.fromtimestamp(when, ZoneInfo('Asia/Shanghai')).date()
+            who = '本人' if source == 'self' or data.get('role') == 'self' else data.get('speaker', '')
+            lines.append(f"聊天记录 {when or ''} {who}：{data['text']}")
+        elif compact and data.get('text'):
+            label = data.get('title') or data.get('origin') or 'Wiki'
+            lines.append(f"{label}　{data['text']}")
+        else:
+            def plain(value):
+                if isinstance(value, dict):
+                    return ' '.join(f'{k}={plain(v)}' for k, v in value.items())
+                if isinstance(value, list):
+                    return '、'.join(map(plain, value))
+                return str(value)
+            lines.append('Wiki ' + plain(data))
+    lines.extend('\n'.join([title, *passages]) for title, passages in pages.items())
+    people = parts.get('people_context') or {}
+    for item in people.get('group_addresses', []):
+        lines.append(f"本群称呼　{item['term']}指{item['name']}")
+    for person in people.get('peers', []):
+        for card in person['wiki_cards']:
+            if 'peer' in card:
+                lines.append(f"以往接话 {card['date']}　{person['name']}：{card['peer']}\n本人：{card['me']}")
+            else:
+                lines.append(f"与{person['name']}的关系　{card['text']}")
+    if parts.get('address_hint'):
+        lines.append(parts['address_hint'])
+    return '\n'.join(dict.fromkeys(lines) if compact else lines)
+
+
 class PersonaPromptBuilder:
     def __init__(self, settings: dict[str, Any], prompt_root: Path, *,
                  context_identity: str | None = None, self_name: str | None = None,
@@ -356,7 +403,7 @@ class PersonaPromptBuilder:
         return ""
 
     @staticmethod
-    def _plain_examples_text(style_block: str, *, strip_account=True) -> str:
+    def _plain_examples_text(style_block: str, *, strip_account=True, budget=None, paired=False) -> str:
         """Render selected examples as plain lines separated by --- (no per-message XML tags)."""
         if not style_block or '<example' not in style_block:
             return ''
@@ -367,12 +414,26 @@ class PersonaPromptBuilder:
             return re.sub(r'^\s*[A-Za-z0-9_.-]+@openim\s*[:：]\s*', '', text) if strip_account else text
 
         blocks = []
-        for ex in root.findall('example'):
+        examples = root.findall('example')
+        for ex in examples:
             lines = []
             for m in ex.findall('./context/message'):
                 who = '本人' if m.get('identity') == '本人' else (m.get('sender') or '对方')
                 lines.append(f'{who}：{content(m)}')
             resp = [content(m) for m in ex.findall('./response/message')]
+            if budget is not None:
+                reply = '\n'.join(('本人回：' if paired else '本人：') + r for r in resp)
+                remaining = budget // len(examples) - len(reply) - 4
+                selected = []
+                for line in reversed(lines):
+                    remaining -= len(line) + 1
+                    if remaining < 0:
+                        if paired and not selected:
+                            selected.append(line.partition('\n引用：')[0])
+                        break
+                    selected.append(line)
+                blocks.append('\n'.join([*reversed(selected), reply]))
+                continue
             if resp:
                 lines.append('本人当时回复：')
                 lines.extend(f'本人：{r}' for r in resp)
@@ -380,6 +441,8 @@ class PersonaPromptBuilder:
                 blocks.append('\n'.join(lines))
         if not blocks:
             return ''
+        if budget is not None:
+            return '\n—\n'.join(blocks)
         return '以下是本人过去的接话示例（不同示例之间用 --- 分隔）：\n' + '\n\n---\n\n'.join(blocks)
 
     def _build_orig_clean_messages(self, case: dict[str, Any], style_block: str,
@@ -444,6 +507,28 @@ class PersonaPromptBuilder:
         if not bound:
             raw_u = str(case.get('unread') or (ctx_recent[-1].get('text', '') if ctx_recent else '')).replace(_OCR_BOILER, '图片识别：')
             unread = (f'[{_stamp(ctx_recent[-1])}] ' + raw_u) if ctx_recent else raw_u
+
+        if draft_material.get('priority'):
+            rules = [f'你是{name or "本人"}。读完当前聊天，分清发言人、引用对象和你刚说过的话，只接 unread 里的消息。'
+                     if target_line else '当前没有新的对方发言。',
+                     draft_material.get('message_rhythm') or '自然接话，直接表达你的看法。',
+                     '按原话区分事实、猜测和时间。旧事只作背景，图片识别可能有误。']
+            if source_instruction(ctx_recent):
+                rules.append('机器人代发只作上文，不能据此推断本人态度或延续自创人设。未标来源不保证是手发。不要输出来源标记。')
+            rules.append('只返回 JSON，唯一字段 replies 是一到三条微信消息组成的数组。不回复时用空数组。')
+            system = '\n'.join(rules)
+            compact = draft_material['priority'] == 'priority-v3'
+            examples_text = self._plain_examples_text(style_block, budget=len(history) // 2, paired=compact)
+            sections = []
+            if examples_text:
+                sections.append('过往示例，只参考口气\n' + examples_text)
+            if background := priority_materials(draft_material, compact=compact):
+                sections.append('相关背景\n' + background)
+            sections.append(f'当前聊天（上海时间，观察指首次看到）\n<history>\n{history}\n</history>')
+            if target_line:
+                sections.append(f'<unread>\n{unread}\n</unread>')
+            draft_material.update(system=system, references=examples_text)
+            return [dict(role='system', content=system), dict(role='user', content='\n\n'.join(sections))]
 
         user_parts = ['时间为上海时间 UTC+8，观察指首次看到，并非发送时刻。'] if bound else []
         user_parts.append(f'<history>\n{history}\n</history>')

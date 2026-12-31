@@ -563,6 +563,7 @@ def test_generator_passes_source_overlap_policy_to_shared_recall(monkeypatch, po
     generator.pipeline = None
     generator._builder = SimpleNamespace(identity=None)
     generator._cfg = {'retriever': {} if policy is None else {'source_overlap_policy': policy}}
+    generator._example_context = None
     generator._cfg['retriever']['same_sender_recall'] = sender_policy
     generator._cfg['retriever']['same_sender_selection'] = sender_selection
     generator._retriever = Renderer()

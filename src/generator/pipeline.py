@@ -132,7 +132,8 @@ class ReplyPipeline:
         self.first_draft = None
         if 'first_draft' in self.policy:
             from .codex_writer import Writer
-            self.first_draft = Writer(self.policy['first_draft'])
+            self.first_draft = Writer(self.policy['first_draft'],
+                                      plain=self.policy.get('writer_layout') in ('priority-v2', 'priority-v3'))
             self.binding['first_draft'] = self.policy['first_draft']
         self.web = self.policy.get('retrieval_provider') == kimi_web.PROVIDER
         if self.web:
@@ -223,8 +224,11 @@ class ReplyPipeline:
                     parts['expanded_context'] = True
                 if self.adjacent_unread:
                     parts['adjacent_unread'] = True
-                if self.policy.get('writer_layout') == 'target-last-v1':
+                layout = self.policy.get('writer_layout')
+                if layout:
                     parts['target_last'] = True
+                if layout in ('priority-v2', 'priority-v3'):
+                    parts['priority'] = layout
                 cfg['bound_target'] = self.bound_target
                 if self.policy['runtime_sha256'] in _LOCAL_WIKI_RUNTIMES:
                     cfg['local_wiki'] = parts['local_wiki'] = True
