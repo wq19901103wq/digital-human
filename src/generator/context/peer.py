@@ -8,7 +8,7 @@ def _phrases(text):
     return set(re.findall(r'(?=(\w{3}))', text.casefold()))
 
 
-def select_peer(hit, case, parts):
+def select_peer(hit, case, parts, *, view='scene-v1'):
     if hit['status'] != 'hit':
         return hit
     profile = hit['profile']
@@ -23,7 +23,11 @@ def select_peer(hit, case, parts):
                  and not any(a['term'] + '指' + a['name'] in text for text in facts)]
     cards = [c for c in profile['relations'] if c['text'] not in facts]
     anchors = {s.casefold() for s in focus.get('anchors', []) if isinstance(s, str) and len(s) >= 2 and s in query}
-    phrases = _phrases(query)
+    topical = view == 'topic-v2'
+    if topical:
+        phrases = _phrases(turn_text(messages[target - 1]['text'])) & _phrases(focus['topic'])
+    else:
+        phrases = _phrases(query)
     best, chosen, matches = (), None, set()
     for pair in profile['pairs']:
         if pair['ts'] >= case['input_cutoff']['timestamp']:
@@ -31,7 +35,9 @@ def select_peer(hit, case, parts):
         card = pair['card']
         text = (card['peer'] + '\n' + card['me']).casefold()
         named = {a for a in anchors if a in text}
-        overlap = named | (phrases & _phrases(text))
+        if topical and anchors and not named:
+            continue
+        overlap = named | (phrases & _phrases(card['peer'] if topical else text))
         if not overlap or any(card['peer'] in t and card['me'] in t for t in facts):
             continue
         score = (len(named), len(overlap), pair['ts'])

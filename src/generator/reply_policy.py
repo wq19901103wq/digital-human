@@ -33,8 +33,10 @@ _PEER_RUNTIME = 'c98e410ff8ca1d0dbd62c603b88b997d7d19cbdfc5a4f9cead53e80c4cfccec
 _PEER_WINDOW_RUNTIME = 'de946dab2c4432b8b7443568ade2e864e893e626f91d0e2221c3e89f593ebab7'
 _LAYOUT_RUNTIME = '8f11722add6e88a68194fce671b3da08e70da8ddb8694ec9178d18a57907e626'
 _SCENE_RUNTIME = 'e17e3528cb07bf85ca96eb11e4833a57c7c78b447a4913e5783248c6cba111a1'
+_TOPIC_RUNTIME = '6d15777ecfecf03e7516bd322816f47e5ab1e598bbe194c96e9782b02a95753b'
+_LAYOUT_RUNTIMES = (_LAYOUT_RUNTIME, _SCENE_RUNTIME, _TOPIC_RUNTIME)
 _WRITER_RUNTIMES = (_WRITER_RUNTIME, _CONTEXT_WINDOW_RUNTIME, _HISTORY_UNREAD_RUNTIME, _PEER_RUNTIME,
-                    _PEER_WINDOW_RUNTIME, _LAYOUT_RUNTIME, _SCENE_RUNTIME)
+                    _PEER_WINDOW_RUNTIME, *_LAYOUT_RUNTIMES)
 _NAMED_WIKI_RUNTIMES = (_NAMED_WIKI_RUNTIME, *_WRITER_RUNTIMES)
 _LOCAL_WIKI_RUNTIMES = (_LOCAL_WIKI_RUNTIME, *_NAMED_WIKI_RUNTIMES)
 _RHYTHM_RUNTIME = '419cbdeae907f927514932a78a92d680b50ed1a22745c8058d0c6716e489bbba'
@@ -65,6 +67,7 @@ _RETRIEVAL_RUNTIME = '212ff5ce4c7e731828401eee404c525529231432f74d5cf81bbecc8459
 _LOGIC_MODES = ('focused-v2', 'adaptive-v1', 'adaptive-v2', 'adaptive-v3', 'adaptive-v4')
 _MATERIAL_MODES = ('focused-v1', *_LOGIC_MODES)
 _MATERIAL_FALLBACKS = (
+    (_TOPIC_RUNTIME, 'adaptive-v4', _DISTILLED_RUNTIME),
     (_SCENE_RUNTIME, 'adaptive-v4', _DISTILLED_RUNTIME),
     (_LAYOUT_RUNTIME, 'adaptive-v4', _DISTILLED_RUNTIME),
     (_PEER_WINDOW_RUNTIME, 'adaptive-v4', _DISTILLED_RUNTIME),
@@ -174,7 +177,7 @@ def resolve(config, settings, *, initializing=False):
     frozen = policy.get('runtime_sha256')
     if runtime in _WRITER_RUNTIMES and frozen in (_WRITER_RUNTIME, _NAMED_WIKI_RUNTIME, _LOCAL_WIKI_RUNTIME):
         runtime = frozen
-    if runtime in (_LAYOUT_RUNTIME, _SCENE_RUNTIME) and frozen in _WRITER_RUNTIMES:
+    if runtime in _LAYOUT_RUNTIMES and frozen in _WRITER_RUNTIMES:
         runtime = frozen
     if runtime == _PEER_RUNTIME and frozen in (_HISTORY_UNREAD_RUNTIME, _CONTEXT_WINDOW_RUNTIME):
         runtime = frozen
@@ -245,10 +248,11 @@ def resolve(config, settings, *, initializing=False):
             or policy.get('environment_sha256') != environment
             or not {'max_shots_per_case', 'shots_char_budget'} <= config.keys()):
         raise ConfigError('回复流水线版本、运行代码或模型设置与冻结配置不一致')
-    if 'peer_view' in policy and (runtime != _SCENE_RUNTIME or policy.get('material_agent') != 'adaptive-v4'
-                                  or policy['peer_view'] != 'scene-v1'):
+    if 'peer_view' in policy and (policy.get('material_agent') != 'adaptive-v4' or
+            (runtime, policy['peer_view']) not in ((_SCENE_RUNTIME, 'scene-v1'), (_TOPIC_RUNTIME, 'scene-v1'),
+                                                  (_TOPIC_RUNTIME, 'topic-v2'))):
         raise ConfigError('人物资料取用方式与生成器版本不匹配')
-    if 'writer_layout' in policy and (runtime not in (_LAYOUT_RUNTIME, _SCENE_RUNTIME) or policy.get('material_agent') != 'adaptive-v4'
+    if 'writer_layout' in policy and (runtime not in _LAYOUT_RUNTIMES or policy.get('material_agent') != 'adaptive-v4'
                                       or policy['writer_layout'] != 'target-last-v1'):
         raise ConfigError('写稿排布与生成器版本不匹配')
     online_candidate_scope(switches)

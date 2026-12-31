@@ -123,7 +123,7 @@ def _setup_harness(env, monkeypatch, kind='private', *, first_replies=('好滴',
             if system.startswith(material_agent.CURRENT_TURN) or (isinstance(udata, dict) and 'targets' in udata):
                 t = (udata.get('targets') or [1])[-1] if isinstance(udata, dict) else 1
                 calls['focus_prompt'] = system
-                return json.dumps(dict(target=t, related=[], topic='合成话题', anchors=[], wiki=calls.get('wiki_query', '')),
+                return json.dumps(dict(target=t, related=[], topic=calls.get('topic', '合成话题'), anchors=[], wiki=calls.get('wiki_query', '')),
                                   ensure_ascii=False)
             if isinstance(udata, dict) and 'steps' in udata:
                 calls['search_prompt'] = system
@@ -1347,7 +1347,7 @@ def test_bound_peer_independent_of_fact_filter(env, monkeypatch, kind, outcome):
 
 
 @pytest.mark.parametrize('kind', ['group', 'private'])
-@pytest.mark.parametrize('version', ['original', 'scene-v1'])
+@pytest.mark.parametrize('version', ['original', 'scene-v1', 'topic-v2'])
 def test_peer_scene_selects_one_in_scope_exchange(env, monkeypatch, kind, version):
     from src.generator.context import persona
     new = version != 'original'
@@ -1360,6 +1360,7 @@ def test_peer_scene_selects_one_in_scope_exchange(env, monkeypatch, kind, versio
     monkeypatch.setattr('src.data.online.time.time', lambda: 1700000500)
     for i, row in enumerate(raw['context']):
         row.update(timestamp=1700000000 + i * 60, time_basis='first_observed')
+    calls['topic'] = '忘记带保温杯'
     meeting = dict(peer='几点开会', me='马上', source='other')
     bottle = dict(peer='保温杯在哪', me='落车上啦', source='sample')
     address = dict(term='桔子', name='小北', source='group')
@@ -1405,3 +1406,21 @@ def test_peer_scene_keeps_distinct_facts_and_no_unrelated_pair():
     result = select_peer(dict(status='hit', account='a', profile=profile), case, parts)
     assert result['cards'] == [extra]
     assert result['selection']['selected'] is None
+
+
+@pytest.mark.parametrize('view', ['scene-v1', 'topic-v2'])
+def test_peer_scene_uses_selected_subject_instead_of_incidental_overlap(view):
+    from src.generator.context.peer import select_peer
+    unrelated = dict(peer='春日展销会早就结束了', me='下次去', source='old')
+    profile = dict(relations=[], addresses=[], pairs=[dict(ts=1, card=unrelated)])
+    case = dict(context=[dict(text='春日展销会'), dict(text='陶艺课报名了吗')], input_cutoff=dict(timestamp=2))
+    focus = dict(related=[1], anchors=['陶艺课'], topic='陶艺课报名')
+    parts = dict(target_line=2, focus=focus, materials=dict(records=[]))
+    expected = [unrelated] if view == 'scene-v1' else []
+    hit = dict(status='hit', account='a', profile=profile)
+    assert select_peer(hit, case, parts, view=view)['cards'] == expected
+    focus['anchors'] = []
+    assert select_peer(hit, case, parts, view=view)['cards'] == expected
+    correct = dict(peer='陶艺课还有名额', me='帮我留个位置', source='same')
+    profile['pairs'].append(dict(ts=1, card=correct))
+    assert select_peer(hit, case, parts, view='topic-v2')['cards'] == [correct]

@@ -310,7 +310,7 @@ class ReplyPipeline:
             agent.cfg['people_context_data'] = parts.get('people_context')
         if self.orig_clean:
             self._inject_clean_address_hint(case, history, parts)
-            scene = self.policy.get('peer_view') == 'scene-v1'
+            scene = self.policy.get('peer_view')
             if (self.peer_lookup or scene) and parts.get('target_line') and case.get('input_kind') == 'observed':
                 from .context.peer import peer_material, select_peer
                 speaker = lines[parts['target_line'] - 1]['sender']
@@ -318,7 +318,7 @@ class ReplyPipeline:
                     if not self.peer_lookup:
                         hit = dict(status='missing_profile', errors=['人物索引未绑定'])
                     elif scene:
-                        hit = select_peer(self.peer_lookup(case, speaker, scene=True), case, parts)
+                        hit = select_peer(self.peer_lookup(case, speaker, scene=True), case, parts, view=scene)
                     else:
                         hit = self.peer_lookup(case, speaker)
                     if hit['status'] == 'hit':
