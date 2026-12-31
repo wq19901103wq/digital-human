@@ -899,6 +899,7 @@
     "tests/generator/test_kimi_web.py",
     "tests/generator/test_learned_fewshot.py",
     "tests/generator/test_material_agent.py",
+    "tests/generator/test_material_plan.py",
     "tests/generator/test_online_draft.py",
     "tests/generator/test_online_history.py",
     "tests/generator/test_personal_hints.py",

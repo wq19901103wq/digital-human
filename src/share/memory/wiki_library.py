@@ -130,7 +130,7 @@ class WikiLibrary:
             if len(parts) != 3 or parts[:2] != [case['chat_type'], self.self_account]:
                 raise ConfigError('线上 Wiki 聊天账号不匹配')
         context = tuple(message for message in self.sources.chats.get(chat, ())
-                        if message.message_id in case._context_ids)
+                        if message.message_id in case._context_ids) if case._context_ids else ()
         binding = dict(case_id=case['case_id'], online_fingerprint=case._fingerprint,
             canonical_chat=chat, input_cutoff=dict(case['input_cutoff']),
             history_excluded_chat_ids=list(case['history_excluded_chat_ids']))
