@@ -18,7 +18,7 @@ from test_pipeline_integration_contract import _setup_harness
 
 
 @pytest.mark.parametrize('kind', ['group', 'private'])
-@pytest.mark.parametrize('mode,expected_calls', [(None, 2), ('parallel', 2), ('planned', 0)])
+@pytest.mark.parametrize('mode,expected_calls', [(None, 2), ('parallel', 2), ('planned', 0), ('scene', 0)])
 def test_material_routes_preserve_reviews(env, monkeypatch, kind, mode, expected_calls):
     from src.generator.context import persona
     runtime = reply_policy._implementation() if mode else reply_policy._CONTEXT_WINDOW_RUNTIME
@@ -28,6 +28,16 @@ def test_material_routes_preserve_reviews(env, monkeypatch, kind, mode, expected
         cfg['reply_pipeline']['material_plan'] = mode
         write_json(env.gdir / 'config.json', cfg)
     calls['lookup_plan'] = dict(history=False, web='')
+    if mode == 'scene':
+        calls['lookup_plan'].update(scene='收尾', intent='确认已知悉')
+    stages = []
+    ask = agent.MaterialAgent.ask
+
+    def observe(self, stage, *args):
+        stages.append(stage)
+        return ask(self, stage, *args)
+
+    monkeypatch.setattr(agent.MaterialAgent, 'ask', observe)
     live = DraftRuntime('draft-test', generator_ref='g-0001')
     live.generator._builder._persona = '\n'.join(k for k, _ in persona._CLEAN_PERSONA_REPLACEMENTS)
     try:
@@ -38,11 +48,14 @@ def test_material_routes_preserve_reviews(env, monkeypatch, kind, mode, expected
     info = result['pipeline']['retrieval']
     assert sum(item['calls'] for item in info['sources'].values()) == expected_calls
     assert ('search_prompt' in calls) == bool(expected_calls)
-    assert ('history' in calls['focus_prompt']) == (mode == 'planned')
+    assert ('history' in calls['focus_prompt']) == (mode in ('planned', 'scene'))
+    assert stages.count('focus') == 1
+    assert ('intent' in calls['focus_prompt']) == (mode == 'scene')
     assert calls['pointwise_drafts'] and calls['review_messages'] and result['replies']
 
 
-def test_parallel_search_bound_context_filter_and_followup():
+@pytest.mark.parametrize('mode', ['planned', 'scene'])
+def test_parallel_search_bound_context_filter_and_followup(mode):
     active = ContextVar('active')
     active.set('one')
     ready = Barrier(3, timeout=3)
@@ -71,16 +84,22 @@ def test_parallel_search_bound_context_filter_and_followup():
 
     def decide(turns, _):
         data = json.loads(turns[1]['content'])
+        if mode == 'scene':
+            assert (data['scene'], data['intent']) == ('出行安排', '想确认是否开门')
+        else:
+            assert 'scene' not in data and 'intent' not in data
         assert '未来消息' not in str(data)
         assert [s['tool'] for s in data['steps']][:4] == ['history', 'self', 'wiki', 'web']
         return json.dumps(dict(next(actions), why='需核对原文'))
 
     row = make_row()
     cfg = make_cfg(direct_v3=True, quality_fixes=True, bound_target=True, source_context=True,
-                   local_wiki=True, named_lookup=True, material_plan='planned')
+                   local_wiki=True, named_lookup=True, material_plan=mode)
     engine = agent.ReviewableMaterialAgent(cfg, chat_fn=decide, search_fn=web, wiki_search=wiki,
         mem_search=local, browse_fn=lambda *_: '假期暂停现场服务。')
     body = dict(make_t_body(), focus=focus(wiki='项目', history=True, web='公开项目'))
+    if mode == 'scene':
+        body['focus'].update(scene='出行安排', intent='想确认是否开门')
     _, pool = engine.prepare(row, body, chat_rows(row), None, 0)
     assert list(pool) == ['P5.1', 'H1.1']
     assert pool['P5.1']['data']['document'] == '假期暂停现场服务。'

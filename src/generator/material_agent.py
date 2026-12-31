@@ -423,7 +423,10 @@ class AdaptiveMaterialAgent(MaterialAgent):
         pool, pages, steps, seen = {}, {}, [], set()
         kept, status = [], 'no_target'
         pending, anchors = [], []
-        planned = self.cfg.get('material_plan') == 'planned'
+        mode = self.cfg.get('material_plan')
+        planned = mode in ('planned', 'scene')
+        if mode == 'scene' and not target['is_self']:
+            ctx.update(scene=focus['scene'], intent=focus['intent'])
         quality_fixes = bool(self.cfg.get('quality_fixes'))
         if self.aligned:
             query = (clean_turn_text(query) or focus['topic']) if quality_fixes else turn_text(query)
@@ -636,6 +639,12 @@ class AdaptiveMaterialAgent(MaterialAgent):
                                    topic=focus['topic']), keep=kept)
         return dict(prompt=t_body, binding={'D': binding}), chosen
 
+SCENE_CONTEXT = """
+选定 target 后，先看前后谁在接谁、语气和话头有什么变化。增加两个短字段：
+scene 写此刻在发生什么互动，intent 写这句话在做什么、说给谁听。用自己的话，允许多重用意。
+结合上下文分辨字面意思和实际用意。why 指出支持判断的具体线索，有歧义就说明。
+据此决定缺什么资料，别只看话题名或问号。"""
+
 PLAN_SOURCES = """
 同时规划首轮资料。在 JSON 里增加 history（布尔值）和 web（公开查询或空串）。
 只查能改变接话的内容。对话已够用时 history=false，wiki、web 都留空，直接写稿。
@@ -720,11 +729,15 @@ class TurnMaterialAgent(AdaptiveMaterialAgent):
             prompt += LOCAL_CONTEXT if self.cfg.get('local_wiki') else TURN_CONTEXT
         if self.recover:
             prompt += '\nanchors 只填能指认具体人物、产品或事件的原文名称，不用发言者称呼、媒介、动作或泛称代替。没有就留空。'
-        planned = self.cfg.get('material_plan') == 'planned'
+        mode = self.cfg.get('material_plan')
+        planned = mode in ('planned', 'scene')
+        if mode == 'scene':
+            prompt += SCENE_CONTEXT
         if planned:
             prompt += PLAN_SOURCES
         v = self.ask('focus', prompt, data, lambda d: (
-            (not planned or (isinstance(d.get('history'), bool)
+            (mode != 'scene' or all(isinstance(d.get(k), str) and d[k].strip() for k in ('scene', 'intent')))
+            and (not planned or (isinstance(d.get('history'), bool)
                              and isinstance(d.get('web'), str) and len(d['web']) <= 240))
             and type(d.get('target')) is int and d['target'] in choices
             and isinstance(d.get('topic'), str) and d['topic'].strip()
