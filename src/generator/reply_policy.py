@@ -70,6 +70,7 @@ _RETRIEVAL_RUNTIME = '212ff5ce4c7e731828401eee404c525529231432f74d5cf81bbecc8459
 _LOGIC_MODES = ('focused-v2', 'adaptive-v1', 'adaptive-v2', 'adaptive-v3', 'adaptive-v4')
 _MATERIAL_MODES = ('focused-v1', *_LOGIC_MODES)
 _MATERIAL_FALLBACKS = (
+    (_PLAN_RUNTIME, 'adaptive-v4', _DISTILLED_RUNTIME),
     (_PAIRED_RUNTIME, 'adaptive-v4', _DISTILLED_RUNTIME),
     (_PRIORITY_RUNTIME, 'adaptive-v4', _DISTILLED_RUNTIME),
     (_TOPIC_RUNTIME, 'adaptive-v4', _DISTILLED_RUNTIME),
