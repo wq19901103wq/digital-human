@@ -20,7 +20,7 @@ def select_peer(hit, case, parts, *, view='scene-v1'):
     nearby = '\n'.join(m['text'] for m in messages[max(0, target - 4):target - 1])
     facts = [r['data'].get('text', '') for r in parts['materials']['records'] if r['source'] == 'wiki']
     delivery = view in ('scene-v4', 'scene-v5')
-    if view == 'address-v3' or delivery:
+    if view in ('address-v3', 'address-v4', 'address-v5') or delivery:
         speaker = messages[target - 1]['sender']
         book = profile['addresses']
         parts['address_book'] = book
@@ -67,15 +67,16 @@ def select_peer(hit, case, parts, *, view='scene-v1'):
                                matched=sorted(matches), selected=chosen and chosen['source']))
 
 
-def style_context(parts, examples):
+def style_context(parts, examples, replies=()):
     context = parts.get('people_context') or {}
     if not examples or not parts.get('address_view'):
         return context, examples
-    # Examples supply lookup terms only. Their speakers never define a local alias.
-    known = context.get('group_addresses', [])
-    extra = [a for a in parts.get('address_book', ()) if a['term'] in examples and a not in known]
-    if extra:
-        context = dict(context, group_addresses=known + extra)
+    if parts['address_view'] != 'address-v4':
+        text = '\n'.join(replies) if parts['address_view'] == 'address-v5' else examples
+        known = context.get('group_addresses', [])
+        extra = [a for a in parts.get('address_book', ()) if a['term'] in text and a not in known]
+        if extra:
+            context = dict(context, group_addresses=known + extra)
     return context, '示例里的称呼只对应当时的人。接当前发言时按本次对话和群内称呼认人，别从昵称猜姓氏。\n' + examples
 
 
@@ -92,10 +93,12 @@ def review_context(parts, draft, prompt):
     return people, prompt
 
 
-def peer_material(speaker, hit):
-    peer = dict(name=speaker, wiki_cards=hit['cards'])
-    context = dict(peers=[peer])
-    material = [dict(kind='peer_context', **peer)]
+def peer_material(speaker, hit, *, compact=False):
+    context, material = {}, []
+    if hit['cards'] or not compact:
+        peer = dict(name=speaker, wiki_cards=hit['cards'])
+        context['peers'] = [peer]
+        material.append(dict(kind='peer_context', **peer))
     if hit.get('group_addresses'):
         context['group_addresses'] = hit['group_addresses']
         material.extend(dict(kind='group_address', **a) for a in hit['group_addresses'])

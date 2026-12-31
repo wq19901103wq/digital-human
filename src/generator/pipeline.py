@@ -319,8 +319,8 @@ class ReplyPipeline:
         if self.orig_clean:
             self._inject_clean_address_hint(case, history, parts)
             scene = self.policy.get('peer_view')
-            if scene in ('address-v3', 'scene-v4', 'scene-v5'):
-                parts['address_view'] = True
+            if scene in ('address-v3', 'address-v4', 'address-v5', 'scene-v4', 'scene-v5'):
+                parts['address_view'] = scene
             if (self.peer_lookup or scene) and parts.get('target_line') and case.get('input_kind') == 'observed':
                 from .context.peer import peer_material, select_peer
                 speaker = lines[parts['target_line'] - 1]['sender']
@@ -332,7 +332,8 @@ class ReplyPipeline:
                     else:
                         hit = self.peer_lookup(case, speaker)
                     if hit['status'] == 'hit':
-                        parts['people_context'], parts['people_material'] = peer_material(speaker, hit)
+                        parts['people_context'], parts['people_material'] = peer_material(
+                            speaker, hit, compact=scene in ('address-v4', 'address-v5'))
                     elif hit['status'] == 'missing_profile':
                         agent.retrieval['source_error'] = True
                 except Exception as exc:
@@ -586,9 +587,11 @@ class ReplyPipeline:
         def run_review(draft):
             from .context.peer import review_context
             people, prompt = review_context(parts, draft, review_rules)
+            identity = dict(self_name=self.name) if self.policy.get('peer_view') in ('address-v4', 'address-v5') else None
             try:
                 return review_information(row, draft, client, remaining=0, web_enabled=False,
                                           tool_results=evidence, prompt=prompt, people_material=people,
+                                          speaker_identity=identity,
                                           clean_retry=clean_retry, strict_json=(self.direct_v3 or self.orig_clean),
                                           chat=lambda turns: request(client, turns))
             except DraftRejected:

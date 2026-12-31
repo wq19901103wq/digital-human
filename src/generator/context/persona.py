@@ -403,7 +403,8 @@ class PersonaPromptBuilder:
         return ""
 
     @staticmethod
-    def _plain_examples_text(style_block: str, *, strip_account=True, budget=None, paired=False) -> str:
+    def _plain_examples_text(style_block: str, *, strip_account=True, budget=None, paired=False,
+                             response_texts=None) -> str:
         """Render selected examples as plain lines separated by --- (no per-message XML tags)."""
         if not style_block or '<example' not in style_block:
             return ''
@@ -421,6 +422,8 @@ class PersonaPromptBuilder:
                 who = '本人' if m.get('identity') == '本人' else (m.get('sender') or '对方')
                 lines.append(f'{who}：{content(m)}')
             resp = [content(m) for m in ex.findall('./response/message')]
+            if response_texts is not None:
+                response_texts.extend(r.partition('\n引用：')[0] for r in resp)
             if budget is not None:
                 reply = '\n'.join(('本人回：' if paired else '本人：') + r for r in resp)
                 remaining = budget // len(examples) - len(reply) - 4
@@ -517,6 +520,12 @@ class PersonaPromptBuilder:
                 scene_text += '\n查证问题（看资料是否回答了它）：' + hint['need']
             if hint.get('missing'):
                 scene_text += '\n尚未查明：' + hint['missing']
+
+        def render_examples(**options):
+            replies = []
+            text = self._plain_examples_text(style_block, response_texts=replies, **options)
+            return style_context(draft_material, text, replies)
+
         if draft_material.get('priority'):
             rules = [f'你是{name or "本人"}。读完当前聊天，分清发言人、引用对象和你刚说过的话，只接 unread 里的消息。'
                      if target_line else '当前没有新的对方发言。',
@@ -527,8 +536,7 @@ class PersonaPromptBuilder:
             rules.append('只返回 JSON，唯一字段 replies 是一到三条微信消息组成的数组。不回复时用空数组。')
             system = '\n'.join(rules)
             compact = draft_material['priority'] == 'priority-v3'
-            examples_text = self._plain_examples_text(style_block, budget=len(history) // 2, paired=compact)
-            people, examples_text = style_context(draft_material, examples_text)
+            people, examples_text = render_examples(budget=len(history) // 2, paired=compact)
             sections = []
             if examples_text:
                 sections.append('过往示例，只参考口气\n' + examples_text)
@@ -546,7 +554,7 @@ class PersonaPromptBuilder:
         user_parts.append(f'<history>\n{history}\n</history>')
         if adjacent:
             user_parts.append(f'<unread>\n{unread}\n</unread>')
-        people, examples_text = style_context(draft_material, self._plain_examples_text(style_block, strip_account=bound))
+        people, examples_text = render_examples(strip_account=bound)
         if examples_text:
             user_parts.append(examples_text)
         if not adjacent and not target_last:

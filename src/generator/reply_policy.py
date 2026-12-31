@@ -42,7 +42,10 @@ _SCENE_PROMPT_RUNTIME = 'b922bdee8647ee89bac85fd60e70ed1a534b61f08732ff494f520a1
 _ADDRESS_RUNTIME = '1b4f8b500dfbb52d3ad1e1ac830d4ca2a2a5ee9e57a8019f015c148f228a036b'
 _DELIVERY_RUNTIME = 'f511957cbb7660ab560dbedb69283578a59a9f5c9e514318c56406a62cfd4fbf'
 _NEED_RUNTIME = '96c3d0aa951d29e762aa2b5984ed90d25e319bc89855b505838eef8b8af85daa'
-_SCENE_PLAN_RUNTIMES = (_NEED_RUNTIME, _DELIVERY_RUNTIME, _ADDRESS_RUNTIME, _SCENE_PROMPT_RUNTIME, _SCENE_PLAN_RUNTIME)
+_COMPACT_ADDRESS_RUNTIME = 'dadb745d415b5fb33765197179b0fca1637a2e0145a5f3ae165efd50acb9c9d7'
+_REPLY_ADDRESS_RUNTIME = '2e49f82e8ca3beb16b9d4803f5383987711c4b8d54d45703393f1445bf452150'
+_ADDRESS_RUNTIMES = (_REPLY_ADDRESS_RUNTIME, _COMPACT_ADDRESS_RUNTIME, _NEED_RUNTIME, _DELIVERY_RUNTIME, _ADDRESS_RUNTIME)
+_SCENE_PLAN_RUNTIMES = (*_ADDRESS_RUNTIMES, _SCENE_PROMPT_RUNTIME, _SCENE_PLAN_RUNTIME)
 _PLAN_RUNTIMES = (*_SCENE_PLAN_RUNTIMES, _PLAN_RUNTIME)
 _LAYOUT_RUNTIMES = (*_PLAN_RUNTIMES, _LAYOUT_RUNTIME, _SCENE_RUNTIME, _TOPIC_RUNTIME, _PRIORITY_RUNTIME, _PAIRED_RUNTIME)
 _WRITER_RUNTIMES = (_WRITER_RUNTIME, _CONTEXT_WINDOW_RUNTIME, _HISTORY_UNREAD_RUNTIME, _PEER_RUNTIME,
@@ -224,7 +227,7 @@ def resolve(config, settings, *, initializing=False):
             for kind in ('group', 'private'):
                 scene = policy[kind]['prompts'].get('scene_context')
                 if 'scene_context' in policy[kind]['prompts'] and (
-                        runtime not in (_SCENE_PROMPT_RUNTIME, _ADDRESS_RUNTIME, _DELIVERY_RUNTIME, _NEED_RUNTIME) or policy.get('material_plan') != 'scene'
+                        runtime not in (_SCENE_PROMPT_RUNTIME, *_ADDRESS_RUNTIMES) or policy.get('material_plan') != 'scene'
                         or not isinstance(scene, str) or not scene.strip()):
                     raise ConfigError('场景提示需要匹配的资料规划版本和非空文本')
                 rhythm = policy[kind]['prompts'].get('message_rhythm')
@@ -273,11 +276,15 @@ def resolve(config, settings, *, initializing=False):
         raise ConfigError('资料规划方式与生成器版本不匹配')
     views = ('scene-v1', 'topic-v2') if runtime in (_TOPIC_RUNTIME, _PRIORITY_RUNTIME, _PAIRED_RUNTIME, *_PLAN_RUNTIMES) else (
         ('scene-v1',) if runtime == _SCENE_RUNTIME else ())
-    if runtime in (_ADDRESS_RUNTIME, _DELIVERY_RUNTIME, _NEED_RUNTIME):
+    if runtime in _ADDRESS_RUNTIMES:
         views += ('address-v3',)
-    if runtime in (_DELIVERY_RUNTIME, _NEED_RUNTIME) and policy.get('material_plan') == 'scene':
+    if runtime in (_COMPACT_ADDRESS_RUNTIME, _REPLY_ADDRESS_RUNTIME):
+        views += ('address-v4',)
+    if runtime == _REPLY_ADDRESS_RUNTIME:
+        views += ('address-v5',)
+    if runtime in (_DELIVERY_RUNTIME, _NEED_RUNTIME, _REPLY_ADDRESS_RUNTIME) and policy.get('material_plan') == 'scene':
         views += ('scene-v4',)
-        if runtime == _NEED_RUNTIME:
+        if runtime in (_NEED_RUNTIME, _REPLY_ADDRESS_RUNTIME):
             views += ('scene-v5',)
     if 'peer_view' in policy and (policy.get('material_agent') != 'adaptive-v4' or policy['peer_view'] not in views):
         raise ConfigError('人物资料取用方式与生成器版本不匹配')

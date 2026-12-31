@@ -1462,8 +1462,12 @@ def test_peer_scene_uses_selected_subject_instead_of_incidental_overlap(view):
 
 @pytest.mark.parametrize('kind,view,expected', [
     ('group', 'topic-v2', []),
-    ('group', 'address-v3', ['小帆', '阿藤']),
+    ('group', 'address-v3', ['小帆', '阿藤', '石头', '阿乐']),
     ('private', 'address-v3', []),
+    ('group', 'address-v4', ['小帆']),
+    ('private', 'address-v4', []),
+    ('group', 'address-v5', ['小帆', '阿藤']),
+    ('private', 'address-v5', []),
 ])
 def test_address_binding_follows_selected_example_and_actual_draft(env, monkeypatch, kind, view, expected):
     from src.generator.context import persona
@@ -1474,7 +1478,7 @@ def test_address_binding_follows_selected_example_and_actual_draft(env, monkeypa
     monkeypatch.setattr('src.data.online.time.time', lambda: 1700000500)
     raw['context'][0].update(sender='小帆', timestamp=1700000000, time_basis='first_observed')
     terms = [dict(term=t, name=n, source='本会话') for t, n in
-             [('小帆', '帆船'), ('阿藤', '紫藤'), ('橘子', '青橘'), ('石头', '石英')]]
+             [('小帆', '帆船'), ('阿藤', '紫藤'), ('橘子', '青橘'), ('石头', '石英'), ('阿乐', '音乐')]]
     def lookup(case, speaker, *, scene):
         assert speaker == '小帆' and scene
         return dict(status='hit', account='hidden', profile=dict(addresses=terms if kind=='group' else [],
@@ -1484,8 +1488,8 @@ def test_address_binding_follows_selected_example_and_actual_draft(env, monkeypa
     builder._persona = '\n'.join(k for k, _ in persona._CLEAN_PERSONA_REPLACEMENTS)
     original = builder.build_messages
     def with_example(case, style, *args, **kwargs):
-        xml = ('<style_examples><example><context><message sender="小帆">散会了</message></context>'
-               '<response><message>阿藤快来</message></response></example></style_examples>')
+        xml = ('<style_examples><example><context><message sender="石头">散会了</message></context>'
+               '<response><message>阿藤快来\n引用：阿乐：谁到了</message></response></example></style_examples>')
         return original(case, xml, *args, **kwargs)
     monkeypatch.setattr(builder, 'build_messages', with_example)
     try:
@@ -1495,17 +1499,57 @@ def test_address_binding_follows_selected_example_and_actual_draft(env, monkeypa
         live.close()
     writer = calls['writer_users'][0]
     review = json.loads(calls['review_messages'][0][-1]['content'])
-    assert '阿藤快来' in writer and 'hidden' not in writer
-    assert ('示例里的称呼' in writer) == (view == 'address-v3')
+    assert '阿藤快来\n引用：阿乐：谁到了' in writer and 'hidden' not in writer
+    assert ('示例里的称呼' in writer) == (view in ('address-v3', 'address-v4', 'address-v5'))
+    compact = view in ('address-v4', 'address-v5')
+    if compact:
+        assert '"wiki_cards": []' not in writer
+        assert not any(p['kind'] == 'peer_context' for p in review.get('people_background', []))
+        if kind == 'private':
+            assert '<people_context>' not in writer and 'people_background' not in review
     if expected:
         ctx = json.loads(writer.split('<people_context>')[1].split('</people_context>')[0])
-        assert ctx['peers'][0]['name'] == '小帆'
+        assert ctx.get('peers', []) == ([] if compact else [dict(name='小帆', wiki_cards=[])])
         assert [a['term'] for a in ctx['group_addresses']] == expected
         assert '橘子' not in writer
         assert '称呼' in calls['review_messages'][0][0]['content']
     seen = [a['term'] for a in review.get('people_background', []) if a['kind'] == 'group_address']
     assert seen == (['橘子'] if expected else [])
-    assert '石头' not in writer and '石头' not in str(review.get('people_background'))
+    assert '石头：散会了' in writer and '石头' not in str(review.get('people_background'))
+    assert ('speaker_identity' in review) == compact
+
+
+@pytest.mark.parametrize('kind', ['group', 'private'])
+@pytest.mark.parametrize('matched', [False, True])
+@pytest.mark.parametrize('view', ['address-v4', 'address-v5'])
+def test_reviewer_knows_draft_author_independently_of_peer_material(env, monkeypatch, kind, matched, view):
+    from src.generator.context import persona
+    _, config, calls, raw = _setup_harness(
+        env, monkeypatch, kind, runtime_target=reply_policy._implementation(), peer_view=view,
+        context_text=[('小溪也报名了吗', False)], first_replies=('我报了',))
+    config['self_name'] = '小溪'
+    write_json(env.gdir / 'config.json', config)
+    raw['kind'] = 'observed'
+    monkeypatch.setattr('src.data.online.time.time', lambda: 1700000500)
+    raw['context'][0].update(sender='晚风', timestamp=1700000000, time_basis='first_observed')
+    live = DraftRuntime('draft-test', generator_ref='g-0001')
+    live.generator._builder._persona = '\n'.join(k for k, _ in persona._CLEAN_PERSONA_REPLACEMENTS)
+    relation = dict(text='同一支球队', source='合成资料')
+    hit = (dict(status='hit', account='peer', profile=dict(addresses=[], relations=[relation], pairs=[]))
+           if matched else dict(status='unknown_speaker'))
+    try:
+        live.generator.pipeline.bind_sources(peer_lookup=lambda *a, **kw: hit)
+        live.draft(dict(request_id='self-name', input=raw))
+    finally:
+        live.close()
+    system, payload = calls['review_messages'][0]
+    body = json.loads(payload['content'])
+    assert '你是小溪' in calls['writer_systems'][0]
+    assert body['speaker_identity'] == dict(self_name='小溪')
+    assert 'speaker_identity.self_name' in system['content']
+    assert (relation['text'] in calls['writer_users'][0]) == matched
+    assert [p['wiki_cards'] for p in body.get('people_background', [])] == ([[relation]] if matched else [])
+    assert body['conversation']['context'][-1]['sender'] == '晚风'
 
 
 def test_address_profile_resolves_even_without_topic_overlap():
