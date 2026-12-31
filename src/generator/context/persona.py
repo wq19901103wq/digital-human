@@ -509,6 +509,12 @@ class PersonaPromptBuilder:
             unread = (f'[{_stamp(ctx_recent[-1])}] ' + raw_u) if ctx_recent else raw_u
 
         from .peer import style_context
+        hint = draft_material.get('scene_hint')
+        scene_text = ''
+        if hint:
+            scene_text = '接话参考，以当前原话为准。' + hint['scene'] + '\n用意推测：' + hint['intent']
+            if hint.get('missing'):
+                scene_text += '\n尚未查明：' + hint['missing']
         if draft_material.get('priority'):
             rules = [f'你是{name or "本人"}。读完当前聊天，分清发言人、引用对象和你刚说过的话，只接 unread 里的消息。'
                      if target_line else '当前没有新的对方发言。',
@@ -526,6 +532,8 @@ class PersonaPromptBuilder:
                 sections.append('过往示例，只参考口气\n' + examples_text)
             if background := priority_materials(dict(draft_material, people_context=people), compact=compact):
                 sections.append('相关背景\n' + background)
+            if scene_text:
+                sections.append(scene_text)
             sections.append(f'当前聊天（上海时间，观察指首次看到）\n<history>\n{history}\n</history>')
             if target_line:
                 sections.append(f'<unread>\n{unread}\n</unread>')
@@ -541,6 +549,8 @@ class PersonaPromptBuilder:
             user_parts.append(examples_text)
         if not adjacent and not target_last:
             user_parts.append(f'<unread>\n{unread}\n</unread>')
+        if scene_text:
+            user_parts.append(scene_text)
         materials = draft_material.get('materials') or {}
         data_obj = {'records': materials.get('records') or []}
         tgt = materials.get('target') or {}

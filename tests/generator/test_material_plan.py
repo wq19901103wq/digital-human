@@ -125,3 +125,53 @@ def test_observed_wiki_without_message_ids_does_not_scan_chat():
         assert WikiLibrary._case(lib, case).context == ()
     finally:
         online._active.reset(token)
+
+
+@pytest.mark.parametrize('kind', ['group', 'private'])
+@pytest.mark.parametrize('view,ships', [('address-v3', False), ('scene-v4', True)])
+def test_scene_delivery_to_writer_and_review(env, monkeypatch, kind, view, ships):
+    from src.generator.context import persona
+    _, cfg, calls, raw = _setup_harness(
+        env, monkeypatch, kind, runtime_target=reply_policy._implementation(),
+        context_text=[('我的保温杯忘带了', False)])
+    cfg['reply_pipeline'].update(material_plan='scene', peer_view=view)
+    write_json(env.gdir / 'config.json', cfg)
+    raw['kind'] = 'observed'
+    raw['context'][0].update(sender='小南', timestamp=1700000000, time_basis='first_observed')
+    monkeypatch.setattr(online.time, 'time', lambda: 1700000500)
+    calls['lookup_plan'] = dict(scene='小南说忘了带保温杯', intent='说自己的疏忽', history=True, web='')
+    calls['topic'] = '忘记保温杯'
+    exchange = dict(peer='保温杯在哪', me='落车上啦', source='sample')
+    address = dict(term='小南', name='南风', source='group')
+
+    def lookup(case, speaker, *, scene):
+        assert scene and speaker == '小南'
+        return dict(status='hit', account='a', profile=dict(
+            relations=[], addresses=[address] if kind == 'group' else [], pairs=[
+                dict(ts=1700000000, card=dict(exchange, me='同时刻')),
+                dict(ts=1699999000, card=dict(exchange, peer='上课迟到了', me='保温杯')),
+                dict(ts=1699998000, card=exchange)]))
+
+    original = agent.MaterialAgent.ask
+    def gap(self, stage, *args):
+        if stage == 'investigate':
+            return dict(action='gap', primary='', extra='', why='不清楚落在哪里')
+        return original(self, stage, *args)
+
+    monkeypatch.setattr(agent.MaterialAgent, 'ask', gap)
+    live = DraftRuntime('draft-test', generator_ref='g-0001')
+    live.generator._builder._persona = '\n'.join(k for k, _ in persona._CLEAN_PERSONA_REPLACEMENTS)
+    try:
+        live.generator.pipeline.bind_sources(peer_lookup=lookup)
+        live.draft(dict(request_id='bound', input=raw))
+    finally:
+        live.close()
+    writer = calls['writer_users'][0]
+    review = json.loads(calls['review_messages'][0][-1]['content'])
+    context = json.loads(writer.split('<people_context>')[1].split('</people_context>')[0]) if '<people_context>' in writer else {}
+    expected = [exchange] if ships else []
+    assert context['peers'][0]['wiki_cards'] == review['people_background'][0]['wiki_cards'] == expected
+    assert context.get('group_addresses', []) == ([address] if kind == 'group' else [])
+    for hint in ('小南说忘了带保温杯', '说自己的疏忽', '不清楚落在哪里'):
+        assert (hint in writer) == ships
+        assert hint not in str(review)

@@ -427,6 +427,8 @@ class AdaptiveMaterialAgent(MaterialAgent):
         planned = mode in ('planned', 'scene')
         if mode == 'scene' and not target['is_self']:
             ctx.update(scene=focus['scene'], intent=focus['intent'])
+            if self.cfg.get('scene_delivery'):
+                t_body['scene_hint'] = dict(scene=focus['scene'], intent=focus['intent'])
         quality_fixes = bool(self.cfg.get('quality_fixes'))
         if self.aligned:
             query = (clean_turn_text(query) or focus['topic']) if quality_fixes else turn_text(query)
@@ -522,10 +524,17 @@ class AdaptiveMaterialAgent(MaterialAgent):
                                        '可用可靠的连续原句搜索出处。不要把相同台词当作人物身份的证明。')
                     if planned:
                         prompt += PLAN_FOLLOWUP
+                        if self.cfg.get('scene_delivery'):
+                            prompt += SCENE_EVIDENCE
                     decision = self.ask('investigate', prompt, dict(**ctx, steps=steps), valid, until)
                 action = decision['action']
                 if action in ('enough', 'gap'):
                     status = action
+                    if self.cfg.get('scene_delivery'):
+                        gap = decision.get('missing') or (decision.get('why') if action == 'gap' else '')
+                        if isinstance(gap, str) and gap.strip():
+                            t_body['scene_hint']['missing'] = gap.strip()
+                            status = 'gap'
                     if self.distilled:
                         kept = self.handoff(ctx, pool, until, pick=decision if planned else None)
                         break
@@ -639,6 +648,15 @@ class AdaptiveMaterialAgent(MaterialAgent):
                                    topic=focus['topic']), keep=kept)
         return dict(prompt=t_body, binding={'D': binding}), chosen
 
+SCENE_EVIDENCE = """
+先核对聊天真正缺的那条信息。只有相邻概念时换个角度找，有希望的原文可继续读。
+结束时加 missing 字段，用一句话写还没证实的关键点，有缺口用 gap 并保留有用证据，已解决填空串。"""
+
+SCENE_PEER = """
+以 target 发言人为主语，分清其原话与后来自己的回应，保留否定和假设。
+增加 peer_terms 数组，给出适合查此人过往相似互动的具体情境短语，可换用口语近义说法。
+不单用人名、泛称或语气词。没有值得参考的往事时留空数组。"""
+
 SCENE_CONTEXT = """
 选定 target 后，先看前后谁在接谁、语气和话头有什么变化。增加两个短字段：
 scene 写此刻在发生什么互动，intent 写这句话在做什么、说给谁听。用自己的话，允许多重用意。
@@ -733,10 +751,13 @@ class TurnMaterialAgent(AdaptiveMaterialAgent):
         planned = mode in ('planned', 'scene')
         if mode == 'scene':
             prompt += self.prompts.get('scene_context', SCENE_CONTEXT)
+            if self.cfg.get('scene_delivery'):
+                prompt += SCENE_PEER
         if planned:
             prompt += PLAN_SOURCES
         v = self.ask('focus', prompt, data, lambda d: (
             (mode != 'scene' or all(isinstance(d.get(k), str) and d[k].strip() for k in ('scene', 'intent')))
+            and (not self.cfg.get('scene_delivery') or isinstance(d.get('peer_terms', []), list))
             and (not planned or (isinstance(d.get('history'), bool)
                              and isinstance(d.get('web'), str) and len(d['web']) <= 240))
             and type(d.get('target')) is int and d['target'] in choices

@@ -19,20 +19,27 @@ def select_peer(hit, case, parts, *, view='scene-v1'):
     # A nearby mention can name someone other than the selected sender.
     nearby = '\n'.join(m['text'] for m in messages[max(0, target - 4):target - 1])
     facts = [r['data'].get('text', '') for r in parts['materials']['records'] if r['source'] == 'wiki']
-    if view == 'address-v3':
+    delivery = view == 'scene-v4'
+    if view == 'address-v3' or delivery:
         speaker = messages[target - 1]['sender']
         book = profile['addresses']
         parts['address_book'] = book
         addresses = [a for a in book if speaker in (a['term'], a['name'])
                      or a['term'] in nearby or a['term'] in query]
-        return dict(status='hit', account=hit['account'], cards=profile['relations'],
-                    group_addresses=addresses, selection=dict(target=target, speaker=speaker))
-    addresses = [a for a in profile['addresses'] if (a['term'] in nearby or a['term'] in query)
-                 and not any(a['term'] + '指' + a['name'] in text for text in facts)]
+        if not delivery:
+            return dict(status='hit', account=hit['account'], cards=profile['relations'],
+                        group_addresses=addresses, selection=dict(target=target, speaker=speaker))
+    else:
+        addresses = [a for a in profile['addresses'] if (a['term'] in nearby or a['term'] in query)
+                     and not any(a['term'] + '指' + a['name'] in text for text in facts)]
     cards = [c for c in profile['relations'] if c['text'] not in facts]
     anchors = {s.casefold() for s in focus.get('anchors', []) if isinstance(s, str) and len(s) >= 2 and s in query}
     topical = view == 'topic-v2'
-    if topical:
+    if delivery:
+        terms = focus.get('peer_terms', [])
+        anchors = {t.casefold() for t in terms if isinstance(t, str) and len(t.strip()) >= 2}
+        phrases = _phrases(turn_text(messages[target - 1]['text'])) & _phrases(focus['scene'] + '\n' + focus['intent'])
+    elif topical:
         phrases = _phrases(turn_text(messages[target - 1]['text'])) & _phrases(focus['topic'])
     else:
         phrases = _phrases(query)
@@ -41,7 +48,7 @@ def select_peer(hit, case, parts, *, view='scene-v1'):
         if pair['ts'] >= case['input_cutoff']['timestamp']:
             continue
         card = pair['card']
-        text = (card['peer'] + '\n' + card['me']).casefold()
+        text = (card['peer'] if delivery else card['peer'] + '\n' + card['me']).casefold()
         named = {a for a in anchors if a in text}
         if topical and anchors and not named:
             continue
@@ -53,7 +60,7 @@ def select_peer(hit, case, parts, *, view='scene-v1'):
             best, chosen, matches = score, card, overlap
     if chosen:
         cards.append(chosen)
-    return dict(status='hit' if cards or addresses else 'empty', account=hit['account'], cards=cards,
+    return dict(status='hit' if delivery or cards or addresses else 'empty', account=hit['account'], cards=cards,
                 group_addresses=addresses,
                 selection=dict(target=target, related=focus['related'], pairs=len(profile['pairs']),
                                matched=sorted(matches), selected=chosen and chosen['source']))
