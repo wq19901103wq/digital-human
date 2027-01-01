@@ -466,10 +466,9 @@ class ReplyGenerator:
                 candidates = retriever.retrieve(query=query_text, context_logic=logic, **retrieval)
                 if scene_examples:
                     max_shots, budget = 3, None
-                    rows, ranked = logic.rank(focused, candidates, max_shots,
+                    rows, ranked = logic.rank(focused, candidates, len(candidates),
                                               chat_id=case.get('source_chat_id'), group=is_group)
-                    if focus.get('subscene'):
-                        example_filter(focused, rows)
+                    rows = example_filter(focused, rows, max_shots) if focus.get('subscene') else rows[:max_shots]
                 elif is_group and self.pipeline.direct_group_examples:
                     max_shots, budget = 3, None
                     rows, ranked = logic.rank(focused, candidates, max_shots)

@@ -46,9 +46,11 @@ _COMPACT_ADDRESS_RUNTIME = 'dadb745d415b5fb33765197179b0fca1637a2e0145a5f3ae165e
 _REPLY_ADDRESS_RUNTIME = '2e49f82e8ca3beb16b9d4803f5383987711c4b8d54d45703393f1445bf452150'
 _SCENE_EXAMPLE_RUNTIME = '96a6c8a5554d54c3d4d4b0a02a9e0ccdbe4d1c44c253c5b996c9625d71cf85bf'
 _WRITER_CONTEXT_RUNTIME = '35b50095de135ff5636c40362202c23f782e064a234a2759b2195b59c92f0137'
-_WRITER_CONTEXT_RUNTIMES = (_WRITER_CONTEXT_RUNTIME,)
+_INTERACTION_RUNTIME = 'dc00f5c11e1e9798b30ef4d08f4b25e8b457f7ba2bc2bc50df4601059e1f6252'
+_INTERACTION_CONTEXT_RUNTIME = 'c141c67590b9afa0675ced5fe3b4db3ba8b656511c3632992d069e999ac71146'
+_WRITER_CONTEXT_RUNTIMES = (_INTERACTION_CONTEXT_RUNTIME, _WRITER_CONTEXT_RUNTIME)
 _WRITER_CONTEXT_MESSAGES = 20
-_SCENE_EXAMPLE_RUNTIMES = (*_WRITER_CONTEXT_RUNTIMES, _SCENE_EXAMPLE_RUNTIME)
+_SCENE_EXAMPLE_RUNTIMES = (*_WRITER_CONTEXT_RUNTIMES, _INTERACTION_RUNTIME, _SCENE_EXAMPLE_RUNTIME)
 _REPLY_ADDRESS_RUNTIMES = (*_SCENE_EXAMPLE_RUNTIMES, _REPLY_ADDRESS_RUNTIME)
 _ADDRESS_RUNTIMES = (*_REPLY_ADDRESS_RUNTIMES, _COMPACT_ADDRESS_RUNTIME, _NEED_RUNTIME, _DELIVERY_RUNTIME, _ADDRESS_RUNTIME)
 _SCENE_PLAN_RUNTIMES = (*_ADDRESS_RUNTIMES, _SCENE_PROMPT_RUNTIME, _SCENE_PLAN_RUNTIME)
@@ -289,7 +291,7 @@ def resolve(config, settings, *, initializing=False):
     if (policy.get('schema') != 1 or set(policy) - {'schema', 'judge', 'edit_chats', 'memory',
             'group', 'private', 'phrases', 'private_history', 'sender_history',
             'runtime_sha256', 'environment_sha256', 'retrieval_provider', 'material_agent', 'first_draft',
-            'writer_layout', 'peer_view', 'material_plan', 'scene_examples_before', 'writer_context_messages'}
+            'writer_layout', 'peer_view', 'material_plan', 'scene_examples_before', 'writer_context_messages', 'example_rank'}
             or policy.get('runtime_sha256') != runtime
             or policy.get('environment_sha256') != environment
             or not {'max_shots_per_case', 'shots_char_budget'} <= config.keys()):
@@ -300,6 +302,10 @@ def resolve(config, settings, *, initializing=False):
             or type(policy['scene_examples_before']) is not int or policy['scene_examples_before'] <= 0
             or 'writer_layout' in policy or 'material_plan' in policy):
         raise ConfigError('分层场景示例需要对应的生成版本、原版布局和真人历史截止时间')
+    if 'example_rank' in policy and (
+            runtime not in (_INTERACTION_RUNTIME, _INTERACTION_CONTEXT_RUNTIME)
+            or 'scene_examples_before' not in policy or policy['example_rank'] != 'interaction-v1'):
+        raise ConfigError('接话方式排序需要对应的场景示例配置和运行版本')
     if 'material_plan' in policy and (
             runtime not in _PLAN_RUNTIMES or policy.get('material_agent') != 'adaptive-v4'
             or policy['material_plan'] not in ('parallel', 'planned', 'scene')

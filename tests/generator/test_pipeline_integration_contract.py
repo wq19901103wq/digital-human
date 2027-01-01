@@ -76,7 +76,8 @@ def _setup_harness(env, monkeypatch, kind='private', *, first_replies=('好滴',
     runtime_target = runtime_target or reply_policy._VOICE_V7_RUNTIME
     if runtime_target != reply_policy._implementation():
         config['reply_pipeline']['runtime_sha256'] = runtime_target
-        config['reply_pipeline'].pop('writer_context_messages', None)
+        if runtime_target not in reply_policy._WRITER_CONTEXT_RUNTIMES:
+            config['reply_pipeline'].pop('writer_context_messages', None)
     assert config['reply_pipeline']['runtime_sha256'] == runtime_target
     write_json(env.gdir / 'config.json', config)
 
@@ -126,6 +127,9 @@ def _setup_harness(env, monkeypatch, kind='private', *, first_replies=('好滴',
                 calls['focus_prompt'] = system
                 return json.dumps(dict(target=t, related=[], topic=calls.get('topic', '合成话题'), anchors=[], wiki=calls.get('wiki_query', ''), **calls.get('lookup_plan', {})),
                                   ensure_ascii=False)
+            if isinstance(udata, dict) and 'exchanges' in udata:
+                calls['match_request'] = udata
+                return json.dumps(dict(direct=[5, 3], partial=[4], why='相同接法'))
             if isinstance(udata, dict) and 'examples' in udata:
                 if 'subscene' in udata:
                     calls['scene_request'] = udata
@@ -1247,7 +1251,8 @@ def test_frozen_writer_window_cannot_silently_revert(env, monkeypatch, window):
 
 @pytest.mark.parametrize('version,limit', [
     ('writer', 8), ('context-window', 20), ('adjacent-unread', 7),
-    ('address-v3', 8), ('address-v5', 8), ('scene-example', 8), ('current', 20)])
+    ('address-v3', 8), ('address-v5', 8), ('scene-example', 8), ('interaction', 8),
+    ('writer-context', 20), ('current', 20)])
 @pytest.mark.parametrize('kind', ['private', 'group'])
 def test_writer_history_and_example_turns(env, monkeypatch, version, limit, kind):
     from src.generator.context import persona
@@ -1256,11 +1261,12 @@ def test_writer_history_and_example_turns(env, monkeypatch, version, limit, kind
     runtime = {'writer': reply_policy._WRITER_RUNTIME, 'context-window': reply_policy._CONTEXT_WINDOW_RUNTIME,
                'address-v3': reply_policy._ADDRESS_RUNTIME, 'address-v5': reply_policy._REPLY_ADDRESS_RUNTIME,
                'scene-example': reply_policy._SCENE_EXAMPLE_RUNTIME, 'current': reply_policy._implementation(),
+               'interaction': reply_policy._INTERACTION_RUNTIME, 'writer-context': reply_policy._WRITER_CONTEXT_RUNTIME,
                'adjacent-unread': reply_policy._HISTORY_UNREAD_RUNTIME}[version]
     _, cfg, calls, raw = _setup_harness(
         env, monkeypatch, kind=kind, runtime_target=runtime,
         peer_view='address-v3' if version == 'address-v3' else (
-            'address-v5' if version in ('address-v5', 'scene-example', 'current') else None),
+            'address-v5' if version in ('address-v5', 'scene-example', 'interaction', 'writer-context', 'current') else None),
         context_text=[(f'近况第{i}句', False) for i in range(23)] + [('刚补充过', True)])
     example = dict(id='sample', context_messages=[
         dict(sender=name, is_self=name == '我', text=text)
@@ -1608,18 +1614,23 @@ def test_address_profile_resolves_even_without_topic_overlap():
 
 
 @pytest.mark.parametrize('kind', ['group', 'private'])
-@pytest.mark.parametrize('mode', ['baseline', 'supported', 'no_match', 'empty'])
+@pytest.mark.parametrize('mode', ['baseline', 'supported', 'no_match', 'empty', 'interaction', 'combined'])
 def test_scene_method_uses_ranked_human_examples(env, monkeypatch, kind, mode):
     from src.generator.context import persona
     from src.generator.fewshot.session import RecallSession
 
     enabled = mode != 'baseline'
+    by_interaction = mode in ('interaction', 'combined')
+    runtime = {'baseline': reply_policy._REPLY_ADDRESS_RUNTIME, 'interaction': reply_policy._INTERACTION_RUNTIME,
+               'supported': reply_policy._SCENE_EXAMPLE_RUNTIME}.get(mode, reply_policy._implementation())
     _, cfg, calls, raw = _setup_harness(
         env, monkeypatch, kind, peer_view='address-v5',
-        runtime_target=reply_policy._implementation() if enabled else reply_policy._REPLY_ADDRESS_RUNTIME,
+        runtime_target=runtime,
         context_text=[('轮到我上场啦', False)])
     if enabled:
         cfg['reply_pipeline']['scene_examples_before'] = 1650000000
+        if by_interaction:
+            cfg['reply_pipeline']['example_rank'] = 'interaction-v1'
         write_json(env.gdir / 'config.json', cfg)
         calls['lookup_plan'] = dict(scene='分享', subscene='临场报信', why='即将上场')
     raw['kind'] = 'observed'
@@ -1645,10 +1656,17 @@ def test_scene_method_uses_ranked_human_examples(env, monkeypatch, kind, mode):
     assert ('subscene' in calls['focus_prompt']) == enabled
     assert ('分享 → 临场报信' in writer) == enabled
     assert ('简短鼓劲' in writer) == (mode == 'supported')
-    assert ('scene_request' in calls) == (mode in ('supported', 'no_match'))
+    assert ('scene_request' in calls) == (mode in ('supported', 'no_match') or by_interaction)
     if 'scene_request' in calls:
         assert len(calls['scene_request']['examples']) == writer.count('本人当时回复：') == 3
         assert '前文1' not in writer and '前文2' in writer
-        assert '加油2' in writer and '加油3' not in writer
+        if by_interaction:
+            assert len(calls['match_request']['exchanges']) == 5
+            assert [x['reply'] for x in calls['scene_request']['examples']] == [['加油2'], ['加油4'], ['加油3']]
+            assert writer.index('加油2') < writer.index('加油4') < writer.index('加油3')
+            assert '加油0' not in writer and '加油1' not in writer
+        else:
+            assert 'match_request' not in calls
+            assert '加油2' in writer and '加油3' not in writer
     if mode == 'empty':
         assert '本人当时回复：' not in writer

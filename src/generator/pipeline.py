@@ -261,7 +261,7 @@ class ReplyPipeline:
             gen._check_request_sources(constraints)
             model = cfg['model']
             if self.review_repair and (agent.model_stage in ('focus', 'investigate', 'filter', 'brief')
-                                       or (cfg.get('scene_examples') and agent.model_stage == 'examples')):
+                                       or (cfg.get('scene_examples') and agent.model_stage in ('examples', 'match_examples'))):
                 model = cfg.get('material_model', model)
             return ChatClient(settings, dict(model, timeout_seconds=timeout)).chat(turns, json_mode=True)
 
@@ -321,7 +321,13 @@ class ReplyPipeline:
                 parts['materials'].pop('last_self_question', None)
                 parts['last_self_question'] = agent.last_self_question
             if cfg.get('scene_examples'):
-                parts['example_filter'] = lambda ctx, rows: agent.describe_examples(ctx, rows, parts, deadline)
+                def by_scene(ctx, rows, count):
+                    if self.policy.get('example_rank') and len(rows) > count:
+                        rows = agent.rank_exchanges(ctx, rows, parts['focus'], deadline)
+                    selected = rows[:count]
+                    agent.describe_examples(ctx, selected, parts, deadline)
+                    return selected
+                parts['example_filter'] = by_scene
             else:
                 parts['example_filter'] = lambda *args: agent.choose_examples(*args, deadline=deadline)
         if self.people_wiki:
