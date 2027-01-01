@@ -45,7 +45,11 @@ _NEED_RUNTIME = '96c3d0aa951d29e762aa2b5984ed90d25e319bc89855b505838eef8b8af85da
 _COMPACT_ADDRESS_RUNTIME = 'dadb745d415b5fb33765197179b0fca1637a2e0145a5f3ae165efd50acb9c9d7'
 _REPLY_ADDRESS_RUNTIME = '2e49f82e8ca3beb16b9d4803f5383987711c4b8d54d45703393f1445bf452150'
 _SCENE_EXAMPLE_RUNTIME = '96a6c8a5554d54c3d4d4b0a02a9e0ccdbe4d1c44c253c5b996c9625d71cf85bf'
-_REPLY_ADDRESS_RUNTIMES = (_SCENE_EXAMPLE_RUNTIME, _REPLY_ADDRESS_RUNTIME)
+_WRITER_CONTEXT_RUNTIME = '35b50095de135ff5636c40362202c23f782e064a234a2759b2195b59c92f0137'
+_WRITER_CONTEXT_RUNTIMES = (_WRITER_CONTEXT_RUNTIME,)
+_WRITER_CONTEXT_MESSAGES = 20
+_SCENE_EXAMPLE_RUNTIMES = (*_WRITER_CONTEXT_RUNTIMES, _SCENE_EXAMPLE_RUNTIME)
+_REPLY_ADDRESS_RUNTIMES = (*_SCENE_EXAMPLE_RUNTIMES, _REPLY_ADDRESS_RUNTIME)
 _ADDRESS_RUNTIMES = (*_REPLY_ADDRESS_RUNTIMES, _COMPACT_ADDRESS_RUNTIME, _NEED_RUNTIME, _DELIVERY_RUNTIME, _ADDRESS_RUNTIME)
 _SCENE_PLAN_RUNTIMES = (*_ADDRESS_RUNTIMES, _SCENE_PROMPT_RUNTIME, _SCENE_PLAN_RUNTIME)
 _PLAN_RUNTIMES = (*_SCENE_PLAN_RUNTIMES, _PLAN_RUNTIME)
@@ -169,6 +173,23 @@ def from_instance(base):
     return policy
 
 
+def short_private_examples(policy):
+    return policy.get('material_agent') == 'adaptive-v4' and (
+        policy['runtime_sha256'] in (_CONTEXT_WINDOW_RUNTIME, _PEER_WINDOW_RUNTIME) or 'material_plan' in policy)
+
+
+def writer_context_messages(policy):
+    if policy['runtime_sha256'] in _WRITER_CONTEXT_RUNTIMES and policy.get('material_agent') == 'adaptive-v4':
+        window = policy.get('writer_context_messages')
+        if type(window) is not int or window != _WRITER_CONTEXT_MESSAGES:
+            raise ConfigError('写稿上文窗口应为 20 条')
+        return window
+    if 'writer_context_messages' in policy:
+        raise ConfigError('写稿上文窗口与生成器版本不匹配')
+    # Before the window was frozen explicitly it shared the private example switch.
+    return 20 if short_private_examples(policy) else 8
+
+
 def freeze(config, settings=None):
     if 'reply_pipeline' not in config:
         return config
@@ -254,6 +275,8 @@ def resolve(config, settings, *, initializing=False):
             raise ConfigError('首稿模型需要兼容的单稿流水线与已冻结的写稿客户端')
     if initializing:
         policy.update(runtime_sha256=runtime, environment_sha256=environment)
+        if policy.get('material_agent') == 'adaptive-v4':
+            policy.setdefault('writer_context_messages', _WRITER_CONTEXT_MESSAGES)
     if 'retrieval_provider' in policy:
         if policy['retrieval_provider'] != kimi_web.PROVIDER or (
                 'material_agent' not in policy and not any('prompts' in policy.get(kind, {}) for kind in ('group', 'private'))):
@@ -266,13 +289,14 @@ def resolve(config, settings, *, initializing=False):
     if (policy.get('schema') != 1 or set(policy) - {'schema', 'judge', 'edit_chats', 'memory',
             'group', 'private', 'phrases', 'private_history', 'sender_history',
             'runtime_sha256', 'environment_sha256', 'retrieval_provider', 'material_agent', 'first_draft',
-            'writer_layout', 'peer_view', 'material_plan', 'scene_examples_before'}
+            'writer_layout', 'peer_view', 'material_plan', 'scene_examples_before', 'writer_context_messages'}
             or policy.get('runtime_sha256') != runtime
             or policy.get('environment_sha256') != environment
             or not {'max_shots_per_case', 'shots_char_budget'} <= config.keys()):
         raise ConfigError('回复流水线版本、运行代码或模型设置与冻结配置不一致')
+    writer_context_messages(policy)
     if 'scene_examples_before' in policy and (
-            runtime != _SCENE_EXAMPLE_RUNTIME or policy.get('material_agent') != 'adaptive-v4'
+            runtime not in _SCENE_EXAMPLE_RUNTIMES or policy.get('material_agent') != 'adaptive-v4'
             or type(policy['scene_examples_before']) is not int or policy['scene_examples_before'] <= 0
             or 'writer_layout' in policy or 'material_plan' in policy):
         raise ConfigError('分层场景示例需要对应的生成版本、原版布局和真人历史截止时间')

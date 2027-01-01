@@ -468,6 +468,7 @@ def test_adaptive_materials_reach_first_draft_in_both_entry_points(env, monkeypa
     config['retriever'] = dict(enabled=True, context_logic={})
     config = reply_policy.freeze(config)
     config['reply_pipeline']['runtime_sha256'] = reply_policy._QUALITY_QUESTION_RUNTIME
+    config['reply_pipeline'].pop('writer_context_messages', None)
     write_json(env.gdir / 'config.json', config)
     case = source.roles['development'][0]
     raw = dict(kind='messages', **{key: case[key] for key in ('chat_name', 'chat_type', 'context', 'source_chat_id')})
@@ -581,6 +582,7 @@ def test_reviewable_drafts_must_pass_both_reviews(env, monkeypatch, kind, failur
     config['retriever'] = dict(enabled=True, context_logic={})
     config = reply_policy.freeze(config)
     config['reply_pipeline']['runtime_sha256'] = reply_policy._QUALITY_QUESTION_RUNTIME
+    config['reply_pipeline'].pop('writer_context_messages')
     write_json(env.gdir / 'config.json', config)
     case = source.roles['development'][0]
     raw = dict(kind='messages', **{k: case[k] for k in ('chat_name', 'chat_type', 'context', 'source_chat_id')})
@@ -688,10 +690,13 @@ def test_direct_group_examples_only_for_new_group(env, monkeypatch, kind, frozen
     source, config = setup_version(env, monkeypatch, kind, multi=True, web=True)
     policy = config['reply_pipeline']
     policy.update(material_agent='adaptive-v4', group=policy['private'])
+    config['retriever'] = dict(enabled=True, context_logic={})
     if frozen:
         policy['runtime_sha256'] = frozen
+    else:
+        policy.pop('runtime_sha256')
+        config = reply_policy.freeze(config)
     use_filter = kind == 'private' or frozen == reply_policy._PRE_TOP3_RUNTIME
-    config['retriever'] = dict(enabled=True, context_logic={})
     case = source.roles['development'][0]
     history = [dict(sender=name, is_self=False, text=t) for name, t in [
         ('甲', '旧话题'), ('乙', '前文一'), ('丙', '前文二'), ('甲', '很长的上文' * 1100), ('甲', '连发')]]

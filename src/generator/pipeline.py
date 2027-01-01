@@ -21,9 +21,10 @@ from .context import kimi_web
 from .group_strategy import GroupStrategyEngine
 from .private_strategy import PrivateStrategyRunner
 from .reply_policy import (_DIRECT_V3_RUNTIMES, _DIRECT_V3_SECOND_RUNTIME, _FULL_TOP3_RUNTIME, _PEOPLE_WIKI_RUNTIMES,
-                           _BOUND_RUNTIME, _CONTEXT_WINDOW_RUNTIME, _PEER_RUNTIME, _PEER_WINDOW_RUNTIME, _LOCAL_WIKI_RUNTIMES, _NAMED_WIKI_RUNTIMES, _RHYTHM_RUNTIME, _PRE_TITLE_RUNTIME, _PRE_TOP3_RUNTIME, _RECOVERY_RUNTIME, _RETRIEVAL_RUNTIME,
+                           _BOUND_RUNTIME, _PEER_RUNTIME, _LOCAL_WIKI_RUNTIMES, _NAMED_WIKI_RUNTIMES, _RHYTHM_RUNTIME, _PRE_TITLE_RUNTIME, _PRE_TOP3_RUNTIME, _RECOVERY_RUNTIME, _RETRIEVAL_RUNTIME,
                            _REVIEW_REPAIR_RUNTIMES, _RHYTHM_V4_RUNTIMES, _THREE_TURN_RUNTIMES, _VOICE_V5_RUNTIME,
-                           _VOICE_V6_RUNTIME, _VOICE_V7_RUNTIME, _HISTORY_UNREAD_RUNTIME, resolve)
+                           _VOICE_V6_RUNTIME, _VOICE_V7_RUNTIME, _HISTORY_UNREAD_RUNTIME, resolve,
+                           short_private_examples, writer_context_messages)
 from .strategy_history import StrategyHistory
 
 _logger = logging.getLogger(__name__)
@@ -145,8 +146,10 @@ class ReplyPipeline:
         mode = self.policy.get('material_agent')
         runtime = self.policy['runtime_sha256']
         self.recover = mode == 'adaptive-v4'
-        self.expanded_context = self.recover and (
-            runtime in (_CONTEXT_WINDOW_RUNTIME, _PEER_WINDOW_RUNTIME) or 'material_plan' in self.policy)
+        self.short_private_examples = short_private_examples(self.policy)
+        self.writer_context_messages = writer_context_messages(self.policy)
+        if 'writer_context_messages' in self.policy:
+            self.binding['writer_context_messages'] = self.writer_context_messages
         self.short_group_examples = self.recover and runtime in _THREE_TURN_RUNTIMES
         self.review_repair = self.recover and runtime in _REVIEW_REPAIR_RUNTIMES
         self.direct_v3 = self.review_repair and runtime in _DIRECT_V3_RUNTIMES
@@ -225,8 +228,8 @@ class ReplyPipeline:
             elif self.orig_clean:
                 cfg['direct_v3'] = True
                 parts['orig_clean'] = True
-                if self.expanded_context:
-                    parts['expanded_context'] = True
+                parts['writer_context_messages'] = self.writer_context_messages
+                if 'material_plan' in self.policy:
                     cfg['material_plan'] = self.policy.get('material_plan')
                     cfg['scene_delivery'] = self.policy.get('peer_view') in ('scene-v4', 'scene-v5')
                     cfg['scene_need'] = self.policy.get('peer_view') == 'scene-v5'

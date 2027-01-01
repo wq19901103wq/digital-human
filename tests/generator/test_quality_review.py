@@ -262,6 +262,7 @@ def test_review_repair_end_to_end_and_threshold_alignment(env, monkeypatch, kind
     config['retriever'] = dict(enabled=True, context_logic={})
     config = reply_policy.freeze(config)
     config['reply_pipeline']['runtime_sha256'] = reply_policy._QUALITY_QUESTION_RUNTIME
+    config['reply_pipeline'].pop('writer_context_messages')
     write_json(env.gdir / 'config.json', config)
     case = source.roles['development'][0]
     raw = dict(kind='messages', **{k: case[k] for k in ('chat_name', 'chat_type', 'context', 'source_chat_id')})

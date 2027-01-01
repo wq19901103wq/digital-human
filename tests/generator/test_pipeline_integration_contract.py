@@ -76,6 +76,7 @@ def _setup_harness(env, monkeypatch, kind='private', *, first_replies=('好滴',
     runtime_target = runtime_target or reply_policy._VOICE_V7_RUNTIME
     if runtime_target != reply_policy._implementation():
         config['reply_pipeline']['runtime_sha256'] = runtime_target
+        config['reply_pipeline'].pop('writer_context_messages', None)
     assert config['reply_pipeline']['runtime_sha256'] == runtime_target
     write_json(env.gdir / 'config.json', config)
 
@@ -175,6 +176,7 @@ def _setup_harness(env, monkeypatch, kind='private', *, first_replies=('好滴',
 
     def worker(self, command, payload, *, timeout):
         draft_list = tuple(payload['states'][0]['draft'])
+        calls['judge_messages'] = payload['states'][0]['messages']
         calls['pointwise_drafts'].append(draft_list)
         s = score_map.get(draft_list, default_score)
         logit = math.log(s / (1 - s))
@@ -1150,7 +1152,8 @@ def test_single_codex_writer_in_live_pipeline(env, monkeypatch, kind, outcome, l
             )
 
     _, config, calls, raw = _setup_harness(
-        env, monkeypatch, kind, review_hook=review, default_score=0.01 if outcome == 'block' else 0.8
+        env, monkeypatch, kind, review_hook=review, default_score=0.01 if outcome == 'block' else 0.8,
+        context_text=[(f'合成近况{i}', False) for i in range(21)] if outcome == 'allow' else None,
     )
     policy = config['reply_pipeline']
     policy.pop('runtime_sha256')
@@ -1172,6 +1175,7 @@ def test_single_codex_writer_in_live_pipeline(env, monkeypatch, kind, outcome, l
     live.generator._builder._persona = '\n'.join(k for k, _ in persona._CLEAN_PERSONA_REPLACEMENTS)
     try:
         assert live.binding['reply_pipeline']['first_draft']['model'] == 'test-writer'
+        assert live.binding['reply_pipeline']['writer_context_messages'] == 20
         if outcome == 'error':
             with pytest.raises(LLMError, match='synthetic writer unavailable'):
                 live.draft(dict(request_id='single', input=raw))
@@ -1192,6 +1196,12 @@ def test_single_codex_writer_in_live_pipeline(env, monkeypatch, kind, outcome, l
         assert [m['role'] for m in messages] == ['system', 'user']
         assert messages[0]['content'].endswith('只输出合法 JSON，不要输出任何其他文字。')
         assert '<unread>' in messages[1]['content'] and '<materials>' in messages[1]['content']
+    if outcome == 'allow':
+        prompt = requests[0] if layout else messages[1]['content']
+        history = prompt.split('<history>\n')[1].split('\n</history>')[0].splitlines()
+        assert len(history) == 20 and '合成近况1' in history[0] and '合成近况0' not in prompt
+        assert '合成近况20' in prompt.split('<unread>')[1]
+        assert [m['text'] for m in calls['judge_messages']] == [f'合成近况{i}' for i in range(13, 21)]
     assert not calls['revision_systems'] and not calls['repair_systems']
     assert bool(calls['review_messages']) == (outcome not in ('error', 'silence'))
     assert calls['pointwise_drafts'] == ([('三点到',)] if outcome in ('allow', 'block') else [])
@@ -1223,16 +1233,34 @@ def test_priority_evidence_preserves_titles_names_quotes_and_complete_replies():
     assert '一起上过学' in brief and 'text=' not in brief and brief.count('展览时间') == 1
 
 
-@pytest.mark.parametrize('version,limit', [('writer', 8), ('context-window', 20), ('adjacent-unread', 7)])
+@pytest.mark.parametrize('window', [None, 8, 20.0])
+def test_frozen_writer_window_cannot_silently_revert(env, monkeypatch, window):
+    from src.infrastructure.config import ConfigError
+    _, cfg, _, _ = _setup_harness(env, monkeypatch, runtime_target=reply_policy._implementation())
+    if window is None:
+        del cfg['reply_pipeline']['writer_context_messages']
+    else:
+        cfg['reply_pipeline']['writer_context_messages'] = window
+    with pytest.raises(ConfigError, match='写稿上文窗口'):
+        reply_policy.freeze(cfg)
+
+
+@pytest.mark.parametrize('version,limit', [
+    ('writer', 8), ('context-window', 20), ('adjacent-unread', 7),
+    ('address-v3', 8), ('address-v5', 8), ('scene-example', 8), ('current', 20)])
 @pytest.mark.parametrize('kind', ['private', 'group'])
 def test_writer_history_and_example_turns(env, monkeypatch, version, limit, kind):
     from src.generator.context import persona
     from src.generator.fewshot.session import RecallSession
 
     runtime = {'writer': reply_policy._WRITER_RUNTIME, 'context-window': reply_policy._CONTEXT_WINDOW_RUNTIME,
+               'address-v3': reply_policy._ADDRESS_RUNTIME, 'address-v5': reply_policy._REPLY_ADDRESS_RUNTIME,
+               'scene-example': reply_policy._SCENE_EXAMPLE_RUNTIME, 'current': reply_policy._implementation(),
                'adjacent-unread': reply_policy._HISTORY_UNREAD_RUNTIME}[version]
-    _, _, calls, raw = _setup_harness(
+    _, cfg, calls, raw = _setup_harness(
         env, monkeypatch, kind=kind, runtime_target=runtime,
+        peer_view='address-v3' if version == 'address-v3' else (
+            'address-v5' if version in ('address-v5', 'scene-example', 'current') else None),
         context_text=[(f'近况第{i}句', False) for i in range(23)] + [('刚补充过', True)])
     example = dict(id='sample', context_messages=[
         dict(sender=name, is_self=name == '我', text=text)
@@ -1254,13 +1282,16 @@ def test_writer_history_and_example_turns(env, monkeypatch, version, limit, kind
     between = user.split('</history>')[1].split('<unread>')[0]
     examples = user.split('</history>')[1].split('<materials>')[0]
     assert len(history.splitlines()) == limit
-    first_expected = '近况第4句' if version == 'context-window' else '近况第16句'
+    first_expected = '近况第4句' if limit == 20 else '近况第16句'
     assert first_expected in history.splitlines()[0]
     assert '刚补充过' in history and '近况第22句' not in history
     assert user.count('近况第22句') == 1 and '近况第22句' in user.split('<unread>')[1]
     assert (between.strip() == '') == (version == 'adjacent-unread')
     assert ('[待回复内容见 unread]' in history) == (version != 'adjacent-unread')
-    assert ('早先的话' in examples) == (version in ('writer', 'adjacent-unread') and kind == 'private')
+    assert ('早先的话' in examples) == (version != 'context-window' and kind == 'private')
+    assert [m['text'] for m in calls['judge_messages']] == [m['text'] for m in raw['context'][-8:]]
+    if version == 'current':
+        assert cfg['reply_pipeline']['writer_context_messages'] == 20
     assert all(word in examples for word in ('头句', '连发', '哪天', '周日', '晚上', '好啊', '见面聊'))
 
 
@@ -1278,12 +1309,12 @@ def test_invalid_writer_layout(env, monkeypatch, runtime, layout):
         reply_policy.freeze(config)
 
 
-@pytest.mark.parametrize('version,expected_layout', [
-    ('writer', 'separated'), ('adjacent_unread', 'adjacent'), ('account', 'separated'),
-    ('peer-window', 'separated'), ('peer-adjacent', 'adjacent'),
-    ('repeat', 'target-last')])
+@pytest.mark.parametrize('version,expected_layout,limit', [
+    ('writer', 'separated', 8), ('adjacent_unread', 'adjacent', 7), ('account', 'separated', 20),
+    ('peer-window', 'separated', 20), ('peer-adjacent', 'adjacent', 7),
+    ('repeat', 'target-last', 20)])
 @pytest.mark.parametrize('kind', ['private', 'group'])
-def test_history_unread_layout_by_runtime(env, monkeypatch, version, expected_layout, kind):
+def test_history_unread_layout_by_runtime(env, monkeypatch, version, expected_layout, limit, kind):
     from src.generator.context import persona
     from src.generator.fewshot.session import RecallSession
 
@@ -1315,7 +1346,7 @@ def test_history_unread_layout_by_runtime(env, monkeypatch, version, expected_la
     unread = user.split('<unread>\n')[1].split('\n</unread>')[0]
 
     assert len(calls['review_messages']) == len(calls['pointwise_drafts']) == 1
-    assert len(history.splitlines()) == (20 if version == 'peer-window' else 7 if expected_layout == 'adjacent' else 8)
+    assert len(history.splitlines()) == limit
     assert '近况第22句' in unread
     if expected_layout == 'target-last':
         assert '[待回复内容见 unread]' not in user

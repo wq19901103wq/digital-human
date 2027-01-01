@@ -43,7 +43,7 @@ def test_material_routes_preserve_reviews(env, monkeypatch, kind, mode, expected
     live = DraftRuntime('draft-test', generator_ref='g-0001')
     live.generator._builder._persona = '\n'.join(k for k, _ in persona._CLEAN_PERSONA_REPLACEMENTS)
     try:
-        assert live.generator.pipeline.expanded_context
+        assert live.generator.pipeline.writer_context_messages == 20
         result = live.draft(dict(request_id='route', input=raw))
     finally:
         live.close()

@@ -470,7 +470,7 @@ class PersonaPromptBuilder:
                 raise ConfigError('expected one message_rhythm section in persona.md')
         system = id_line + persona_text.strip()
 
-        window = 20 if draft_material.get('expanded_context') else 8
+        window = draft_material['writer_context_messages']
         ctx_recent = context[-window:]
 
         bound = 'target_line' in draft_material

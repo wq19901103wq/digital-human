@@ -515,7 +515,7 @@ class ReplyGenerator:
                 from .fewshot.rendering import apply_example_instruction
                 block = apply_example_instruction(block, self._example_instruction)
             if self._example_context is not None and (
-                    is_group or (self.pipeline and self.pipeline.expanded_context)
+                    is_group or (self.pipeline and self.pipeline.short_private_examples)
                     or getattr(logic, 'scene_examples_before', None)):
                 from .fewshot.rendering import (
                     GROUP_EXAMPLE_CONTEXT, mark_latest_example_turn, recent_example_turns)
