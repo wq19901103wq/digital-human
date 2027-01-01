@@ -57,6 +57,15 @@ def apply_example_instruction(block, policy):
     return block
 
 
+def recent_turn_start(speakers):
+    starts, previous = [], None
+    for index, speaker in enumerate(speakers):
+        if not speaker[0] or speaker != previous:
+            starts.append(index)
+        previous = speaker
+    return starts[-3] if len(starts) > 3 else 0
+
+
 def recent_example_turns(block):
     from xml.etree import ElementTree as ET
     if not block:
@@ -64,14 +73,9 @@ def recent_example_turns(block):
     root = ET.fromstring(block)
     for context in root.findall('example/context'):
         messages = list(context)
-        starts, previous = [], None
-        for index, message in enumerate(messages):
-            speaker = (message.get('sender'), message.get('identity'))
-            if not speaker[0] or speaker != previous:
-                starts.append(index)
-            previous = speaker
-        if len(starts) > 3:
-            for message in messages[:starts[-3]]:
+        start = recent_turn_start((m.get('sender'), m.get('identity')) for m in messages)
+        if start:
+            for message in messages[:start]:
                 context.remove(message)
             context.set('view', 'recent_speaker_turns')
     return ET.tostring(root, encoding='unicode', short_empty_elements=False)

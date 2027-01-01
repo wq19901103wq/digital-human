@@ -181,6 +181,8 @@ class ReplyPipeline:
         if self.adaptive or mode == 'focused-v2':
             from .fewshot.context_logic import ContextLogic
             self.logic = ContextLogic(generator._retriever.pool, config['retriever']['context_logic'], self.backend)
+            if 'scene_examples_before' in self.policy:
+                self.logic.scene_examples_before = self.policy['scene_examples_before']
         self.bind_sources()
 
     def bind_sources(self, *, database=None, aliases=None, sent_index=None, peer_lookup=None):
@@ -211,6 +213,8 @@ class ReplyPipeline:
         from .material_agent import AdaptiveMaterialAgent, DistilledMaterialAgent, MaterialAgent, TurnMaterialAgent
         gen = self.generator
         cfg = dict(self.policy[case['chat_type']], self_name=self.name, single_passage=True)
+        if 'scene_examples_before' in self.policy:
+            cfg['scene_examples'] = True
         if self.review_repair:
             cfg['threshold'] = max(float(cfg.get('threshold', 0.015)), float(self.guard.threshold))
             cfg['quality_fixes'] = True
@@ -253,7 +257,8 @@ class ReplyPipeline:
                 raise ConfigError('资料获取提示未通过检查')
             gen._check_request_sources(constraints)
             model = cfg['model']
-            if self.review_repair and agent.model_stage in ('focus', 'investigate', 'filter', 'brief'):
+            if self.review_repair and (agent.model_stage in ('focus', 'investigate', 'filter', 'brief')
+                                       or (cfg.get('scene_examples') and agent.model_stage == 'examples')):
                 model = cfg.get('material_model', model)
             return ChatClient(settings, dict(model, timeout_seconds=timeout)).chat(turns, json_mode=True)
 
@@ -312,7 +317,10 @@ class ReplyPipeline:
             if self.direct_v3:
                 parts['materials'].pop('last_self_question', None)
                 parts['last_self_question'] = agent.last_self_question
-            parts['example_filter'] = lambda *args: agent.choose_examples(*args, deadline=deadline)
+            if cfg.get('scene_examples'):
+                parts['example_filter'] = lambda ctx, rows: agent.describe_examples(ctx, rows, parts, deadline)
+            else:
+                parts['example_filter'] = lambda *args: agent.choose_examples(*args, deadline=deadline)
         if self.people_wiki:
             self._inject_people_context(case, plan['binding']['D']['target'], history, parts)
             agent.cfg['people_context_data'] = parts.get('people_context')

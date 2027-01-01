@@ -650,6 +650,14 @@ class AdaptiveMaterialAgent(MaterialAgent):
                                    topic=focus['topic']), keep=kept)
         return dict(prompt=t_body, binding={'D': binding}), chosen
 
+SCENE_LEVELS = """
+选定 target 后增加两个短字段。scene 是互动大类，subscene 是这一次对方在对谁做什么、期待怎样的回应。
+小类按需要不同接法的情境来分，写成可跨话题复用的短语，不带专名。结合上下文判断实际语气，在 why 说明线索。"""
+
+SCENE_MOVE = """对照当前互动和每段历史中本人接的上句。只找互动目的、双方角色和口气相近的接法，话题相同不算。
+输出 JSON。support 是支持同一种接法的示例序号数组，从 1 开始。move 用一个短句说明本人当时怎么接，
+只概括原话能看出的动作和口气，不写新回复或照搬旧事。没有合适的就用空数组和空字符串。why 说明依据。"""
+
 SCENE_NEED = """
 以 target 发言人为主语，区分后续本人的回应，保留否定和条件。
 need 用一句话写接话真正需要查明的问题，保留具体对象与适用条件。无需查证的闲聊、打趣填空串。
@@ -761,6 +769,8 @@ class TurnMaterialAgent(AdaptiveMaterialAgent):
             prompt += '\nanchors 只填能指认具体人物、产品或事件的原文名称，不用发言者称呼、媒介、动作或泛称代替。没有就留空。'
         mode = self.cfg.get('material_plan')
         planned = mode in ('planned', 'scene')
+        if self.cfg.get('scene_examples'):
+            prompt += SCENE_LEVELS
         if mode == 'scene':
             prompt += self.prompts.get('scene_context', SCENE_CONTEXT)
             if self.cfg.get('scene_delivery'):
@@ -768,7 +778,9 @@ class TurnMaterialAgent(AdaptiveMaterialAgent):
         if planned:
             prompt += PLAN_SOURCES
         v = self.ask('focus', prompt, data, lambda d: (
-            (mode != 'scene' or all(isinstance(d.get(k), str) and d[k].strip() for k in ('scene', 'intent')))
+            (not self.cfg.get('scene_examples') or all(
+                isinstance(d.get(k), str) and d[k].strip() for k in ('scene', 'subscene')))
+            and (mode != 'scene' or all(isinstance(d.get(k), str) and d[k].strip() for k in ('scene', 'intent')))
             and (not self.cfg.get('scene_delivery') or isinstance(d.get('peer_terms', []), list))
             and (not planned or (isinstance(d.get('history'), bool)
                              and isinstance(d.get('web'), str) and len(d['web']) <= 240))
@@ -780,6 +792,35 @@ class TurnMaterialAgent(AdaptiveMaterialAgent):
             and isinstance(d.get('wiki', ''), str)), deadline)
         v['related'] = sorted(set(v['related']) - {v['target']})
         return v
+
+    def describe_examples(self, context, rows, parts, deadline):
+        focus = parts['focus']
+        guide = dict(scene=focus['scene'], subscene=focus['subscene'], support=[], move='')
+        parts['scene_style'] = self.retrieval['scene_style'] = guide
+        if not rows:
+            return
+        from .fewshot.rendering import recent_turn_start
+        examples = []
+        for i, row in enumerate(rows, 1):
+            prior = row['context_messages']
+            start = recent_turn_start((m['sender'], m['is_self']) for m in prior)
+            examples.append(dict(index=i, before=[dict(sender='本人' if m['is_self'] else m['sender'],
+                                                       text=m['text']) for m in prior[start:]], reply=row['reply']))
+        data = dict(scene=guide['scene'], subscene=guide['subscene'], turn=[
+            dict(sender=m['sender'], text=m['text'], is_self=m['is_self']) for m in context], examples=examples)
+
+        def valid(d):
+            ids = d.get('support')
+            return (isinstance(ids, list) and all(type(i) is int and 1 <= i <= len(rows) for i in ids)
+                    and isinstance(d.get('move'), str) and bool(ids) == bool(d['move'].strip()))
+        try:
+            result = self.ask('examples', SCENE_MOVE, data, valid, deadline)
+            guide.update(support=list(dict.fromkeys(result['support'])), move=result['move'].strip())
+        except (StageInvalid, BudgetExceeded) as exc:
+            if isinstance(exc, BudgetExceeded):
+                self.issue('examples', 'budget', 'internal')
+            tracing.note('material_examples_error', dict(reason=type(exc).__name__))
+            self.retrieval['examples_error'] = type(exc).__name__
 
     def choose_examples(self, context, ranked, rows, count, deadline):
         if not rows:

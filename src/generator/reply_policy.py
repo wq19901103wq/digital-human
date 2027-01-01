@@ -44,7 +44,9 @@ _DELIVERY_RUNTIME = 'f511957cbb7660ab560dbedb69283578a59a9f5c9e514318c56406a62cf
 _NEED_RUNTIME = '96c3d0aa951d29e762aa2b5984ed90d25e319bc89855b505838eef8b8af85daa'
 _COMPACT_ADDRESS_RUNTIME = 'dadb745d415b5fb33765197179b0fca1637a2e0145a5f3ae165efd50acb9c9d7'
 _REPLY_ADDRESS_RUNTIME = '2e49f82e8ca3beb16b9d4803f5383987711c4b8d54d45703393f1445bf452150'
-_ADDRESS_RUNTIMES = (_REPLY_ADDRESS_RUNTIME, _COMPACT_ADDRESS_RUNTIME, _NEED_RUNTIME, _DELIVERY_RUNTIME, _ADDRESS_RUNTIME)
+_SCENE_EXAMPLE_RUNTIME = '96a6c8a5554d54c3d4d4b0a02a9e0ccdbe4d1c44c253c5b996c9625d71cf85bf'
+_REPLY_ADDRESS_RUNTIMES = (_SCENE_EXAMPLE_RUNTIME, _REPLY_ADDRESS_RUNTIME)
+_ADDRESS_RUNTIMES = (*_REPLY_ADDRESS_RUNTIMES, _COMPACT_ADDRESS_RUNTIME, _NEED_RUNTIME, _DELIVERY_RUNTIME, _ADDRESS_RUNTIME)
 _SCENE_PLAN_RUNTIMES = (*_ADDRESS_RUNTIMES, _SCENE_PROMPT_RUNTIME, _SCENE_PLAN_RUNTIME)
 _PLAN_RUNTIMES = (*_SCENE_PLAN_RUNTIMES, _PLAN_RUNTIME)
 _LAYOUT_RUNTIMES = (*_PLAN_RUNTIMES, _LAYOUT_RUNTIME, _SCENE_RUNTIME, _TOPIC_RUNTIME, _PRIORITY_RUNTIME, _PAIRED_RUNTIME)
@@ -264,11 +266,16 @@ def resolve(config, settings, *, initializing=False):
     if (policy.get('schema') != 1 or set(policy) - {'schema', 'judge', 'edit_chats', 'memory',
             'group', 'private', 'phrases', 'private_history', 'sender_history',
             'runtime_sha256', 'environment_sha256', 'retrieval_provider', 'material_agent', 'first_draft',
-            'writer_layout', 'peer_view', 'material_plan'}
+            'writer_layout', 'peer_view', 'material_plan', 'scene_examples_before'}
             or policy.get('runtime_sha256') != runtime
             or policy.get('environment_sha256') != environment
             or not {'max_shots_per_case', 'shots_char_budget'} <= config.keys()):
         raise ConfigError('回复流水线版本、运行代码或模型设置与冻结配置不一致')
+    if 'scene_examples_before' in policy and (
+            runtime != _SCENE_EXAMPLE_RUNTIME or policy.get('material_agent') != 'adaptive-v4'
+            or type(policy['scene_examples_before']) is not int or policy['scene_examples_before'] <= 0
+            or 'writer_layout' in policy or 'material_plan' in policy):
+        raise ConfigError('分层场景示例需要对应的生成版本、原版布局和真人历史截止时间')
     if 'material_plan' in policy and (
             runtime not in _PLAN_RUNTIMES or policy.get('material_agent') != 'adaptive-v4'
             or policy['material_plan'] not in ('parallel', 'planned', 'scene')
@@ -278,13 +285,13 @@ def resolve(config, settings, *, initializing=False):
         ('scene-v1',) if runtime == _SCENE_RUNTIME else ())
     if runtime in _ADDRESS_RUNTIMES:
         views += ('address-v3',)
-    if runtime in (_COMPACT_ADDRESS_RUNTIME, _REPLY_ADDRESS_RUNTIME):
+    if runtime in (_COMPACT_ADDRESS_RUNTIME, *_REPLY_ADDRESS_RUNTIMES):
         views += ('address-v4',)
-    if runtime == _REPLY_ADDRESS_RUNTIME:
+    if runtime in _REPLY_ADDRESS_RUNTIMES:
         views += ('address-v5',)
-    if runtime in (_DELIVERY_RUNTIME, _NEED_RUNTIME, _REPLY_ADDRESS_RUNTIME) and policy.get('material_plan') == 'scene':
+    if runtime in (_DELIVERY_RUNTIME, _NEED_RUNTIME, *_REPLY_ADDRESS_RUNTIMES) and policy.get('material_plan') == 'scene':
         views += ('scene-v4',)
-        if runtime in (_NEED_RUNTIME, _REPLY_ADDRESS_RUNTIME):
+        if runtime in (_NEED_RUNTIME, *_REPLY_ADDRESS_RUNTIMES):
             views += ('scene-v5',)
     if 'peer_view' in policy and (policy.get('material_agent') != 'adaptive-v4' or policy['peer_view'] not in views):
         raise ConfigError('人物资料取用方式与生成器版本不匹配')

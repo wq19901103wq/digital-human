@@ -459,9 +459,18 @@ class ReplyGenerator:
                     if example_filter:
                         from .material_agent import turn_text
                         query_text = turn_text(query_text)
+                scene_examples = bool(getattr(logic, 'scene_examples_before', None))
+                if scene_examples and focus.get('subscene'):
+                    query_text += '\n' + focus['subscene']
                 retrieval['limit'] = 20
                 candidates = retriever.retrieve(query=query_text, context_logic=logic, **retrieval)
-                if is_group and self.pipeline.direct_group_examples:
+                if scene_examples:
+                    max_shots, budget = 3, None
+                    rows, ranked = logic.rank(focused, candidates, max_shots,
+                                              chat_id=case.get('source_chat_id'), group=is_group)
+                    if focus.get('subscene'):
+                        example_filter(focused, rows)
+                elif is_group and self.pipeline.direct_group_examples:
                     max_shots, budget = 3, None
                     rows, ranked = logic.rank(focused, candidates, max_shots)
                 elif example_filter:
@@ -505,7 +514,9 @@ class ReplyGenerator:
             if is_group and self._example_instruction is not None:
                 from .fewshot.rendering import apply_example_instruction
                 block = apply_example_instruction(block, self._example_instruction)
-            if self._example_context is not None and (is_group or (self.pipeline and self.pipeline.expanded_context)):
+            if self._example_context is not None and (
+                    is_group or (self.pipeline and self.pipeline.expanded_context)
+                    or getattr(logic, 'scene_examples_before', None)):
                 from .fewshot.rendering import (
                     GROUP_EXAMPLE_CONTEXT, mark_latest_example_turn, recent_example_turns)
                 if self._example_context == GROUP_EXAMPLE_CONTEXT:

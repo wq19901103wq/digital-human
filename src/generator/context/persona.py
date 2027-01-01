@@ -555,6 +555,12 @@ class PersonaPromptBuilder:
         if adjacent:
             user_parts.append(f'<unread>\n{unread}\n</unread>')
         people, examples_text = render_examples(strip_account=bound)
+        if guide := draft_material.get('scene_style'):
+            line = f"互动参考：{guide['scene']} → {guide['subscene']}。以眼前对话为准。"
+            if examples_text and guide['support']:
+                indices = '、'.join(map(str, guide['support']))
+                line += f"示例 {indices} 里本人这样接：{guide['move']}。只借接法和口气。"
+            user_parts.append(line)
         if examples_text:
             user_parts.append(examples_text)
         if not adjacent and not target_last:

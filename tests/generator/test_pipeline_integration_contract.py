@@ -125,6 +125,11 @@ def _setup_harness(env, monkeypatch, kind='private', *, first_replies=('好滴',
                 calls['focus_prompt'] = system
                 return json.dumps(dict(target=t, related=[], topic=calls.get('topic', '合成话题'), anchors=[], wiki=calls.get('wiki_query', ''), **calls.get('lookup_plan', {})),
                                   ensure_ascii=False)
+            if isinstance(udata, dict) and 'examples' in udata:
+                if 'subscene' in udata:
+                    calls['scene_request'] = udata
+                    return json.dumps(calls['method'], ensure_ascii=False)
+                return json.dumps(dict(keep=[], why='无'))
             if isinstance(udata, dict) and 'steps' in udata:
                 calls['search_prompt'] = system
                 return json.dumps(dict(action='enough', why='合成足够'), ensure_ascii=False)
@@ -1569,3 +1574,50 @@ def test_address_profile_resolves_even_without_topic_overlap():
     assert rules == '原核对' and len(people) == 1
     for state in ['unknown_speaker', 'ambiguous', 'outside_scope']:
         assert select_peer(dict(status=state), case, parts, view='address-v3') == dict(status=state)
+
+
+@pytest.mark.parametrize('kind', ['group', 'private'])
+@pytest.mark.parametrize('mode', ['baseline', 'supported', 'no_match', 'empty'])
+def test_scene_method_uses_ranked_human_examples(env, monkeypatch, kind, mode):
+    from src.generator.context import persona
+    from src.generator.fewshot.session import RecallSession
+
+    enabled = mode != 'baseline'
+    _, cfg, calls, raw = _setup_harness(
+        env, monkeypatch, kind, peer_view='address-v5',
+        runtime_target=reply_policy._implementation() if enabled else reply_policy._REPLY_ADDRESS_RUNTIME,
+        context_text=[('轮到我上场啦', False)])
+    if enabled:
+        cfg['reply_pipeline']['scene_examples_before'] = 1650000000
+        write_json(env.gdir / 'config.json', cfg)
+        calls['lookup_plan'] = dict(scene='分享', subscene='临场报信', why='即将上场')
+    raw['kind'] = 'observed'
+    raw['context'][0].update(timestamp=1700000000, time_basis='first_observed')
+    monkeypatch.setattr('src.data.online.time.time', lambda: 1700000500)
+    history = [dict(sender=str(i), text=f'前文{i}', is_self=False) for i in range(5)]
+    rows = [dict(id=str(i), context_messages=history, reply=[f'加油{i}'],
+                 source_chat_id=raw['source_chat_id']) for i in range(5)] if mode != 'empty' else []
+    calls['method'] = dict(support=[1, 3], move='简短鼓劲', why='两次都在打气') if mode == 'supported' else dict(
+        support=[], move='', why='未找到相似互动')
+    live = DraftRuntime('draft-test', generator_ref='g-0001')
+    gen = live.generator
+    gen._builder._persona = '\n'.join(k for k, _ in persona._CLEAN_PERSONA_REPLACEMENTS)
+    monkeypatch.setattr(gen._retriever, 'retrieve', lambda **kw: rows)
+    monkeypatch.setattr(gen._retriever, 'render_selected', RecallSession.render)
+    monkeypatch.setattr(gen.pipeline.logic, 'rank', lambda ctx, examples, count, **kw:
+                        (examples[:count], [dict(id=r['id'], logic=1.) for r in examples]))
+    try:
+        live.draft(dict(request_id='scene-example', input=raw))
+    finally:
+        live.close()
+    writer = calls['writer_users'][0]
+    assert ('subscene' in calls['focus_prompt']) == enabled
+    assert ('分享 → 临场报信' in writer) == enabled
+    assert ('简短鼓劲' in writer) == (mode == 'supported')
+    assert ('scene_request' in calls) == (mode in ('supported', 'no_match'))
+    if 'scene_request' in calls:
+        assert len(calls['scene_request']['examples']) == writer.count('本人当时回复：') == 3
+        assert '前文1' not in writer and '前文2' in writer
+        assert '加油2' in writer and '加油3' not in writer
+    if mode == 'empty':
+        assert '本人当时回复：' not in writer

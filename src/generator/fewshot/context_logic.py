@@ -43,6 +43,8 @@ class ContextLogic:
                         profile['adapter'], profile['question']]
         self.worker = JsonWorker(timeout=100)
 
+    scene_examples_before = None
+
     def encode(self, query):
         self.backend.check()
         self.backend._load()
@@ -67,6 +69,10 @@ class ContextLogic:
         result, seen = [], set()
         for i in np.argsort(-scores, kind='stable'):
             row = candidates[i]
+            if self.scene_examples_before and (
+                    row['source_provenance'] != 'before_automation_cutoff' or
+                    row['source_span']['end_timestamp'] >= self.scene_examples_before or not row['context_messages']):
+                continue
             draft = tuple(clean(s) for s in row['reply'] if clean(s))
             if not draft or draft in seen:
                 continue
@@ -76,7 +82,7 @@ class ContextLogic:
                 break
         return result
 
-    def rank(self, context, rows, count):
+    def rank(self, context, rows, count, *, chat_id=None, group=False):
         if not rows:
             return [], []
         current = messages(context)
@@ -86,7 +92,19 @@ class ContextLogic:
         if (not isinstance(values, dict) or values.keys() != states.keys()
                 or not all(type(v) in (int, float) and math.isfinite(v) and 0 <= v <= 1 for v in values.values())):
             raise ConfigError('逻辑 JEV 结果缺失或无效')
-        order = sorted(range(len(rows)), key=lambda i: -values[str(i)])
+        def weight(row):
+            if not chat_id or row['source_chat_id'] != chat_id:
+                return 1
+            previous = row['context_messages'][-1]
+            same_name = not previous['is_self'] and previous['sender'] and previous['sender'] == context[-1]['sender']
+            return 3 if not group or same_name else 2
+
+        weights = [weight(row) for row in rows]
+        order = sorted(range(len(rows)), key=lambda i: -values[str(i)] * weights[i])
         trace = [dict(recall_rank=i+1, cosine=rows[i]['retrieval_features']['cosine'],
                       logic=values[str(i)], id=rows[i]['id'], reply=list(rows[i]['reply'])) for i in order]
+        if chat_id:
+            for item, i in zip(trace, order):
+                item.update(weight=weights[i], weighted=item['logic'] * weights[i],
+                            end=rows[i]['source_span']['end_timestamp'], source=rows[i]['source_provenance'])
         return [{k: v for k, v in rows[i].items() if k != 'retrieval_features'} for i in order[:count]], trace

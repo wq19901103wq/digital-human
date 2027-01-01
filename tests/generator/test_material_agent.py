@@ -553,3 +553,30 @@ def test_bound_web_scope_and_citation_survive_handoff(later):
     assert '试点分部另行安排' in str(engine.evidence)
     assert engine.check_edit(doc, [], dict(source='R1', evidence='通知标题'), None) == 'unverified'
     assert engine.retrieval['issues'][-1]['cause'] == 'quote_outside_excerpt'
+
+
+@pytest.mark.parametrize('group,weights', [(True, [3, 2, 1]), (False, [3, 3, 1])])
+def test_scene_history_boundaries_and_rank_weights(group, weights):
+    import numpy as np
+    from src.generator.fewshot.context_logic import ContextLogic
+    logic = object.__new__(ContextLogic)
+    logic.scene_examples_before = 100
+    logic.rows = {str(i): i for i in range(6)}
+    logic.bank = np.arange(6).reshape(6, 1) / 6
+    logic.encode = lambda q: np.array([1])
+    context = [dict(sender='小蓝', text='到了', is_self=False)]
+    rows = [dict(id=str(i), source_provenance='before_automation_cutoff', source_chat_id='room',
+                 context_messages=context, source_span=dict(end_timestamp=90), reply=[f'历史{i}'])
+            for i in range(6)]
+    rows[5]['source_span']['end_timestamp'] = 100
+    rows[4]['source_provenance'] = 'explicit_human_marker'
+    rows[3]['context_messages'] = []
+    rows[1]['context_messages'] = [dict(context[0], sender='小紫')]
+    rows[0]['source_chat_id'] = 'different'
+    hits = logic.recall(rows, SimpleNamespace(query='到达', limit=3))
+    assert [r['id'] for r in hits] == ['2', '1', '0']
+    logic.command = ['test']
+    logic.worker = SimpleNamespace(request=lambda *_: [{'0': .35, '1': .44, '2': .8}])
+    selected, trace = logic.rank(context, hits, 3, chat_id='room', group=group)
+    assert [e['weight'] for e in sorted(trace, key=lambda x: x['recall_rank'])] == weights
+    assert [r['id'] for r in selected] == (['2', '1', '0'] if group else ['1', '2', '0'])
