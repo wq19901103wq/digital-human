@@ -134,6 +134,7 @@ def _setup_harness(env, monkeypatch, kind='private', *, first_replies=('好滴',
                           for k, e in reversed(list(udata['classify'].items()))}
                 return json.dumps(dict(labels=labels, why='对应情境'))
             if isinstance(udata, dict) and 'eligible' in udata:
+                calls.setdefault('fit_requests', []).append(udata)
                 keep = [i for i, e in enumerate(udata['eligible'], 1) if e['reply'][0] in calls['fits']]
                 return json.dumps(dict(keep=keep, why='可直接借鉴'))
             if isinstance(udata, dict) and 'exchanges' in udata:
@@ -1683,6 +1684,7 @@ def test_scene_method_uses_ranked_human_examples(env, monkeypatch, kind, mode):
 
 @pytest.mark.parametrize('kind', ['group', 'private'])
 @pytest.mark.parametrize('mode, fits, expected', [
+    ('fine-v2', [19, 21], [21]), ('fine-v2', [], []), ('fine-v2', [0, 1], [1]),
     ('direct-v1', [19, 21], [19]), ('fine-v1', [19, 21], [21]),
     ('direct-v1', [], []), ('fine-v1', [], []), ('fine-v1', [0, 1, 2, 3], [0, 1, 2]),
     ('direct-v1', [0], []), ('fine-v1', [0, 1], [1])])
@@ -1716,6 +1718,14 @@ def test_only_fitting_examples_reach_writer(env, monkeypatch, kind, mode, fits, 
         live.close()
     writer = calls['writer_users'][0]
     assert writer.count('本人当时回复：') == len(expected)
+    batches = calls['fit_requests']
+    if mode == 'fine-v2':
+        request, = batches
+        assert request['topic'] == '合成话题'
+        assert [e['reply'][0] for e in request['eligible']] == [f'候选{i}' for i in [*range(19), 21]]
+    else:
+        assert len(batches) == (2 if mode == 'fine-v1' else 1)
+        assert all('topic' not in x and len(x['eligible']) == 20 for x in batches)
     assert ('scene_request' in calls) == bool(fits)
     if expected:
         assert '示例 1' in writer and '示例 2 里' not in writer
