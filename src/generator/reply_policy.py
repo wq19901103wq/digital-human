@@ -50,7 +50,8 @@ _INTERACTION_RUNTIME = 'dc00f5c11e1e9798b30ef4d08f4b25e8b457f7ba2bc2bc50df460105
 _INTERACTION_CONTEXT_RUNTIME = 'c141c67590b9afa0675ced5fe3b4db3ba8b656511c3632992d069e999ac71146'
 _FITTING_RUNTIME = 'd665f2990a26bbec0e6503d2a4aef58b9b56c218b54ba95a3509f1ea3341ed75'
 _SHORTLIST_RUNTIME = '90d6b7f9e0efefcf0ff8abf34ee58c3a1e35691695e8890e97e0b8ade02f0bec'
-_WRITER_CONTEXT_RUNTIMES = (_SHORTLIST_RUNTIME, _FITTING_RUNTIME, _INTERACTION_CONTEXT_RUNTIME, _WRITER_CONTEXT_RUNTIME)
+_ACTION_RUNTIME = 'ca1b930670f9c8e3aa697a0f0082c2cae82b89a80b0dcf6c1195156595a272f6'
+_WRITER_CONTEXT_RUNTIMES = (_ACTION_RUNTIME, _SHORTLIST_RUNTIME, _FITTING_RUNTIME, _INTERACTION_CONTEXT_RUNTIME, _WRITER_CONTEXT_RUNTIME)
 _WRITER_CONTEXT_MESSAGES = 20
 _SCENE_EXAMPLE_RUNTIMES = (*_WRITER_CONTEXT_RUNTIMES, _INTERACTION_RUNTIME, _SCENE_EXAMPLE_RUNTIME)
 _REPLY_ADDRESS_RUNTIMES = (*_SCENE_EXAMPLE_RUNTIMES, _REPLY_ADDRESS_RUNTIME)
@@ -218,6 +219,8 @@ def resolve(config, settings, *, initializing=False):
             set(switches) - {'enabled', 'context_logic', 'example_instruction'} or policy['edit_chats'])):
         raise ConfigError('单话题资料获取与逻辑 JEV 需要独立的示例排序配置')
     frozen = policy.get('runtime_sha256')
+    if runtime == _ACTION_RUNTIME and frozen in (_SHORTLIST_RUNTIME, _FITTING_RUNTIME):
+        runtime = frozen
     if runtime == _SHORTLIST_RUNTIME and frozen == _FITTING_RUNTIME:
         runtime = frozen
     if runtime in _WRITER_RUNTIMES and frozen in (_WRITER_RUNTIME, _NAMED_WIKI_RUNTIME, _LOCAL_WIKI_RUNTIME):
@@ -307,11 +310,12 @@ def resolve(config, settings, *, initializing=False):
             or 'writer_layout' in policy or 'material_plan' in policy):
         raise ConfigError('分层场景示例需要对应的生成版本、原版布局和真人历史截止时间')
     if 'example_rank' in policy and (
-            runtime not in (_INTERACTION_RUNTIME, _INTERACTION_CONTEXT_RUNTIME, _FITTING_RUNTIME, _SHORTLIST_RUNTIME)
+            runtime not in (_INTERACTION_RUNTIME, _INTERACTION_CONTEXT_RUNTIME, _FITTING_RUNTIME, _SHORTLIST_RUNTIME, _ACTION_RUNTIME)
             or 'scene_examples_before' not in policy or not (
                 policy['example_rank'] == 'interaction-v1'
-                or runtime in (_FITTING_RUNTIME, _SHORTLIST_RUNTIME) and policy['example_rank'] in ('direct-v1', 'fine-v1')
-                or runtime == _SHORTLIST_RUNTIME and policy['example_rank'] == 'fine-v2')):
+                or runtime in (_FITTING_RUNTIME, _SHORTLIST_RUNTIME, _ACTION_RUNTIME) and policy['example_rank'] in ('direct-v1', 'fine-v1')
+                or runtime in (_SHORTLIST_RUNTIME, _ACTION_RUNTIME) and policy['example_rank'] == 'fine-v2'
+                or runtime == _ACTION_RUNTIME and policy['example_rank'] == 'action-v1')):
         raise ConfigError('接话方式排序需要对应的场景示例配置和运行版本')
     if 'material_plan' in policy and (
             runtime not in _PLAN_RUNTIMES or policy.get('material_agent') != 'adaptive-v4'

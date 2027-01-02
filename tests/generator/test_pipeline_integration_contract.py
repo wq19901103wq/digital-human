@@ -134,6 +134,7 @@ def _setup_harness(env, monkeypatch, kind='private', *, first_replies=('好滴',
                           for k, e in reversed(list(udata['classify'].items()))}
                 return json.dumps(dict(labels=labels, why='对应情境'))
             if isinstance(udata, dict) and 'eligible' in udata:
+                calls['fit_prompt'] = system
                 calls.setdefault('fit_requests', []).append(udata)
                 keep = [i for i, e in enumerate(udata['eligible'], 1) if e['reply'][0] in calls['fits']]
                 return json.dumps(dict(keep=keep, why='可直接借鉴'))
@@ -142,6 +143,7 @@ def _setup_harness(env, monkeypatch, kind='private', *, first_replies=('好滴',
                 return json.dumps(dict(direct=[5, 3], partial=[4], why='相同接法'))
             if isinstance(udata, dict) and 'examples' in udata:
                 if 'subscene' in udata:
+                    calls['move_prompt'] = system
                     calls['scene_request'] = udata
                     return json.dumps(calls['method'], ensure_ascii=False)
                 return json.dumps(dict(keep=[], why='无'))
@@ -1684,6 +1686,7 @@ def test_scene_method_uses_ranked_human_examples(env, monkeypatch, kind, mode):
 
 @pytest.mark.parametrize('kind', ['group', 'private'])
 @pytest.mark.parametrize('mode, fits, expected', [
+    ('action-v1', [19, 21], [21]), ('action-v1', [], []), ('action-v1', [0, 1], [1]),
     ('fine-v2', [19, 21], [21]), ('fine-v2', [], []), ('fine-v2', [0, 1], [1]),
     ('direct-v1', [19, 21], [19]), ('fine-v1', [19, 21], [21]),
     ('direct-v1', [], []), ('fine-v1', [], []), ('fine-v1', [0, 1, 2, 3], [0, 1, 2]),
@@ -1704,6 +1707,9 @@ def test_only_fitting_examples_reach_writer(env, monkeypatch, kind, mode, fits, 
     monkeypatch.setattr('src.data.online.time.time', lambda: 1700000500)
     rows = [dict(id=str(i), context_messages=[dict(sender='乙', is_self=False, text=f'上文{i}')],
                  reply=[f'候选{i}'], source_chat_id=raw['source_chat_id']) for i in range(60)]
+    if mode == 'action-v1':
+        rows[21]['context_messages'].extend([dict(sender='甲', is_self=True, text='我来记分'),
+                                             dict(sender='乙', is_self=False, text='那就靠你啦')])
     live = DraftRuntime('draft-test', generator_ref='g-0001')
     gen = live.generator
     gen._builder._persona = '\n'.join(k for k, _ in persona._CLEAN_PERSONA_REPLACEMENTS)
@@ -1719,8 +1725,16 @@ def test_only_fitting_examples_reach_writer(env, monkeypatch, kind, mode, fits, 
     writer = calls['writer_users'][0]
     assert writer.count('本人当时回复：') == len(expected)
     batches = calls['fit_requests']
-    if mode == 'fine-v2':
+    if mode in ('fine-v2', 'action-v1'):
+        from src.generator import material_agent
+        action = mode == 'action-v1'
+        assert calls['fit_prompt'] == (material_agent.FIT_ACTION if action else material_agent.FIT_SHORTLIST)
+        if fits:
+            assert calls['move_prompt'] == (material_agent.ACTION_MOVE if action else material_agent.SCENE_MOVE)
         request, = batches
+        if action:
+            assert request['eligible'][-1]['before'][1] == dict(sender='本人', text='我来记分')
+            assert ('我来记分' in writer) == (21 in expected)
         assert request['topic'] == '合成话题'
         assert [e['reply'][0] for e in request['eligible']] == [f'候选{i}' for i in [*range(19), 21]]
     else:

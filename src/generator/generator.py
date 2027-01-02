@@ -462,7 +462,7 @@ class ReplyGenerator:
                 scene_examples = bool(getattr(logic, 'scene_examples_before', None))
                 if scene_examples and focus.get('subscene'):
                     query_text += '\n' + focus['subscene']
-                selective = scene_examples and self.pipeline.policy.get('example_rank') in ('direct-v1', 'fine-v1', 'fine-v2')
+                selective = scene_examples and self.pipeline.policy.get('example_rank') in ('direct-v1', 'fine-v1', 'fine-v2', 'action-v1')
                 retrieval['limit'] = 60 if selective else 20
                 candidates = retriever.retrieve(query=query_text, context_logic=logic, **retrieval)
                 if scene_examples:
