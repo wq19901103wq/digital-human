@@ -48,7 +48,8 @@ _SCENE_EXAMPLE_RUNTIME = '96a6c8a5554d54c3d4d4b0a02a9e0ccdbe4d1c44c253c5b996c962
 _WRITER_CONTEXT_RUNTIME = '35b50095de135ff5636c40362202c23f782e064a234a2759b2195b59c92f0137'
 _INTERACTION_RUNTIME = 'dc00f5c11e1e9798b30ef4d08f4b25e8b457f7ba2bc2bc50df4601059e1f6252'
 _INTERACTION_CONTEXT_RUNTIME = 'c141c67590b9afa0675ced5fe3b4db3ba8b656511c3632992d069e999ac71146'
-_WRITER_CONTEXT_RUNTIMES = (_INTERACTION_CONTEXT_RUNTIME, _WRITER_CONTEXT_RUNTIME)
+_FITTING_RUNTIME = 'd665f2990a26bbec0e6503d2a4aef58b9b56c218b54ba95a3509f1ea3341ed75'
+_WRITER_CONTEXT_RUNTIMES = (_FITTING_RUNTIME, _INTERACTION_CONTEXT_RUNTIME, _WRITER_CONTEXT_RUNTIME)
 _WRITER_CONTEXT_MESSAGES = 20
 _SCENE_EXAMPLE_RUNTIMES = (*_WRITER_CONTEXT_RUNTIMES, _INTERACTION_RUNTIME, _SCENE_EXAMPLE_RUNTIME)
 _REPLY_ADDRESS_RUNTIMES = (*_SCENE_EXAMPLE_RUNTIMES, _REPLY_ADDRESS_RUNTIME)
@@ -303,8 +304,10 @@ def resolve(config, settings, *, initializing=False):
             or 'writer_layout' in policy or 'material_plan' in policy):
         raise ConfigError('分层场景示例需要对应的生成版本、原版布局和真人历史截止时间')
     if 'example_rank' in policy and (
-            runtime not in (_INTERACTION_RUNTIME, _INTERACTION_CONTEXT_RUNTIME)
-            or 'scene_examples_before' not in policy or policy['example_rank'] != 'interaction-v1'):
+            runtime not in (_INTERACTION_RUNTIME, _INTERACTION_CONTEXT_RUNTIME, _FITTING_RUNTIME)
+            or 'scene_examples_before' not in policy or not (
+                policy['example_rank'] == 'interaction-v1'
+                or runtime == _FITTING_RUNTIME and policy['example_rank'] in ('direct-v1', 'fine-v1'))):
         raise ConfigError('接话方式排序需要对应的场景示例配置和运行版本')
     if 'material_plan' in policy and (
             runtime not in _PLAN_RUNTIMES or policy.get('material_agent') != 'adaptive-v4'

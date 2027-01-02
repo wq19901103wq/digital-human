@@ -462,13 +462,17 @@ class ReplyGenerator:
                 scene_examples = bool(getattr(logic, 'scene_examples_before', None))
                 if scene_examples and focus.get('subscene'):
                     query_text += '\n' + focus['subscene']
-                retrieval['limit'] = 20
+                selective = scene_examples and self.pipeline.policy.get('example_rank') in ('direct-v1', 'fine-v1')
+                retrieval['limit'] = 60 if selective else 20
                 candidates = retriever.retrieve(query=query_text, context_logic=logic, **retrieval)
                 if scene_examples:
                     max_shots, budget = 3, None
                     rows, ranked = logic.rank(focused, candidates, len(candidates),
                                               chat_id=case.get('source_chat_id'), group=is_group)
-                    rows = example_filter(focused, rows, max_shots) if focus.get('subscene') else rows[:max_shots]
+                    if focus.get('subscene'):
+                        rows = example_filter(focused, rows, max_shots, ranked)
+                    else:
+                        rows = [] if selective else rows[:max_shots]
                 elif is_group and self.pipeline.direct_group_examples:
                     max_shots, budget = 3, None
                     rows, ranked = logic.rank(focused, candidates, max_shots)

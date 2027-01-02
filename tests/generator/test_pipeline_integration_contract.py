@@ -127,6 +127,15 @@ def _setup_harness(env, monkeypatch, kind='private', *, first_replies=('好滴',
                 calls['focus_prompt'] = system
                 return json.dumps(dict(target=t, related=[], topic=calls.get('topic', '合成话题'), anchors=[], wiki=calls.get('wiki_query', ''), **calls.get('lookup_plan', {})),
                                   ensure_ascii=False)
+            if isinstance(udata, dict) and 'classify' in udata:
+                assert 'turn' not in udata and len(udata['classify']) <= 10
+                assert all('reply' not in e for e in udata['classify'].values())
+                labels = {k: [1, 1, 1] if 'scene' in e or e['before'][0]['text'] == '上文21' else [2, 2, 2]
+                          for k, e in reversed(list(udata['classify'].items()))}
+                return json.dumps(dict(labels=labels, why='对应情境'))
+            if isinstance(udata, dict) and 'eligible' in udata:
+                keep = [i for i, e in enumerate(udata['eligible'], 1) if e['reply'][0] in calls['fits']]
+                return json.dumps(dict(keep=keep, why='可直接借鉴'))
             if isinstance(udata, dict) and 'exchanges' in udata:
                 calls['match_request'] = udata
                 return json.dumps(dict(direct=[5, 3], partial=[4], why='相同接法'))
@@ -1670,3 +1679,44 @@ def test_scene_method_uses_ranked_human_examples(env, monkeypatch, kind, mode):
             assert '加油2' in writer and '加油3' not in writer
     if mode == 'empty':
         assert '本人当时回复：' not in writer
+
+
+@pytest.mark.parametrize('kind', ['group', 'private'])
+@pytest.mark.parametrize('mode, fits, expected', [
+    ('direct-v1', [19, 21], [19]), ('fine-v1', [19, 21], [21]),
+    ('direct-v1', [], []), ('fine-v1', [], []), ('fine-v1', [0, 1, 2, 3], [0, 1, 2]),
+    ('direct-v1', [0], []), ('fine-v1', [0, 1], [1])])
+def test_only_fitting_examples_reach_writer(env, monkeypatch, kind, mode, fits, expected):
+    from src.generator.context import persona
+    from src.generator.fewshot.session import RecallSession
+
+    _, cfg, calls, raw = _setup_harness(env, monkeypatch, kind, peer_view='address-v5',
+        runtime_target=reply_policy._implementation(), context_text=[('比赛开始啦', False)])
+    cfg['reply_pipeline'].update(scene_examples_before=1650000000, example_rank=mode)
+    write_json(env.gdir / 'config.json', cfg)
+    support = [2] if expected == [1] else list(range(1, len(expected)+1))
+    calls.update(lookup_plan=dict(scene='分享', subscene='临场报信', why='开场'),
+                 method=dict(support=support, move='鼓劲' if support else '', why='开场'), fits=[f'候选{i}' for i in fits])
+    raw['kind'] = 'observed'
+    raw['context'][0].update(timestamp=1700000000, time_basis='first_observed')
+    monkeypatch.setattr('src.data.online.time.time', lambda: 1700000500)
+    rows = [dict(id=str(i), context_messages=[dict(sender='乙', is_self=False, text=f'上文{i}')],
+                 reply=[f'候选{i}'], source_chat_id=raw['source_chat_id']) for i in range(60)]
+    live = DraftRuntime('draft-test', generator_ref='g-0001')
+    gen = live.generator
+    gen._builder._persona = '\n'.join(k for k, _ in persona._CLEAN_PERSONA_REPLACEMENTS)
+    monkeypatch.setattr(gen._retriever, 'retrieve', lambda **kw: rows[:kw['limit']])
+    monkeypatch.setattr(gen._retriever, 'render_selected', RecallSession.render)
+    monkeypatch.setattr(gen.pipeline.logic, 'rank', lambda ctx, examples, count, **kw:
+                        (examples[:count], [dict(id=r['id'], recall_rank=i, logic=1.)
+                                            for i, r in enumerate(examples, 1)]))
+    try:
+        live.draft(dict(request_id='direct-only', input=raw))
+    finally:
+        live.close()
+    writer = calls['writer_users'][0]
+    assert writer.count('本人当时回复：') == len(expected)
+    assert ('scene_request' in calls) == bool(fits)
+    if expected:
+        assert '示例 1' in writer and '示例 2 里' not in writer
+        assert all(f'本人：候选{i}' in writer for i in expected)

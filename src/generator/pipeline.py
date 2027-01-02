@@ -261,7 +261,8 @@ class ReplyPipeline:
             gen._check_request_sources(constraints)
             model = cfg['model']
             if self.review_repair and (agent.model_stage in ('focus', 'investigate', 'filter', 'brief')
-                                       or (cfg.get('scene_examples') and agent.model_stage in ('examples', 'match_examples'))):
+                                       or (cfg.get('scene_examples') and agent.model_stage in (
+                                           'examples', 'match_examples', 'classify_examples', 'fit_examples'))):
                 model = cfg.get('material_model', model)
             return ChatClient(settings, dict(model, timeout_seconds=timeout)).chat(turns, json_mode=True)
 
@@ -321,11 +322,16 @@ class ReplyPipeline:
                 parts['materials'].pop('last_self_question', None)
                 parts['last_self_question'] = agent.last_self_question
             if cfg.get('scene_examples'):
-                def by_scene(ctx, rows, count):
-                    if self.policy.get('example_rank') and len(rows) > count:
+                def by_scene(ctx, rows, count, ranked):
+                    mode = self.policy.get('example_rank')
+                    if mode in ('direct-v1', 'fine-v1') and rows:
+                        rows = agent.fitting_examples(ctx, rows, ranked, parts['focus'], mode, deadline)
+                    elif mode == 'interaction-v1' and len(rows) > count:
                         rows = agent.rank_exchanges(ctx, rows, parts['focus'], deadline)
                     selected = rows[:count]
                     agent.describe_examples(ctx, selected, parts, deadline)
+                    if mode in ('direct-v1', 'fine-v1'):
+                        return agent.supported_examples(selected, parts['scene_style'])
                     return selected
                 parts['example_filter'] = by_scene
             else:
